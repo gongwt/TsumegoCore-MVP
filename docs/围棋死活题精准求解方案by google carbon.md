@@ -20,7 +20,7 @@
 3. **罕见人为棋形的分布外盲区（Out-of-Distribution）**：
    * 自对弈（Self-Play）极少出现人类特意构造的极端古典棋形（如连环劫、假眼滚打包收、三劫循环、长生、盘角曲四），纯神经网络的价值头（Value Head）在稀有棋形上容易产生评估幻觉。
 4. **纯大语言模型（LLM + CoT）的局限性**：
-   * 针对围棋死活题基准（如 TsuGO）的评估表明，纯大语言模型通过思维链（CoT）推理死活题时，行为模式更接近无启发式的盲目暴力回溯，缺乏空间拓扑不变量感知与高效剪枝能力，算力消耗极高而准确率远逊于专用搜索器。
+   * 针对围棋死活题推理基准 **TsuGO**（Bai 等，*"TsuGO: Probing Search Efficiency in LLM Reasoning via Go Life-and-Death Problems"*, [`arXiv:2608.13221`](https://arxiv.org/abs/2608.13221)）的评估观察表明：在该基准测试中，多数受测大语言模型通过思维链（CoT）求解死活题时的搜索行为更接近无引导搜索（unguided search），在候选组织、空间拓扑剪枝与计算效率上仍远逊于神经引导的专用围棋搜索引擎。
 
 因此，**最佳方案绝不是单一的神经网络或纯传统搜索，而是“神经引导的与或树精确搜索 + 相关区域空间剪枝 + 确定性规则算子”的神经符号混合系统（Neuro-Symbolic Exact Solver）。**
 
@@ -29,8 +29,9 @@
 ### 二、 科学家的顶层算法设计：神经符号混合精确求解范式
 
 #### 1. 形式化建模：劫材参数化的结果偏序格（Outcome Lattice）
-死活题并非简单的“非黑即白”二分类，实际业务必须精确区分至少7种状态（参考玄玄围棋及KataGo严密规则集）：
-$$\text{净活} \succ \text{有利缓气劫} \succ \text{紧气先手劫} \succ \text{紧气后手劫} \succ \text{双活 (Seki)} \succ \text{不利劫} \succ \text{净死}$$
+死活题并非简单的“非黑即白”二分类，在精细理论研究与 Phase 2 精确求解建模中（以**守方视角**为例），可区分如下 7 档研究示例偏序格：
+$$\text{净活} \succ \text{守方有利缓气劫} \succ \text{守方紧气先手劫} \succ \text{守方紧气后手劫} \succ \text{双活 (Seki)} \succ \text{守方不利劫} \succ \text{净死}$$
+> **注（与一期产品排序口径区分）**：上式为 Phase 2 研究建模示例（将紧气后手劫排在双活之前）；第一阶段 MVP 产品采用五档守方视角 `LifeStatus`（默认 `守方净活 > 守方有利劫 > 双活 > 守方不利劫 > 守方净死`，允许单题覆写），实际实现与排序一律以 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》](./围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md) 为准。
 
 为了用高效的布尔型**与或树（AND/OR Tree）**求解多值结果，我们引入**外部虚拟劫材参数 $K \in \{-1, 0, +1, \infty\}$** 与**阈值二分切片法（Threshold Binary Slicing）**：
 * 将多值求解拆解为 $1 \sim 3$ 次极速布尔查询：
@@ -119,7 +120,7 @@ $$\text{净活} \succ \text{有利缓气劫} \succ \text{紧气先手劫} \succ 
 * **D4 对称性归一化**：对角部或边部死活题，计算局部棋形在旋转/镜像下的规范化哈希（Canonical Zobrist Hash），置换表内存占用减半，命中率提升 $2 \sim 4$ 倍。
 
 #### Stage 3：字典序二次优化与可解释变化树提炼（Post-Processing）
-2025 年发表于 *IEEE Transactions on Games* 的研究表明，纯粹的死活求解器存在一个严重违背人类直觉的缺陷：**一旦找到“净活”，哪怕这种活法比正解亏损了8目棋或丢掉了宝贵的先手，求解器也会立刻终止并输出该俗手**。
+Shih 等发表于 *IEEE Transactions on Games*（Vol. 18, No. 1, pp. 223–228, March 2026，*"A Study of Solving Life-and-Death Problems in Go Using Relevance-Zone Based Solvers"*，公开七题案例分析见 [study-LD-RZ](https://rlg.iis.sinica.edu.tw/papers/study-LD-RZ/)）的研究对《死活辞典》中的 7 道经典题进行了深入分析，观察到纯粹以定生死为唯一目标的求解器有时会优先选择直接做活而损失局部地域（与人类高手兼顾地域与先手的直觉存在偏差）。
 
 为此，工程上必须增加 **Stage 3 后处理模块**：
 1. **字典序多目标优选（Lexicographic Optimization）**：
