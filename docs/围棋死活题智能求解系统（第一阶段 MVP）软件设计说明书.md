@@ -1,10 +1,11 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | `v1.1`（评审修订版：补齐规则极性、双活/劫材判据、KataGo 协议细节与 Phase 2 解耦契约） |
-| **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发注意校验 `<stop_token>`/`std::jthread` 工具链支持） |
-| **核心技术路线** | 自适应铁壁死活框 + 按需三态可控劫材注入 + 局部 ROI（显式含 `pass`）约束 + KataGo 并行分析引擎驱动 + 预算受控显式子树验证 |
-| **设计目标** | 4~5 周（20~24 个工作日）内交付高可靠死活求解核心库与服务接口；18K~5D 题库准确率 $\ge 96\%$；架构在 Solver 领域层预留 Phase 2 自研引擎无缝热插拔接口 |
+| **文档版本** | `v1.2`（契约冻结版：锁定 KataGo `v1.18.2`、`chinese-ogs` 统一规则、三类证据等级、解题方视角排序、严格静态终局、构框边界与盲测口径） |
+| **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](file:///Volumes/AuxSSD/project/TsumegoCore-MVP/docs/围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
+| **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发须校验 `<stop_token>`/`std::jthread` 工具链支持） |
+| **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入 + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2` 并行分析引擎驱动 + 全流程预算受控显式子树与聚焦验证 |
+| **设计目标** | 4~5 周（20~24 个工作日）内交付高可靠死活求解核心库与服务接口；18K~5D 核心盲测集（380 题）准确率 $\ge 96\%$（全量 500 题 $\ge 95\%$）；在 Solver 领域层预留 Phase 2 自研引擎无缝热插拔接口 |
 
 ---
 
@@ -12,28 +13,37 @@
 
 第一阶段（MVP）旨在不从零编写复杂神经网络训练管线的前提下，最大化压榨现有顶尖通用围棋 AI（KataGo）在局部战术上的潜力，通过**严密的工程脚手架修正通用 MCTS 在死活题上的三大原生缺陷**（空白棋盘脱先、劫争状态未定义、深层妙手均值稀释）。
 
-### 本期核心交付指标
-1. **完备的定性分类与双极性求解能力**：原生支持**做活题（`kLive`）与杀棋题（`kKill`）**两种题目极性，精准区分 **净活、净死、打劫（精确区分先手劫/有利劫、后手劫/不利劫及缓气劫倾向）、双活（Seki）** 核心结论。
-2. **符合人类棋理的选点**：实现“先定生死，再争先手与局部 ROI 目数”的字典序优选，剔除“能活但丢先手或亏损目数”的俗手。
-3. **教学级变化图与 Phase 2 数据飞轮沉淀**：自动生成 **正解主线图（Main Line）** 与 **高频诱错反驳图（Refutation Trees）**，并规范化落盘求解轨迹与难例样本，为 Phase 2 局部 PCN 网络训练提供数据闭环。
-4. **面向 Phase 2 的领域层零抽象税解耦契约**：通过 C++20 `Concepts` 在 **Solver 领域层**定义 `TsumegoSolverBackend`（`TsumegoProblem -> SolveReport`），将“KataGo 死活框方案（`KataGoFramedSolver`）”与第二阶段自研“128-bit Bitboard + RZS-df-pn 求解器（`RzsDfpnSolver`）”彻底隔离，避免 KataGo 专属查询 DTO 向 Phase 2 泄露。
+### 本期核心交付指标与产品契约
+1. **三类证据等级正交交付（关键产品契约）**：
+   * 本期明确区分并同时交付 **规则已证明（`kRuleProven`）、引擎有限预算估计（`kEngineEstimated`）、未决（`kUnresolved`）** 三类结果；
+   * 只有满足严格数学充分条件的确定性规则判定（如 Benson 无条件净活、满足严密充分条件的静态终局），或完整覆盖对手必要应手的显式证明，才允许标记为 `kRuleProven`；
+   * 有限访问次数下的 KataGo 探针与预算受控深化结果统一标记为 `kEngineEstimated`，绝不对外宣称“数学锁定/已证明”，并在 Phase 2 训练数据落盘中严格继承隔离该标记。
+2. **完备的定性分类与双极性求解能力**：原生支持**做活题（`kLive`）与杀棋题（`kKill`）**两种题目极性，以及**保原棋串（`kKeepOriginalChain`）与目标区重活（`kLiveInZone`）**两种生存语义，精确区分 **净活、净死、打劫（区分先手劫/有利劫、后手劫/不利劫及缓气劫倾向）、双活（Seki）**。
+3. **符合人类棋理的解题方视角选点**：隔离未决候选，在已定性候选内统一按解题方视角执行“生死等级 > 先手性 > ROI 局部目数 > PV 简洁度”四级字典序优选。
+4. **面向 Phase 2 的领域层零抽象税解耦契约**：通过 C++20 `Concepts` 在 **Solver 领域层**定义 `TsumegoSolverBackend`（`TsumegoProblem -> SolveReport`），将 Phase 1 的 `KataGoFramedSolver` 与 Phase 2 自研的 `RzsDfpnSolver`（128-bit Bitboard + RZS-df-pn）彻底隔离。
 
 ---
 
 ## 二、 程序架构设计
 
-### 2.1 技术栈选型规范
+### 2.1 技术栈与引擎基线规范
 * **语言特性（C++20）**：
-  * **C++20 Coroutines（`boost::asio::awaitable<T>` + `boost::asio::co_spawn`）**：直接使用成熟的 Asio 原生协程编排异步多分支博弈树探测，避免在 MVP 周期内自研 `Task<T>` 协程框架引入悬垂帧（UAF）与取消竞态风险。
-  * **`Concepts` & `std::span`**：编译期约束 Solver 领域契约，实现棋盘数组与走子序列的零拷贝传递。
-  * **`std::jthread` & `std::stop_token` / `std::stop_callback`**：管理引擎守护线程生命周期，支持证明成功后的兄弟分支**协作式短路取消（Cooperative Cancellation）**，并在适配器内部自动桥接 KataGo `terminate` 指令。
+  * **C++20 Coroutines（`boost::asio::awaitable<T>` + `boost::asio::co_spawn`）**：直接使用成熟的 Asio 原生协程编排异步博弈树探测，避免 MVP 期自研 `Task<T>` 协程框架引入悬垂帧（UAF）与取消竞态风险。
+  * **`Concepts` & `std::span` & C++20 错误返回封装**：编译期约束 Solver 领域契约，使用轻量 C++20 兼容结果封装 `Expected<T, E>`（如 `tl::expected` 或内部轻量实现，不依赖 C++23 `std::expected`）表达构框失败等显式错误码。
+  * **`std::jthread` & `std::stop_token` / `std::stop_callback`**：管理引擎守护线程生命周期，支持协作式短路取消，并在适配器内部自动桥接 KataGo `terminate` 指令。
   * **`<bit>` 标准库**：加速棋盘掩码运算（`std::popcount`, `std::countr_zero`）。
-  * **macOS 与 Linux 工具链兼容**：Apple Silicon macOS 本地开发若默认 Apple Clang 对 `std::jthread`/`std::stop_token` 支持不完整，需在 CMake 中强制检出或切换 Homebrew LLVM/GCC $\ge 12$（或显式启用对应标准库特性）。
+  * **macOS 与 Linux 工具链兼容**：Apple Silicon macOS 本地开发若默认 Apple Clang 对 `std::jthread`/`std::stop_token` 支持不完整，需在 CMake 中强制检出或切换 Homebrew LLVM/GCC $\ge 12$。
 * **核心依赖组件**：
   * **构建工具**：CMake ($\ge 3.25$) + Ninja + vcpkg。
-  * **JSON 处理**：`simdjson`（每条读协程复用单实例 `simdjson::ondemand::parser` 与带 `SIMDJSON_PADDING` 的缓冲区，极速反序列化 `ownership` 与 `moveInfos`）+ `nlohmann/json`（构造请求）。
+  * **JSON 处理**：`simdjson`（每条读协程复用单实例 `simdjson::ondemand::parser` 与带 `SIMDJSON_PADDING` 的缓冲区）+ `nlohmann/json`（构造请求）。
   * **异步 I/O 与子进程管道**：`Boost.Asio` + **`Boost.Process v2`**（使用 `boost::process::v2::process` 搭配 `asio::readable_pipe` / `asio::writable_pipe`，避免 Boost 1.86+ 弃用的 `process::v1::async_pipe`）。
-  * **底层推理引擎**：KataGo Parallel Analysis Engine（要求版本 $\ge$ v1.16，以支持黑白独立 `allowMoves`、`focusMoves` 及 `[-400, +400]` 贴目范围；配置层抽象推理后端：Linux 生产环境采用 **TensorRT 10**，macOS 本地开发联调支持 **Metal / Eigen** 后端，且全局配置强制锁定 `reportAnalysisWinratesAs = BLACK`）。
+* **底层推理引擎与规则基线冻结**：
+  * **引擎发布标签冻结**：锁定 KataGo 官方稳定发布 **`v1.18.2`**（已核验支持双边独立 `allowMoves`、最高 `[-400, +400]` 贴目、Transformer 架构权重、TensorRT 10、Metal 内存泄漏修复及 `v1.18.0` 双活劫口目数修复）。
+  * **协议边界说明**：由于上游 `focusMoves` 截至 `v1.18.2` 尚未合入正式发布（仅存在于未发布 `master` 分支 `efb7450b` 起），**Phase 1 严禁向 `v1.18.2` 二进制发送 `focusMoves` 字段**；启发式急所提权改由 C++ 控制器在统一预算内通过增量显式子查询（`moves = [m]`）实现，待未来升级至包含该特性的正式发布版后再作可选扩展。
+  * **权重、配置与构建后端记录（部署 Manifest 冻结）**：
+    * 生产环境（Linux）：`KataGo v1.18.2` + **TensorRT 10**（或 CUDA + cuDNN $\ge 9.8$）+ 固定权重文件与 SHA-256（推荐 `b10c384h6nbttflrs.bin.gz` Transformer 权重或 `b18c384nbt` 基准权重，并在配置文件中显式记录）；
+    * 本地开发环境（macOS Apple Silicon）：`KataGo v1.18.2` + **Metal**（回退 Eigen）+ 同一权重与同一分析配置文件；
+    * 全局分析配置强约束：`reportAnalysisWinratesAs = BLACK`，全链路规则统一锁定 **`rules: "chinese-ogs"`**（中国数子 `SCORING_AREA` + 位置全局同形禁着 `KO_POSITIONAL` + `TAX_NONE` + `multiStoneSuicideLegal = false`），彻底消除 KataGo `"chinese"`（实为 `KO_SIMPLE`）与本地 Superko 状态机的合法着分歧。
 
 ### 2.2 系统分层架构图
 
@@ -51,23 +61,24 @@
 │                                                   │  │    RzsDfpnSolver      │
 │  ┌─────────────────────────────────────────────┐  │  │ (128-bit Bitboard +   │
 │  │        博弈控制与后处理层 (Solver Layer)       │  │  │  Benson + RZS-df-pn + │
-│  │  TriStateKoProber (严苛/宽松/按需均衡三探器)   │  │  │  轻量 PCN + 字典序)    │
-│  │  BudgetedSubtreeVerifier (预算+TT受控展开器)  │  │  │  零 KataGo DTO 耦合    │
-│  │  LexicographicRanker (生死>先手>ROI目数)     │  │  └───────────────────────┘
-│  │  TreeDistiller (正解/诱错反驳与轨迹落盘)       │  │
+│  │  QueryBudgetTracker (全流程统一查询预算账本)   │  │  │  轻量 PCN + 字典序)    │
+│  │  TriStateKoProber (严苛/宽松/按需均衡三探器)   │  │  │  零 KataGo DTO 耦合    │
+│  │  BudgetedSubtreeVerifier (聚焦+深化+回退+TT)  │  │  └───────────────────────┘
+│  │  LexicographicRanker (隔离未决/解题方视角)    │  │
+│  │  TreeDistiller (正解/反驳与带证据级飞轮落盘)   │  │
 │  └──────────────────────┬──────────────────────┘  │
 │                         ▼                         │
 │  ┌─────────────────────────────────────────────┐  │
 │  │     盘面拓扑与死活框构建层 (Topology/Framing)  │  │
-│  │  TopologyAnalyzer (极性/Benson/倒脱靴安全筛)  │  │
-│  │  TsumegoFramer (ROI/铁壁/解析贴目/先手单官)    │  │
-│  │  KoThreatInjector (大价值三态劫材库生成器)     │  │
+│  │  TopologyAnalyzer (极性/生存语义/安全终局)    │  │
+│  │  TsumegoFramer (范围检查/双向不变量/失败码)    │  │
+│  │  KoThreatInjector (四步自检大价值劫材库)       │  │
 │  └──────────────────────┬──────────────────────┘  │
 │                         ▼                         │
 │  ┌─────────────────────────────────────────────┐  │
 │  │        KataGo 异步引擎客户端 (Engine Layer)    │  │
-│  │  KataGoAnalysisClient (Boost.Process v2 /   │  │
-│  │  Asio 管道 / stop_callback 取消 / 视角归一化) │  │
+│  │  KataGoAnalysisClient (v1.18.2 / Process v2 /│  │
+│  │  chinese-ogs / stop_callback / 视角归一化)   │  │
 │  └─────────────────────────────────────────────┘  │
 └───────────────────────────────────────────────────┘
 ```
@@ -75,91 +86,115 @@
 ### 2.3 核心目录与命名空间规划 (`namespace tsumego::v1`)
 ```text
 src/
-├── common/          # 基础类型：Coord, MoveOrPass, Color, ProblemGoal, BitMask361, BoardState, SgfTree
-├── topology/        # 连通块分析、气数计算、攻防极性识别、Benson无条件净活、倒脱靴安全终局筛、局部急所扫描器
-├── framing/         # ROI计算、双向不变量铁壁填充、解析动态Komi计算器、大价值三态劫材模板库、先手单官探针
-├── engine/          # KataGo异步子进程管道客户端（Boost.Process v2 + Asio + simdjson）、协议DTO与视角归一化器
-├── solver/          # TsumegoSolverBackend Concept、KataGoFramedSolver、三态劫材探针、预算受控子树验证器、字典序排序器、反驳树裁剪器
-└── service/         # 对外C++ SDK头文件、CLI/gRPC服务封装及Phase 2轨迹数据集导出器
+├── common/          # 基础类型：Coord, MoveOrPass, Color, ProblemGoal, SurvivalSemantics, HistoryOrigin, BoardState (chinese-ogs PSK), SgfTree
+├── topology/        # 连通块分析、气数计算、攻防极性识别、Benson无条件净活、严密静态判死、局部急所扫描器
+├── framing/         # ROI计算、支持范围校验、FramingError、双向不变量铁壁、解析动态Komi、四步自检三态劫材模板库、先手单官探针
+├── engine/          # KataGo v1.18.2 异步子进程客户端（Boost.Process v2 + Asio + simdjson）、协议DTO、视角归一化与取消延迟埋点
+├── solver/          # TsumegoSolverBackend Concept、KataGoFramedSolver、全流程预算账本、三态探针、显式聚焦/深化/回退器、解题方视角排序器、反驳树裁剪器
+└── service/         # 对外C++ SDK头文件、CLI/gRPC服务封装及带证据等级的Phase 2轨迹导出器
 bench/
-└── datasets/        # 黄金基准题库（含Ground-Truth标注）、回归评测脚本与难例沉淀目录
+└── datasets/        # 物理隔离的调参集（200题）与冻结盲测集（500题 = 380核心 + 120扩展）、回归评测脚本与难例沉淀目录
 ```
 
 ---
 
 ## 三、 核心功能点与接口详细设计
 
-### 功能点 F1：盘面拓扑感知与安全静态终局算子 (`TopologyAnalyzer`)
-**职责**：理解输入残局的物理结构与题目极性，识别受攻目标块与目标区域，并在绝不误剪深层手筋（如倒脱靴）的前提下执行零 GPU 开销的静态判活/判死。
-1. **题目极性与攻防角色识别**：
-   * 输入模型显式携带 `ProblemGoal`（`kLive` 做活 / `kKill` 杀棋 / `kKoOrBetter` / `kAuto`）与可选 `target_coord` / `target_zone`。
-   * 对输入棋盘执行泛洪填充（Flood Fill），提取所有棋块（`Chain`）及其气集合（`Liberties`）。当未显式指定 `target_coord` 时，综合**包围拓扑度（紧邻边界距离 + 外围异色棋子辐射包络角）**与 `ProblemGoal` 自动锁定**防守方受攻棋块集合 `target_chains`**、**目标区域 `target_zone`** 及**攻方外围包围墙 `attacker_walls`**。
-   * 明确区分 **解题方（Solver / OR 节点，即初始 `to_play`）** 与 **防守方（Defender，即被包围目标块所属方）**：做活题中二者同色，杀棋题中二者异色。
-2. **Benson 无条件净活算子与倒脱靴安全静态终局**：
-   * **静态净活（`ProvenAlive`）**：实现经典 Benson 图论迭代消去算法。当某分支走子后，防守方目标块满足 Benson 条件（拥有 $\ge 2$ 个互不依赖的全封闭真眼核心区），**无需继续请求 KataGo，直接在 C++ 侧标记为 `ProvenAlive`**。
-   * **静态净死（`ProvenDead`，强制倒脱靴保护）**：严禁仅凭“目标块被提空且当下无立即反提”就判死！在**倒脱靴（Under the Stones）**与弃子做活题型中，原目标块被整块提光后可在空出的腹地落子反杀成活。因此静态 `ProvenDead` 仅在同时满足以下条件时触发：
-     1. 原 `target_chains` 全部被提空且不存在合法倒扑/立即反提；
-     2. 原 `target_zone` 已被攻方完全占满，**或**攻方在原 ROI 内已形成 Benson 无条件净活，**或**被提空后残余连通空点数 $\le 2$ 且周围攻方棋块气数充足、几何上不可能再构成倒脱靴反杀。
-     * 凡存在倒脱靴或二次做眼空间的局面，一律禁止提前剪枝，交由搜索引擎验证。
+### 功能点 F1：盘面拓扑感知、统一规则历史与严密静态终局 (`TopologyAnalyzer`)
+**职责**：在统一 `chinese-ogs` 规则与显式历史起点下理解残局结构、极性与生存语义，仅在满足数学充分条件时给出 `kRuleProven` 静态终局，绝不误剪深层手筋或弃子重活路径。
+
+1. **题目极性、生存语义与历史起点建模**：
+   * **极性与生存语义**：显式携带 `ProblemGoal`（`kLive` 做活 / `kKill` 杀棋 / `kKoOrBetter` / `kAuto`）与 `SurvivalSemantics`（`kKeepOriginalChain` 必须保住原受攻棋串 / `kLiveInZone` 允许弃子后在 `target_zone` 内重新活棋，倒脱靴与弃子做活类默认后者）。
+   * **历史起点（`HistoryOrigin`）**：
+     * `kSetupPosition`（从摆子局面新起题）：SGF 仅含 `AB`/`AW` 摆子，支持调用方通过 `initial_ko_point` 显式声明题面已存在的初始劫禁点；若未提供历史与 `initial_ko_point`，本地状态机与 KataGo 均将摆子态作为唯一位置历史起点，并在 `SolveReport` 中记录 `history_assumption = kFreshSetup`。
+     * `kGameHistory`（延续实战历史）：传入前序走子序列 `pre_moves` 与起始盘面，本地与引擎同步回放以完整恢复简单劫禁与位置全局同形（PSK）历史。
+   * **攻防角色识别**：泛洪填充提取棋块（`Chain`）与气集（`Liberties`），结合 `ProblemGoal` 与包围拓扑度锁定防守方 `target_chains`、`target_zone` 及攻方外围墙 `attacker_walls`，明确区分**解题方（OR 节点，即 `to_play`）**与**防守方（Defender）**。
+2. **严密静态终局算子（仅满足充分条件才标记 `kRuleProven`）**：
+   * **静态净活（`ProvenAlive` / `kRuleProven`）**：运行经典 Benson 图论迭代消去算法。仅当防守方目标块（或 `kLiveInZone` 下 `target_zone` 内任一防守方活块）满足 Benson 无条件净活（拥有 $\ge 2$ 个互不依赖的全封闭真眼核心区）时，直接标记 `kUnconditionalAlive` + `kRuleProven`。
+   * **静态净死（`ProvenDead` / `kRuleProven`，废除过宽条件）**：
+     * **若 `SurvivalSemantics == kKeepOriginalChain`**：当且仅当原 `target_chains` 全部被提空、不再存在于棋盘（按题目定义已丧失原棋串存活目标）时，判定 `kDead` + `kRuleProven`。
+     * **若 `SurvivalSemantics == kLiveInZone`**（涵盖倒脱靴与弃子做活）：**明确废除“攻方在原 ROI 内某侧形成 Benson 净活即判死”的不安全条件**（ROI 一侧攻方净活不能排除守方在另一侧弃子重活）。仅当**同时满足以下可执行数学充分条件**时方可标记 `kDead` + `kRuleProven`：
+       1. `target_zone` 内已无任何防守方棋子，且当前不存在针对边界攻方棋块的合法立即反提/倒扑；
+       2. 对 `target_zone` 内全部剩余空点做四邻域连通分量分解，**每个空点连通分量大小均 $\le 2$**；
+       3. 对每个紧邻上述空点连通分量的攻方棋块 `C`，即使假设防守方将与 `C` 相邻的 `target_zone` 内全部空点一次性填满，`C` 仍在 `target_zone` 之外（或未填充空点处）保留至少 `2` 口气（即 `liberties_outside_zone(C) >= 2`，数学上保证任何落子序列都不可能打吃或提走 `C`，彻底杜绝倒脱靴与破壁反杀）。
+     * **保守回退铁律**：凡不满足上述严格可执行充分条件的局面，**禁止静态判死**，必须交由搜索引擎验证或在预算耗尽时返回 `kUnresolved`。
 3. **局部战术急所启发器（`FocusMoveScanner`）**：
-   * 扫描局部棋盘的对称中心点、扑吃点（Snapback/Throw-in）、一二路虎口急所，生成 `focus_moves` 列表，配合 `focusProb` 与 `focusWeights` 传给 KataGo 以克服低 Policy 盲区。
+   * 扫描局部对称中心点、扑吃点（Snapback/Throw-in）、一二路虎口急所，生成排序后的 `heuristic_focus_moves` 列表，**供 C++ 控制器在统一预算内构造显式增量聚焦子查询（不依赖未发布引擎字段）**。
 
 ---
 
-### 功能点 F2：自适应铁壁死活框与解析贴目配平 (`TsumegoFramer`)
-**职责**：将局部残局转化为全盘无脱先诱因、胜负边界清晰且局部气数结构完全保真的 $19 \times 19$ 标准盘面。
+### 功能点 F2：边界可验证的自适应铁壁死活框与解析贴目 (`TsumegoFramer`)
+**职责**：将支持范围内的局部残局转化为全盘无脱先诱因、气数结构完全保真的 $19 \times 19$ 盘面；**对不支持或无法无损构造的局面显式返回错误码，严禁静默畸变构框**。
 
-1. **动态 ROI（Region of Interest）计算与 `pass` 放行硬约束**：
-   * 计算所有原题棋子的最小包围盒 $(x_{\min}, y_{\min}) \sim (x_{\max}, y_{\max})$，向外扩展缓冲带 `margin`（封闭型外围铁壁方向扩展 `2` 路；无外围子阻挡的开放逃出方向扩展 `3 ~ 4` 路，棋盘边缘自然截断）。
-   * **强制规则**：传给 KataGo 的黑白双方 `allowMoves` 列表，除 `ROI ∪ 劫材区合法点` 外，**必须显式包含 `"pass"`**！禁止 `pass` 会迫使双活局面下的双方在 ROI 内自填真眼或胡乱引爆劫材，直接破坏双活与局部终局判定。
-2. **外围铁壁（Immortal Frame）、双向不变量与先手测试点**：
-   * **封锁层**：紧贴 ROI 边界外侧铺设双层攻方棋子，封死目标块向全盘中腹逃逸的可能，并确保封锁墙自身具备独立真眼。
-   * **非交战区网格填充**：在 ROI 与封锁层之外的空白区一分为二，分别填充黑白双方的“蜂窝状绝对真眼活棋阵列”（每间隔 3 子留 1 个独立单眼孔洞，并精确处理边角拼接），使 AI 认为全盘官子已收完。
-   * **双向自检不变量**：
-     1. *正向不变量*：所有人工生成的铁壁与背景填充块必须 100% 通过 Benson 无条件净活自检；
-     2. *反向不变量*：人工铁壁严禁与原题活跃外围棋子误粘连，不得给原题目标块额外增加气数或借用假/真眼。
-   * **中性先手测试单官（可选辅助探针）**：在远离 ROI 与劫材区的隔离边界预留 1 处价值约 `2` 目、黑白均可走的独立中立官子点（纳入 `allowMoves` 且仅在先手优选阶段按需启用），用于辅助放大“先手活/先手杀”与“后手活/后手杀”的估值区分度。
-3. **精确贴目配平公式（Dynamic Komi Calibration）**：
-   * 固定采用中国数子规则（`rules: "chinese"`，子空皆地）。
-   * 设非 ROI 区域内黑方铁壁与填充阵列共占点数 $A_B$，白方共占点数 $A_W$；ROI 总面积为 $S_{\text{ROI}}$，其中防守方原题子数为 $N_D$、ROI 空点数为 $E_{\text{ROI}}$。
-   * 估算防守方存活时在 ROI 内预期子空合计 $S_{\text{alive}} \approx N_D + \alpha E_{\text{ROI}}$（默认 $\alpha = 0.55$，可按角/边/中腹微调），而防守方死亡时预期子空 $S_{\text{dead}} \approx 0$。将生死阈值锚定在“活”与“死”的正中点：
-     $$\Delta_{\text{target}} = s_D \cdot \bigl(S_{\text{alive}} - S_{\text{ROI}}\bigr)$$
-     其中防守方为黑时 $s_D = +1$，为白时 $s_D = -1$。最终动态贴目为：
-     $$\text{Komi}_{\text{calibrated}} = \operatorname{clamp}_{[-400, +400]}\Bigl(\operatorname{round}_{0.5}\bigl((A_B - A_W) + \Delta_{\text{target}}\bigr)\Bigr)$$
-     确保满足 KataGo v1.16+ 对贴目为整数或半整数（`0.5` 步长）且在 `[-400, +400]` 内的协议约束。
-   * **饱和防御原则**：对于小角部题或对杀题（生死差仅 `6 ~ 10` 目），静态贴目若估偏数目仍可能导致胜率曲线饱和；因此后续定性判定以 **`ownership` 空间张量 + ROI 局部 `scoreLead` 阶跃** 为一等判据，全盘胜率仅作为协同信号。
-
----
-
-### 功能点 F3：按需三态可控劫材库注入 (`KoThreatInjector`)
-**职责**：将隐式劫争显式化，严格剥离“净活”、“双活”、“先手劫/有利劫”、“后手劫/不利劫”与“净死”，并覆盖缓气劫场景。
-
-1. **劫材价值下界硬约束**：
-   * 在远离 ROI 的对角线填充区内预留隔离试验田，嵌入**大块接不归 / 大龙生死级单向本身劫材模块**（严禁使用价值过小的普通二路小夹提），强制满足单枚劫材损益下界：
-     $$\text{SingleThreatValue} > 2 \times S_{\text{ROI}}$$
-     确保单枚劫材价值严格大于整个 ROI 目标块的生死总价值，防止 AI 脱先消劫导致劫材注入失效；单边最多配置 **3 枚阶梯劫材**以覆盖紧气劫、缓一气劫与缓二气劫。
-2. **三态劫材盘面变体（常规双并发 + 确认打劫后按需第三探针）**：
-   * **$\mathcal{B}_{\text{strict}}$（严苛探针：守方 0 劫材，攻方 3 劫材）**：若守方在此盘面下依然存活，说明无需外部劫材即可成活（**无条件净活或双活**）。
-   * **$\mathcal{B}_{\text{lenient}}$（宽松探针：守方 3 劫材，攻方 0 劫材）**：若守方在 $\mathcal{B}_{\text{strict}}$ 中失败，但在 $\mathcal{B}_{\text{lenient}}$ 中成功存活，则数学上锁定最佳结果为 **打劫（Ko）**。
-   * **$\mathcal{B}_{\text{equal}}$（均衡探针：守方 2 劫材，攻方 2 劫材，按需触发）**：仅当 $\mathcal{B}_{\text{strict}}$ 与 $\mathcal{B}_{\text{lenient}}$ 锁定为打劫时追发，用于精确剥离先手劫与后手劫：
-     * 均衡劫材下守方依然胜出（且 PV 显示守方首提或劫争占优） $\implies$ **`kFavorableKo`（先手劫 / 有利劫）**；
-     * 均衡劫材下守方落败 $\implies$ **`kUnfavorableKo`（后手劫 / 不利劫）**；
-     * 同时依据 PV 中连续消耗的劫材枚数标注紧气劫 / 缓气劫倾向。
+1. **支持范围与不可构造错误契约（`FramingError`）**：
+   * **Phase 1 明确支持范围**：角部、边部或局部中腹封闭/半开放死活题，要求 $S_{\text{ROI}} \le 64$（可配置上限）且 ROI 外剩余盘面足以容纳双层铁壁、背景平衡填充与满足价值下界的劫材模板。**依赖跨全盘远端征子（超出外扩缓冲范围）或大面积开放中腹全局作战题不在 Phase 1 死活框保证范围内**。
+   * 返回 `Expected<FramedProbeSet, FramingError>`，显式区分失败原因：
+     * `kRoiTooLarge`：ROI 面积超过安全构框上限；
+     * `kOpenLadderEscapeRisk`：静态征子/逃出扫描检测到通往 ROI 边界外的长距离逃出或征子路线，强行加墙会破坏远端战术语义；
+     * `kKoBankInfeasible`：剩余空白区无法排布满足价值下界且物理隔离的劫材模板；
+     * `kFrameInvariantFailed`：双向不变量自检未通过。
+   * 当无法构框（或仅能构造无劫材框而无法安全注入劫材）时，向上层如实返回 `kFramingUnsupported`（归入 `EvidenceLevel::kUnresolved`），绝不以畸变盘面掩盖失败。
+2. **动态 ROI 计算与 `pass` 放行硬约束**：
+   * 计算原题棋子最小包围盒并外扩 `margin`（封闭方向 `2` 路；半开放方向 `3 ~ 4` 路，边缘自然截断）。
+   * **强制规则**：传给 KataGo `v1.18.2` 的黑白双边 `allowMoves` 列表，除 `ROI ∪ 劫材区合法点` 外，**必须显式包含 `"pass"`**，保障双活与局部终局停一手合法。
+3. **外围铁壁、双向不变量与中性先手测试单官**：
+   * **封锁层与蜂窝活棋填充**：紧贴 ROI 外侧铺设双层攻方铁壁并留足独立真眼；其余空白区一分为二填充黑白蜂窝真眼阵列。
+   * **双向自检不变量**：① *正向*：全部人工铁壁与填充块 100% 通过 Benson 净活自检；② *反向*：原题所有活跃棋块（含目标块与外围气紧攻方子）的气数、邻接结构及可成眼拓扑与原题 100% 一致，无意外粘连或借气。
+   * **中性先手测试单官（按需启用）**：在远离 ROI 与劫材区的隔离边界预留 1 处价值约 `2` 目的独立中立官子点，辅助放大“先手活/先手杀”与“后手活/后手杀”的估值差异。
+4. **精确贴目配平公式（Dynamic Komi Calibration）**：
+   * 固定采用 `rules: "chinese-ogs"`（中国数子 + 位置全局同形禁着）。
+   * 设非 ROI 区黑/白人工块总点数为 $A_B, A_W$，ROI 总面积 $S_{\text{ROI}}$，防守方原题子数 $N_D$，ROI 空点数 $E_{\text{ROI}}$；估算防守方存活时在 ROI 内预期子空合计 $S_{\text{alive}} \approx N_D + \alpha E_{\text{ROI}}$（默认 $\alpha = 0.55$），死亡时 $S_{\text{dead}} \approx 0$：
+     $$\Delta_{\text{target}} = s_D \cdot \bigl(S_{\text{alive}} - S_{\text{ROI}}\bigr), \quad \text{Komi}_{\text{calibrated}} = \operatorname{clamp}_{[-400, +400]}\Bigl(\operatorname{round}_{0.5}\bigl((A_B - A_W) + \Delta_{\text{target}}\bigr)\Bigr)$$
+     其中防守方为黑时 $s_D = +1$、为白时 $s_D = -1$，严格满足 KataGo `v1.18.2` 的 `0.5` 步长与 `[-400, +400]` 协议边界。
+   * **饱和防御原则**：小角部题/对杀题若静态贴目估偏数目仍可能引发胜率饱和，因此定性判定以 **`ownership` 空间张量 + ROI 局部 `scoreLead` 阶跃** 为一等判据，胜率仅作协同参考。
 
 ---
 
-### 功能点 F4：领域层解耦契约与基于 C++20 协程的预算受控搜索 (`SearchController`)
-**职责**：在 Solver 领域层与 Phase 2 解耦；在 Phase 1 内部以 `boost::asio::awaitable<T>` 并发调度 KataGo Parallel Analysis Engine，克服深层唯一解的 MCTS 均值稀释并严控查询预算。
+### 功能点 F3：四步自检三态可控劫材库注入 (`KoThreatInjector`)
+**职责**：将隐式劫争显式化，在支持构框的盘面上为 KataGo 探针提供可验证的劫材环境，辅助估计净活、双活、先手劫、后手劫与净死。
+
+1. **劫材价值下界与模板四步自动验证**：
+   * 在远离 ROI 的隔离填充区内嵌入大块接不归 / 大龙生死级单向本身劫材模块，单边默认配置最多 **3 枚阶梯劫材**（覆盖紧气劫、缓一/二气劫）。
+   * **模板四步可执行验证**（每枚实例化劫材必须全部通过，否则返回 `FramingError::kKoBankInfeasible`）：
+     1. **发起合法性**：劫材发起点在 `chinese-ogs` 规则下为合法着法；
+     2. **合法应答封闭性**：对手存在唯一/明确合法应答，应答后该劫材彻底终结且不改变 ROI 与其他劫材的气数或眼位；
+     3. **忽略后的实际损益验证**：若对手脱先忽略，发起方再补一手产生的可计算子空净损益严格满足：
+        $$\text{ActualThreatSwing} > 2 \times S_{\text{ROI}}$$
+     4. **独立使用次数验证**：同侧多枚劫材在棋盘上物理隔离、互不共气，实测可独立发起与应答的次数与配置（如 `3 vs 0` 或 `2 vs 2`）完全一致。
+2. **三态劫材探针变体（常规双并发 + 确认打劫倾向后按需第三探针）**：
+   * **$\mathcal{B}_{\text{strict}}$（严苛探针：守方 0 劫材，攻方 3 劫材）**：若守方在此盘面下依然呈现存活特征，则指向无条件净活或双活倾向（`kEngineEstimated`）。
+   * **$\mathcal{B}_{\text{lenient}}$（宽松探针：守方 3 劫材，攻方 0 劫材）**：若 $\mathcal{B}_{\text{strict}}$ 呈死亡特征而 $\mathcal{B}_{\text{lenient}}$ 翻转为存活特征，则判定为**打劫倾向（`kEngineEstimated`，非数学证明，需保留预算深化与未检查候选记录）**。
+   * **$\mathcal{B}_{\text{equal}}$（均衡探针：守方 2 劫材，攻方 2 劫材，按需触发）**：仅当双探针出现打劫翻转且全局预算允许时追发，用于区分 **`kFavorableKo`（先手劫 / 有利劫）** 与 **`kUnfavorableKo`（后手劫 / 不利劫）**，并结合 PV 连续消耗劫材枚数标注紧气劫 / 缓气劫倾向。
+
+---
+
+### 功能点 F4：领域层解耦契约、全流程统一预算与协程搜索 (`SearchController`)
+**职责**：在 Solver 领域层与 Phase 2 解耦；在 Phase 1 内部以统一预算账本编排 KataGo `v1.18.2` 并发探针、C++ 显式急所聚焦、预算受控子树验证与回退全扫。
 
 #### 关键 C++20 接口契约定义
 ```cpp
 namespace tsumego::v1 {
 
 enum class ProblemGoal : uint8_t {
-    kAuto       = 0, // 自动推断（默认按被包围块与先手方关系判定）
-    kLive       = 1, // 做活题（解题方 = 防守方，最大化 LifeStatus）
-    kKill       = 2, // 杀棋题（解题方 = 进攻方，最小化 LifeStatus）
+    kAuto       = 0, // 自动推断
+    kLive       = 1, // 做活题（解题方 = 防守方）
+    kKill       = 2, // 杀棋题（解题方 = 进攻方）
     kKoOrBetter = 3  // 至少成劫
+};
+
+enum class SurvivalSemantics : uint8_t {
+    kLiveInZone        = 0, // 允许弃子后在 target_zone 内重活（默认，兼容倒脱靴）
+    kKeepOriginalChain = 1  // 必须保住原 target_chains 存活
+};
+
+enum class LifePreferenceOrder : uint8_t {
+    kFavorableKoOverSeki = 0, // 默认：净活 > 有利劫 > 双活 > 不利劫 > 净死
+    kSekiOverKo          = 1  // 可选覆写：净活 > 双活 > 有利劫 > 不利劫 > 净死
+};
+
+enum class HistoryOrigin : uint8_t {
+    kSetupPosition = 0, // 从摆子局面新起题（可附带 initial_ko_point）
+    kGameHistory   = 1  // 延续实战历史（附带 pre_moves）
 };
 
 enum class LifeStatus : uint8_t {
@@ -168,26 +203,85 @@ enum class LifeStatus : uint8_t {
     kSeki               = 3, // 双活
     kUnfavorableKo      = 2, // 不利劫 / 后手劫
     kDead               = 1, // 净死
-    kUnknown            = 0
+    kUnknown            = 0  // 未决（严禁参与极值排序，须单独隔离）
+};
+
+enum class EvidenceLevel : uint8_t {
+    kUnresolved      = 0, // 未决（超时/预算耗尽/构框不支持/结果冲突）
+    kEngineEstimated = 1, // 引擎有限预算估计（探针/深化结论）
+    kRuleProven      = 2  // 规则或覆盖必要应手的严格证明
+};
+
+enum class StopReason : uint8_t {
+    kRuleTerminated     = 0, // 确定性规则直接终局
+    kSearchConverged    = 1, // 引擎探针与深化已收敛
+    kBudgetExhausted    = 2, // 全局查询预算耗尽
+    kTimeout            = 3, // 墙钟超时
+    kCancelled          = 4, // 外部或兄弟分支短路取消
+    kFramingUnsupported = 5, // 死活框或劫材库不可无损构造
+    kEngineError        = 6  // 底层引擎异常
+};
+
+enum class FramingError : uint8_t {
+    kRoiTooLarge          = 1,
+    kOpenLadderEscapeRisk = 2,
+    kKoBankInfeasible     = 3,
+    kFrameInvariantFailed = 4
+};
+
+struct QueryBudgetConfig {
+    uint32_t total_query_budget = 32;           // 全流程总查询硬上限（覆盖根探针+聚焦+Tier-2+回退）
+    uint32_t max_focus_queries = 4;             // C++ 显式急所聚焦子查询上限
+    uint32_t max_tier2_queries = 20;            // Tier-2 深化上限
+    uint32_t max_fallback_queries = 18;         // 回退全扫上限（仍受 total_query_budget 剩余额度约束）
+    uint32_t timeout_ms = 5000;
+};
+
+struct BudgetUsageStats {
+    uint32_t root_probe_queries = 0;
+    uint32_t focus_queries = 0;
+    uint32_t tier2_queries = 0;
+    uint32_t fallback_queries = 0;
+    uint32_t total_wall_ms = 0;
+    std::vector<MoveOrPass> unchecked_candidates; // 因预算/超时未能核查的候选点
 };
 
 struct TsumegoProblem {
     BoardState initial_board;
     Color to_play;
     ProblemGoal goal = ProblemGoal::kAuto;
+    SurvivalSemantics survival_semantics = SurvivalSemantics::kLiveInZone;
+    LifePreferenceOrder preference_order = LifePreferenceOrder::kFavorableKoOverSeki;
+    HistoryOrigin history_origin = HistoryOrigin::kSetupPosition;
+    std::optional<Coord> initial_ko_point;      // kSetupPosition 下的可选初始劫禁点
+    std::vector<MoveOrPass> pre_moves;          // kGameHistory 下的前序走子历史
     std::optional<Coord> target_coord;
     std::optional<BitMask361> target_zone;
-    uint32_t max_subqueries = 24;               // Tier-2 全局子查询硬上限
-    uint32_t timeout_ms = 5000;
+    QueryBudgetConfig budget;
+};
+
+struct MoveEvalSummary {
+    MoveOrPass move;
+    LifeStatus status = LifeStatus::kUnknown;
+    EvidenceLevel evidence_level = EvidenceLevel::kUnresolved;
+    bool is_sente_solver = false;               // 解题方是否先手定型
+    double roi_score_lead_solver = 0.0;         // 解题方视角 ROI 局部目数期望（越大对解题方越有利）
+    bool is_suboptimal = false;                 // 同生死等级下因失先手或亏目被降级标记
+    std::vector<MoveOrPass> pv;
 };
 
 struct SolveReport {
     LifeStatus best_status = LifeStatus::kUnknown;
-    bool is_sente = false;                      // 解题方是否先手定型
-    double roi_score_lead = 0.0;                // 剥离劫材区后的 ROI 局部目数期望
-    std::vector<MoveEvalSummary> best_moves;    // 字典序排序后的最优着法集
-    SgfTree solution_sgf;                       // 含正解主线与诱错反驳树
-    TrajectoryRecord flywheel_record;           // 供 Phase 2 训练/难例挖掘落盘
+    EvidenceLevel evidence_level = EvidenceLevel::kUnresolved;
+    StopReason stop_reason = StopReason::kBudgetExhausted;
+    std::optional<FramingError> framing_error;
+    bool is_sente_solver = false;
+    double roi_score_lead_solver = 0.0;
+    std::vector<MoveEvalSummary> best_moves;       // 仅包含已定性且按解题方视角排序的候选
+    std::vector<MoveEvalSummary> unresolved_moves; // 单独隔离保存的超时/未决候选
+    BudgetUsageStats budget_stats;
+    SgfTree solution_sgf;
+    TrajectoryRecord flywheel_record;              // 显式继承 status / evidence_level / stop_reason
 };
 
 // Phase 1 与 Phase 2 领域层解耦的核心 C++20 Concept（零 KataGo DTO 泄露）
@@ -197,49 +291,47 @@ concept TsumegoSolverBackend = requires(
     { solver.async_solve(problem, st) } -> std::same_as<boost::asio::awaitable<SolveReport>>;
 };
 
-// ---------------- 以下为 Phase 1 内部 KataGo 引擎客户端契约 ----------------
+// ---------------- 以下为 Phase 1 内部 KataGo v1.18.2 客户端契约 ----------------
 
 struct KataGoOverrideSettings {
-    double wide_root_noise = 0.08;              // 对应 JSON: "overrideSettings": {"wideRootNoise": ...}
+    double wide_root_noise = 0.08;              // JSON: "overrideSettings": {"wideRootNoise": ...}
 };
 
 struct KataGoQuery {
     std::string query_id;
+    std::string rules = "chinese-ogs";          // 锁定 AREA + KO_POSITIONAL，与本地状态机对齐
     BoardState initial_framed_board;            // 固定初始死活框盘面（initialStones）
-    std::vector<MoveOrPass> moves;              // 从框初始态到当前子节点的增量走子序列（保留 Ko/Superko 历史）
+    std::vector<MoveOrPass> moves;              // pre_moves + 当前展开路径（完整保留 Ko/PSK 历史）
     Color initial_player;
     float calibrated_komi;                      // 0.5 步长对齐，范围 [-400, +400]
     uint32_t max_visits = 800;
     bool include_ownership = true;
-    bool include_moves_ownership = true;        // 开启单着法 ownership，支持逐候选定性
+    bool include_moves_ownership = true;
     KataGoOverrideSettings override_settings;
-    std::vector<MoveOrPass> allow_moves_black;  // ROI ∪ 黑劫材点 ∪ {"pass"}
+    std::vector<MoveOrPass> allow_moves_black;  // ROI ∪ 黑劫材点 ∪ {"pass"}（v1.18.2 原生支持双边）
     std::vector<MoveOrPass> allow_moves_white;  // ROI ∪ 白劫材点 ∪ {"pass"}
     uint32_t allow_until_depth = 30;
-    std::vector<Coord> focus_moves;             // 启发式急所提权点
-    double focus_prob = 0.35;
-    std::vector<double> focus_weights;
+    // 注：不发送未发布的 focusMoves 字段；急所聚焦由 C++ 侧显式构造增量 moves 子查询完成
 };
 
 struct MoveEvalInfo {
     MoveOrPass move;
     uint32_t visits = 0;
-    double winrate_defender = 0.0;              // Adapter 基于 BLACK 视角统一归一化为防守方视角
+    double winrate_defender = 0.0;              // Adapter 基于 BLACK 视角归一化为防守方视角
     double score_lead_defender = 0.0;
     double policy_prior = 0.0;
-    bool is_focus_promoted = false;             // weightless 聚焦扫描晋升标记
     std::vector<MoveOrPass> pv;
-    std::optional<std::array<float, 361>> ownership_defender; // 来自 includeMovesOwnership 或 Tier-2
+    std::optional<std::array<float, 361>> ownership_defender;
 };
 
 struct KataGoResult {
     double root_winrate_defender = 0.0;
     double root_score_lead_defender = 0.0;
-    std::array<float, 361> root_ownership_defender{}; // 统一为防守方视角：+1 归防守方，-1 归攻方
+    std::array<float, 361> root_ownership_defender{};
     std::vector<MoveEvalInfo> move_infos;
 };
 
-// 取消契约内聚：Adapter 内部通过 std::stop_callback 自动发送 terminate 并回收引擎残余包
+// 取消契约内聚：Adapter 内部通过 std::stop_callback 发送 terminate 并等待终止回包后安全回收
 class IKataGoClient {
 public:
     virtual ~IKataGoClient() = default;
@@ -250,110 +342,130 @@ public:
 } // namespace tsumego::v1
 ```
 
-#### 两级搜索协同流程
-1. **Tier-1 根节点并发双探 + weightless 聚焦扫描 + 按需第三探针**：
-   * 协程通过 `co_await` 并发向 KataGo 投递 $\mathcal{B}_{\text{strict}}$（0 vs 3）与 $\mathcal{B}_{\text{lenient}}$（3 vs 0）两条查询（开启 `includeOwnership: true` 与 `includeMovesOwnership: true`，`allowMoves` 强制含 `"pass"`，`wideRootNoise` 写入 `overrideSettings`）。
-   * **聚焦着法显式扫描**：由于 KataGo 中 `focusMoves` 产生的重定向 visits 属于 **weightless visits**，不会直接加权改变 `rootInfo.winrate`，控制器在解析返回后**必须遍历 `moveInfos`**，一旦发现某个聚焦着法在达到最小访问阈值后其防守方/解题方胜率或目标归属度显著优于根节点，立即标记 `is_focus_promoted = true` 并晋升至 Tier-2 验证。
-   * **按需第三探针**：当双探针结果发生生死翻转（锁定为打劫）时，自动追发 $\mathcal{B}_{\text{equal}}$（2 vs 2）探针区分 `kFavorableKo` 与 `kUnfavorableKo`。
-2. **Tier-2 预算受控显式子树验证（`BudgetedSubtreeVerifier`）**：
-   * **触发条件**：根节点或关键候选着法处于模糊区间（`0.20 < winrate < 0.85`）、存在 `is_focus_promoted` 晋升着法、PV 末端胜率剧烈跳升、或处于高段位难题模式时触发。
-   * **历史保真与缓存复用**：C++ 侧绝不将落子后的新静态盘面写入 `initialStones`，而是**固定初始死活框 `initialStones` + 增量传递走子序列 `moves`**，完整保留打劫禁着点、Superko 历史，并最大化命中 KataGo 前缀树与 NN Cache。
-   * **防节点爆炸与全局预算控制**：放弃固定宽度 $K=4, D=6$ 的暴力展开（最坏 $4^6 = 4096$ 次查询会直接击穿 SLA），改为 **Best-First 优先队列窄分支深化 + 全局子查询硬上限（常规模式 `max_subqueries <= 24`，高段模式 `<= 48`，单节点 `visits = 300 ~ 400`）+ 内存级 Zobrist 置换表去重**。
-   * **极性感知的协作式短路取消**：在 OR 节点（解题方），依据 `ProblemGoal` 决定短路目标——**做活题（`kLive`）**在率先证出 `kUnconditionalAlive` 且 ROI 目数/先手无损时触发 `std::stop_source::request_stop()`；**杀棋题（`kKill`）**则在率先证出 `kDead`（且无更优目数/先手分歧）时触发短路，由适配器内部的 `std::stop_callback` 自动向 KataGo 下发 `{"action": "terminate", "terminateId": ...}` 秒级回收 GPU 算力。
+#### 全流程统一预算与协同搜索流程
+1. **全局预算账本（`QueryBudgetTracker`）**：
+   * 每道题创建统一的 `QueryBudgetTracker`，强制控制 `root_probe_queries + focus_queries + tier2_queries + fallback_queries <= total_query_budget`（常规默认 `32`，高段模式 `64`），任何阶段耗尽预算立即停止发起新查询，汇总已完成结果并把剩余未查候选记入 `unchecked_candidates`。
+2. **Tier-1 根节点并发双探 + 按需第三探针 + C++ 显式急所聚焦**：
+   * 并发投递 $\mathcal{B}_{\text{strict}}$（0 vs 3）与 $\mathcal{B}_{\text{lenient}}$（3 vs 0）（`rules: "chinese-ogs"`、`includeOwnership: true`、`includeMovesOwnership: true`、双边 `allowMoves` 必含 `"pass"`、`overrideSettings.wideRootNoise`）；
+   * 若双探针翻转呈打劫倾向且预算充足，追发 $\mathcal{B}_{\text{equal}}$（2 vs 2）区分先/后手劫；
+   * **C++ 侧显式急所聚焦（替代未发布的 `focusMoves`）**：若 `FocusMoveScanner` 扫描出的高优先级战术急所（最多 `max_focus_queries = 4` 个）在根节点 `moveInfos` 中访问次数过低（如 `< 20` visits），直接从预算池划拨额度并发下发增量单步子查询（`moves = pre_moves + [m]`、`visits = 300`）进行强制核验，既完全兼容 `v1.18.2` 稳定二进制，又彻底规避 weightless visits 权重失真。
+3. **Tier-2 预算受控显式子树验证（`BudgetedSubtreeVerifier`）**：
+   * **触发条件**：关键候选处于模糊区间（`0.20 < winrate < 0.85`）、显式聚焦发现潜在反超手、PV 末端剧烈跳变、或高段难题模式。
+   * **历史保真与防误复用置换表**：始终固定初始死活框 `initialStones` 并增量传递 `moves`（若为 `kGameHistory` 则前置 `pre_moves`）；内存级 Zobrist 置换表键必须混入**棋盘状态 + 行棋方 + 简单劫禁点 + Superko 路径位置哈希**，杜绝“同盘面不同劫禁/历史”误复用。
+   * **Best-First 窄分支展开与极性短路**：在剩余 `max_tier2_queries` 内按优先队列深化模糊分支；OR 节点仅当在**已证明规则终局**（`kRuleProven`）或满足极性最优等级且无更优目数/先手分歧时触发 `std::stop_source::request_stop()` 短路兄弟查询。
+4. **回退全扫（Fallback Sweep）的预算截断规则**：
+   * 仅当题目预期有解但常规搜索失败时触发，且严格受 `remaining = total_query_budget - used` 与 `max_fallback_queries` 较小值约束；
+   * 若剩余预算（例如 `5` 次）少于 ROI 待扫合法空点数（例如 `18` 个），按 `FocusMoveScanner` 启发分与根原始 Policy 降序**仅探测前 `remaining` 个最高优先级点**，其余点写入 `unchecked_candidates`，并将 `stop_reason` 标记为 `kBudgetExhausted`。
 
 ---
 
-### 功能点 F5：多维生死定性矩阵、字典序优选与变化图提炼
-**职责**：消除单一胜率与单一坐标指标的误判，输出符合职业棋理的结构化解答与反驳树。
+### 功能点 F5：多维定性矩阵、解题方视角字典序与变化图提炼
+**职责**：明确区分规则证明与引擎估计，消除未决项污染与杀棋方向反转，输出结构化解答。
 
-1. **多维联合定性判定矩阵（支持根盘面及每个候选着法 `MoveEvalInfo`）**：
-   在 Adapter 层已按 `reportAnalysisWinratesAs = BLACK` 统一转换并归一化为**防守方视角**（`+1.0` 归防守方，`-1.0` 归进攻方）后，提取三项空间指标：
-   * $\overline{O}_{\text{target}}$：防守方目标块棋子交叉点的平均归属度；
-   * $\overline{O}_{\text{attacker\_inner}}$：紧邻目标块的攻方内圈包围子交叉点的平均归属度；
-   * $O_{\text{dame}}$：目标块与攻方内圈相邻**公共气空点（Dame）**上的 `|ownership|`（中立公气特征）。
+1. **多维联合定性判定矩阵（产出 `LifeStatus` + `EvidenceLevel`）**：
+   * 规则终局优先：凡 F1 确定性规则命中 `ProvenAlive` / `ProvenDead`，直接输出 `kUnconditionalAlive` / `kDead` + **`EvidenceLevel::kRuleProven`**。
+   * 引擎估计判定（统一标记为 **`EvidenceLevel::kEngineEstimated`**，以防守方视角归一化 `ownership`）：提取目标块棋子平均归属度 $\overline{O}_{\text{target}}$、攻方内圈包围子平均归属度 $\overline{O}_{\text{attacker\_inner}}$、相邻公气空点 $|O_{\text{dame}}|$：
 
-   | $\mathcal{B}_{\text{strict}}$ (0 vs 3) 表现 | $\mathcal{B}_{\text{lenient}}$ (3 vs 0) 表现 | $\mathcal{B}_{\text{equal}}$ (2 vs 2，按需) | 空间归属度与拓扑联合条件（防守方视角） | 最终定性结论 (`LifeStatus`) |
+   | $\mathcal{B}_{\text{strict}}$ (0 vs 3) | $\mathcal{B}_{\text{lenient}}$ (3 vs 0) | $\mathcal{B}_{\text{equal}}$ (2 vs 2，按需) | 空间归属度与拓扑联合条件（防守方视角） | 定性结果与默认证据级 |
    | :--- | :--- | :--- | :--- | :--- |
-   | 目标存活 | 目标存活 | — | $\overline{O}_{\text{target}} \ge +0.65$，且（满足 Benson 净活 **或** 不存在双活公气特征） | **净活 (`kUnconditionalAlive`)** |
-   | 稳定无跃变 | 与严苛态 ROI 目数/归属差极小（$< 0.1$） | — | **五重双活判据**：① $\overline{O}_{\text{target}} \ge +0.60$；② $\overline{O}_{\text{attacker\_inner}} \le -0.60$；③ 存在公气空点满足 $|O_{\text{dame}}| < 0.35$；④ 目标块不满足 Benson 两眼净活；⑤ 双探针稳定 | **双活 (`kSeki`)** |
-   | 目标死亡（$\overline{O}_{\text{target}} \le -0.60$） | 目标存活（$\overline{O}_{\text{target}} \ge +0.60$） | **守方存活 / 首提占优** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态守方胜出 | **有利劫 / 先手劫 (`kFavorableKo`)** |
-   | 目标死亡（$\overline{O}_{\text{target}} \le -0.60$） | 目标存活（$\overline{O}_{\text{target}} \ge +0.60$） | **守方死亡 / 攻方占优** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态攻方胜出 | **不利劫 / 后手劫 (`kUnfavorableKo`)** |
-   | 目标死亡 | 目标死亡 | — | $\overline{O}_{\text{target}} \le -0.65$ | **净死 (`kDead`)** |
+   | 目标存活 | 目标存活 | — | $\overline{O}_{\text{target}} \ge +0.65$，且不存在双活公气特征 | `kUnconditionalAlive` (`kEngineEstimated`) |
+   | 稳定无跃变 | 与严苛态 ROI 归属/目数差 $< 0.1$ | — | **五重双活判据**：① $\overline{O}_{\text{target}} \ge +0.60$；② $\overline{O}_{\text{attacker\_inner}} \le -0.60$；③ 存在公气空点满足 $|O_{\text{dame}}| < 0.35$；④ 非 Benson 两眼净活；⑤ 双探针稳定 | `kSeki` (`kEngineEstimated`) |
+   | 目标死亡（$\le -0.60$） | 目标存活（$\ge +0.60$） | **守方存活 / 首提占优** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态守方占优 | `kFavorableKo` (`kEngineEstimated`) |
+   | 目标死亡（$\le -0.60$） | 目标存活（$\ge +0.60$） | **守方死亡 / 攻方占优** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态攻方占优 | `kUnfavorableKo` (`kEngineEstimated`) |
+   | 目标死亡 | 目标死亡 | — | $\overline{O}_{\text{target}} \le -0.65$ | `kDead` (`kEngineEstimated`) |
+   | 其余模糊/冲突/预算耗尽/构框失败 | — | — | 不满足任一置信条件 | `kUnknown` (**`kUnresolved`**) |
 
-2. **四级字典序二次优选（`LexicographicRanker`）**：
-   * 依托 `includeMovesOwnership: true`（或 Tier-2 显式子查询）为每个根候选着法独立定性，按 `ProblemGoal` 选出达到最优 `LifeStatus` 等级的候选集合 $M^*$（做活题取最高等级，杀棋题取最低等级）。
-   * 对 $M^*$ 内部着法按以下四级字典序严格排序：
-     1. **`LifeStatus` 最优**；
-     2. **先手性优先（Sente > Gote）**：检查局部定型 PV 末手是否由对手被迫应答，并结合中性先手测试单官的归属归宿，确保“先手活/先手杀”严格优于“后手活/后手杀”；
-     3. **ROI 局部期望目数最高**：**剥离外部劫材区与背景填充区**，仅对 ROI 掩码内的 `ownership` 期望积分计算局部目数差（避免打劫消耗外部劫材污染全盘 `root_score_lead`）；低于最优着法超过 `0.6` 目则降级标记为 **`俗手/亏损解答 (Suboptimal)`**；
-     4. **搜索收敛最快 / PV 最简明**。
-3. **教学反驳树提炼与轨迹落盘（`TreeDistiller`）**：
-   * **正解分支**：沿最优解 PV 截取至局部定型（过滤末端走劫材库、先手测试单官或无意义单官的步骤）。
-   * **诱错失败分支**：筛选根节点原始 Policy 概率 $\ge 5\%$（人类第一感易误下的俗手）但最终定性劣于最优等级的着法（最多保留 Top 3），提取对手反击 PV 主线组装标准多分支 SGF 树输出。
-   * **Phase 2 数据飞轮沉淀**：将每道题的原始 SGF、ROI 掩码、双/三探针原始输出、最终定性及失败/超时归因结构化落盘（JSONL），直接供第二阶段 PCN 模型训练与难例挖掘使用。
+2. **隔离未决与解题方视角四级字典序优选（`LexicographicRanker`）**：
+   * **第 0 步：未决候选彻底隔离**
+     * 将所有 `status == kUnknown || evidence_level == kUnresolved` 的候选着法移入 `SolveReport::unresolved_moves`，**严禁参与最优等级比较**（彻底杜绝 `kUnknown = 0` 在杀棋题中击败 `kDead = 1` 的致命错误）。
+     * 若全部候选均未决，直接返回 `best_status = kUnknown, evidence_level = kUnresolved`。
+   * **解题方视角统一评分**：
+     * 显式函数 `StatusRank(status, goal, preference_order)` 仅接受已定性状态，返回越大越优的秩值：
+       * 做活题（`kLive`）默认（`kFavorableKoOverSeki`）：`kUnconditionalAlive(5) > kFavorableKo(4) > kSeki(3) > kUnfavorableKo(2) > kDead(1)`；若单题配置 `kSekiOverKo`，则交换 `kSeki(4) > kFavorableKo(3)`；
+       * 杀棋题（`kKill`）取严格逆序：`kDead(5) > kUnfavorableKo(4) > kSeki(3) > kFavorableKo(2) > kUnconditionalAlive(1)`（或随 `kSekiOverKo` 对称映射）。
+     * **ROI 局部目数统一转换至解题方视角**：
+       $$\text{roi\_score\_lead\_solver} = \begin{cases} +\text{roi\_score\_lead\_defender}, & \text{做活题（解题方 = 防守方）} \\ -\text{roi\_score\_lead\_defender}, & \text{杀棋题（解题方 = 进攻方）} \end{cases}$$
+       其中 `roi_score_lead_defender` 仅在 ROI 掩码内对 `ownership` 期望积分计算（彻底剥离外部劫材区与填充区干扰）。
+   * **四级字典序（无论做活还是杀棋，统一取最大）**：
+     1. `StatusRank(status, goal, preference_order)` 最大（筛选出最高等级集合 $M^*$）；
+     2. `is_sente_solver` 优先（解题方先手定型 > 后手定型，结合定型 PV 末手应答与可选中性先手单官归属）；
+     3. `roi_score_lead_solver` 最大（同级中落后最优者超过 `0.6` 目则标记 `is_suboptimal = true`）；
+     4. 证据等级更高（`kRuleProven > kEngineEstimated`）且搜索收敛最快 / PV 最简明。
+3. **教学反驳树提炼与带证据级轨迹落盘（`TreeDistiller`）**：
+   * 提炼正解主线与 Top-3 诱错反驳分支（过滤劫材区、先手测试点与无意义单官），输出标准多分支 SGF；
+   * `TrajectoryRecord`（JSONL）强制写入 `status`、`evidence_level`、`stop_reason`、`history_origin` 与 `budget_stats`，确保 Phase 2 训练管线严格隔离“规则已证明黄金样本”与“有限搜索估计伪标签”。
 
 ---
 
 ## 四、 本期项目实现重点与技术难点攻关
 
-### 难点 1：死活框围墙“借气畸变”导致原题局部战术失真
-* **问题描述**：若外围填充墙距离原题棋子太近（如 `margin = 1`），原题外围攻方原本气紧的棋子会意外连上人工铁壁变成“无限气”，或者人工墙意外给守方目标块提供额外外气/借用眼位，产生原本不存在的“卡眼/滚包”手筋。
+### 难点 1：死活框围墙“借气畸变”与不可构造场景防线
+* **问题描述**：外围填充墙过近会给原题攻方外围子或守方目标块错误借气；而在大 ROI 或远端征子题中，强行构框要么截断远端逃出路线，要么在 19 路盘上根本放不下多枚价值 $> 2 \times S_{\text{ROI}}$ 的独立劫材。
 * **攻关方案**：
-  1. **气敏感隔离带 + 双向不变量校验**：原题外围活跃棋块（气数 $\le 4$）严禁与人工封锁墙直接粘连，至少保留 `2` 路纯空白缓冲带；加框后强制执行**双向自检**——所有人工块 100% 满足 Benson 净活，且原题目标块气数、邻接结构及可成眼拓扑与原题 100% 等价。
-  2. **征子与逃出探测补偿**：对开放喇叭口（逃出型死活题），ROI 自动向中腹扩充至 `4` 路，并在封锁墙内侧交错放置“软封锁桩（跳封而非铁连）”，逼迫守方展示能否真正冲出包围圈。
+  1. **支持范围前置拦截 + 双向不变量校验**：先执行 `S_ROI <= 64` 与远端征子/开放逃出检测，不满足立即返回对应 `FramingError`；构框后强制验证所有人工块 100% Benson 净活且原题活跃棋块气数/眼位 100% 不变。
+  2. **劫材模板四步可执行自检**：每枚注入劫材逐一验证发起合法性、应答封闭性、脱先实际损益 $> 2 \times S_{\text{ROI}}$ 与独立次数，不满足则明确降级或返回 `kKoBankInfeasible`，绝不强行构造失效劫材。
 
-### 难点 2：古典死活“盲点妙手”的极低先验概率漏算与 weightless 特性处理
-* **问题描述**：部分名题正解第一手是反直觉的“送吃三子”、“一路愚形妙手”或“倒脱靴弃子”，神经网络原始 Policy 可能低至 `0.0003`，PUCT 会将其饿死在 1~2 次访问；同时 KataGo `focusMoves` 分配的访问是无权重的，不会自动反映到 `rootInfo.winrate` 中。
+### 难点 2：古典死活“盲点妙手”的极低先验概率漏算（兼容 `v1.18.2`）
+* **问题描述**：部分名题正解第一手（送吃、一路愚形、倒脱靴弃子）的神经网络原始 Policy 极低，PUCT 容易将其饿死；且正式发布版 KataGo `v1.18.2` 不支持 `focusMoves`。
 * **攻关方案**：
-  1. **根节点噪声 + 聚焦提权 + 显式晋升扫描**：在 `overrideSettings` 中设置 `wideRootNoise = 0.08 ~ 0.12`，通过 `FocusMoveScanner` 填充 `focusMoves` / `focusProb` / `focusWeights`，并在解析阶段**显式遍历 `moveInfos` 捕获高胜率聚焦着法晋升至 Tier-2 验证**。
-  2. **回退全扫模式（Fallback Sweep）**：当已知题目存在正解（如入库做活题常规判死）时，自动对 ROI 内所有合法空点（通常仅 $8 \sim 18$ 个点）通过增量 `moves` 并发投递单步强制探测查询，彻底消灭根节点首手盲区。
+  1. **根节点噪声 + C++ 显式急所聚焦查询**：在 `overrideSettings` 中设置 `wideRootNoise = 0.08 ~ 0.12`；对 `FocusMoveScanner` 选出的未充分探索急所，在统一预算内直接以增量 `moves` 下发显式单步子查询（`max_focus_queries <= 4`），零引擎版本风险且结果直接可比。
+  2. **预算受控回退全扫**：常规搜索未找到可行解时，在剩余 `total_query_budget` 额度内按启发分+先验降序探测 ROI 空点，超额未查点如实记录进 `unchecked_candidates`。
 
-### 难点 3：中国规则下双活（Seki）与先手劫/后手劫/缓气劫的精确剥离
-* **问题描述**：在纯胜率视角下，贴目稍有偏差就会把双活误判为净活或净死；同时在中国数子规则下，双活棋块**棋子本身依然归属各自活子**，若错误套用“棋子归属度接近 0”会导致双活被大量误判为净活；此外，传统双探针无法区分先手劫与后手劫。
+### 难点 3：中国数子位置全局同形规则（`chinese-ogs`）下的双活、劫争与历史一致性
+* **问题描述**：① 中国规则下双活棋块实子本身归属各自活子，不可按“棋子归属度接近 0”判双活；② KataGo `"chinese"` 为简单劫，与本地 Superko 状态机直接冲突；③ SGF 摆子前若存在历史劫禁，静态摆子无法还原。
 * **攻关方案**：
-  * **以公气中立性为核心的五重双活判据**：在中国规则下，双活的特征是**双方棋子均保持高绝对归属度（守方 $\ge +0.60$、攻方内圈 $\le -0.60$），而夹在双方之间的公气空点（Dame）呈现 `0.0` 附近的灰色中立分布（$|O_{\text{dame}}| < 0.35$）**，叠加“非 Benson 两眼净活”与“严苛/宽松双探针稳定”，可精准区分双活、净活与未收敛的 50/50 疑难题。
-  * **大价值劫材 + 按需均衡第三探针**：通过强制单枚劫材价值 $> 2 \times S_{\text{ROI}}$ 防止 AI 脱先消劫，并在锁定打劫后追发均衡探针 $\mathcal{B}_{\text{equal}}$（2 vs 2）剥离先手劫与后手劫。
+  * **五重双活判据**：守方棋子 $\ge +0.60$、攻方内圈 $\le -0.60$、公气空点 $|O_{\text{dame}}| < 0.35$、非 Benson 两眼净活、双探针稳定，并统一标为 `kEngineEstimated`。
+  * **全链路锁定 `chinese-ogs` + 历史起点隔离**：本地、引擎与标注共用 `AREA + KO_POSITIONAL`；通过 `HistoryOrigin` 与 TT 历史键隔离，保证同盘面不同劫禁的成对局面合法着与缓存完全一致。
 
-### 难点 4：长驻子进程高并发管道通信、取消回收与跨平台后端管理
-* **问题描述**：KataGo 加载引擎耗时较长，必须长驻复用；但在异步全双工管道下，大段 JSON 拆包粘包、`terminate` 后的晚到残余响应包泄漏、跨线程恢复协程导致的数据竞争、以及 NN Cache 膨胀都是常见工程事故。
+### 难点 4：长驻子进程高并发管道通信、两阶段取消延迟与跨平台后端管理
+* **问题描述**：高并发下 JSON 拆包粘包、`terminate` 晚到残余包泄漏、跨线程 resume 协程竞态、以及取消派发与引擎实际停算延迟混淆。
 * **攻关方案**：
-  1. **Asio + Boost.Process v2 异步帧驱动**：使用 `boost::process::v2::process` 搭配 `asio::readable_pipe`/`writable_pipe` 独立读写协程，按 `\n` 定界读取 `stdout`；读协程独占并复用单个 `simdjson::ondemand::parser`（带 `SIMDJSON_PADDING` 复用缓冲），通过并发 `QueryRegistry` 路由结果并经由 **`asio::post` 切回挂起协程所在 executor** 再唤醒，杜绝跨线程数据竞争。
-  2. **取消闭环与残余包回收**：`async_analyze` 内通过 `std::stop_callback` 发送 `terminate`，但不在发送瞬间粗暴删除 `QueryRegistry` 条目，而是标记为 `kCancelling` 并等待 KataGo 回传终止响应包（含 `"noResults": true` 或残余 `visits`）或超时后再安全回收，防止 map 泄漏与孤儿日志。
-  3. **看门狗、缓存清理与双平台后端**：合理配置 `nnMaxBatchSize` 与 `nnCacheSizePowerOfTwo`，每处理 `N`（如 500）题空闲时发送 `clear_cache` 清理缓存；进程崩溃或心跳超时自动热拉起备用实例；配置层无缝支持 **Linux TensorRT 10（生产）** 与 **macOS Metal / Eigen（本地联调）**。
+  1. **Asio + Boost.Process v2 异步帧驱动**：独立读写协程管理 `readable_pipe`/`writable_pipe`，读协程复用单实例 `simdjson::ondemand::parser`（带 `SIMDJSON_PADDING`），经 `asio::post` 切回安全 executor 唤醒协程。
+  2. **取消闭环与双阶段延迟埋点**：`std::stop_callback` 发送 `terminate` 后将 `QueryRegistry` 条目标记为 `kCancelling`，等待 KataGo 回传终止响应包或超时后再安全回收；分别统计**取消派发延迟（`< 5ms`）**与**引擎停止确认延迟（P95 `< 50ms`）**。
+  3. **看门狗、缓存清理与双平台后端**：定期空闲发送 `clear_cache`，异常热重启；配置层统一管理 **Linux TensorRT 10 / CUDA** 与 **macOS Metal** 后端及权重校验哈希。
 
 ---
 
 ## 五、 任务分解（WBS）与验证准备规划
 
-为支撑敏捷迭代与多模块并行开发，本期项目拆解为 **6 个正交工作包（含前置基准数据集 WP-0）**，总计预估研发周期 **20 ~ 24 个工作日（约 4~5 周，其中 WP-0 与 WP-1 可并行启动）**：
+本期拆解为 **6 个正交工作包**，总研发周期 **20 ~ 24 个工作日（约 4~5 周，WP-0 与 WP-1 并行启动）**：
 
 ### 5.1 研发任务分解表（WBS）
 
 | 阶段 / 任务编号 | 模块名称 | 核心开发内容 | 前置依赖 | 交付物与接口验收点 | 预估工期 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-0** | **黄金基准题库与数据飞轮 Schema** (`bench/datasets/`) | 整理并交叉校准 500 道分类题库（涵盖做活/杀棋双极性、双活、先/后手劫、缓气劫、倒脱靴、先手与目数优选），冻结 `SolveReport` JSONL 落盘格式 | 无（与 WP-1 并行） | 500 题 Ground-Truth SGF 与 JSON 清单、评测 Schema 规范 | 3 天 |
-| **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | $19\times 19$ 盘面状态机（支持提子、打劫、Superko 哈希、`MoveOrPass`、`ProblemGoal`）、零拷贝 SGF 解析与多分支导出器 | 无 | `BoardState`, `SgfCodec` 单元测试通过率 100% | 2~3 天 |
-| **WP-2** | **拓扑分析与死活框引擎** (`topology/` & `framing/`) | 攻防极性自动识别、**Benson 净活算法**、**倒脱靴安全静态终局筛**、自适应 ROI（含 `pass`）、双向不变量铁壁、解析动态 Komi、大价值三态劫材模板、先手单官探针 | WP-1 | 任意局部残局 SGF 输出配平后的三态探针盘面；100% 通过正向与反向框不变量校验 | 6~7 天 |
-| **WP-3** | **KataGo 异步管道适配器** (`engine/`) | `Boost.Process v2` + `Asio` 守护池、`overrideSettings` / `includeMovesOwnership` / `allowMoves(含 pass)` 序列化、`simdjson` 复用解析、`BLACK` 视角归一化、`stop_callback` 取消回收、macOS Metal / Linux TensorRT 双配置 | WP-1 | 压测并发投递 1000 次查询零泄漏、零死锁，取消回收完整无孤儿包，短路延迟 $< 20\text{ms}$ | 3~4 天 |
-| **WP-4** | **协程求解控制与后处理** (`solver/`) | Solver 层 `TsumegoSolverBackend` 契约、`KataGoFramedSolver`、双探针+按需第三探针、`focusMoves` weightless 晋升、预算受控增量 `moves` 子树验证器 + Zobrist TT、五重双活判据、生死>先手>ROI 目数字典序排序、反驳树提炼与飞轮落盘 | WP-2, WP-3 | 端到端求解流水线贯通，准确区分做活/杀棋、先/后手劫与双活，输出 `SolveReport` 与教学 SGF | 6~7 天 |
-| **WP-5** | **CLI 工具、基准评测与调优** (`service/` & `bench/`) | 命令行批处理评测器、参数网格调优（`margin`, `wideRootNoise`, `focusProb`, `max_subqueries`, `visits`）、黄金题库回归报告与 Phase 2 难例靶标沉淀 | WP-0, WP-4 | 评测报告、性能火焰图、冻结参数配置及 Phase 2 难例集合 | 3 天 |
+| **WP-0** | **双拆分基准题库与数据飞轮 Schema** (`bench/datasets/`) | 建设物理隔离的**调参集（200 题）**与**冻结盲测验收集（500 题 = 380 核心 + 120 扩展）**，补全 `accepted_first_moves`、`ProblemGoal`、`SurvivalSemantics`、`HistoryOrigin` 标注及带 `EvidenceLevel` 的落盘 Schema | 无（与 WP-1 并行） | 调参集/盲测集 SGF 与 JSON 清单、评测口径冻结文档 | 4~5 天 |
+| **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、`HistoryOrigin`（`initial_ko_point`/`pre_moves`）、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | `BoardState`、`SgfCodec` 及成对劫禁/PSK 用例 100% 通过 | 2~3 天 |
+| **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 极性/生存语义识别、Benson 算法、严密静态判死（废除过宽攻方 Benson 条件）、支持范围校验与 `FramingError`、双向不变量铁壁、解析动态 Komi、四步自检三态劫材库、先手单官 | WP-1 | 支持范围内 100% 通过双向不变量与劫材四步自检；远端征子/大开放逃出/大 ROI 放不下模板三类反例正确返回失败码 | 6~7 天 |
+| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | `Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化（`chinese-ogs`、双边 `allowMoves`+`pass`、`±400` 贴目、`overrideSettings`、`includeMovesOwnership`）、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 真实 `v1.18.2` 二进制集成测试通过双边限制/`pass`/贴目边界；1000 并发压测零泄漏，派发延迟 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
+| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、`QueryBudgetTracker` 全流程账本、三态探针、C++ 显式聚焦子查询、预算受控深化+TT+回退截断、三类证据等级输出、隔离未决的解题方视角字典序排序、反驳树与轨迹落盘 | WP-2, WP-3 | 端到端贯通，完整输出 `LifeStatus`+`EvidenceLevel`+`StopReason`+`BudgetUsageStats`；杀棋/超时/未决回归用例 100% 通过 | 6~7 天 |
+| **WP-5** | **CLI 工具、调参隔离与盲测验收** (`service/` & `bench/`) | 批处理评测 CLI、仅在 **200 题调参集**上网格调优参数并冻结、在 **500 题盲测集**上单次运行生成最终验收报告、火焰图与 Phase 2 难例靶标沉淀 | WP-0, WP-4 | 盲测验收报告、参数冻结 manifest、难例数据集 | 3 天 |
 
 ---
 
-### 5.2 分级验证体系与验收标准（Verification Plan）
+### 5.2 分级验证体系与统一验收口径（Verification Plan）
 
-在后续任务验收中，严格执行三级自动化测试门禁：
+严格执行三级自动化测试门禁：
 
-1. **L1 确定性算子与协议单元测试（Unit Tests - GoogleTest）**：
-   * **Benson 与倒脱靴安全终局测试**：构造 60 组用例，涵盖真眼净活、假眼连接、双活（必须返回 `false`）、盘角曲四、以及**倒脱靴/弃子做活（被提空后严禁误判 `ProvenDead`）**，断言准确率 **100%**。
-   * **死活框双向不变量检查（Bidirectional Frame Invariant Check）**：对随机抽取的 200 道题执行加框后，断言：① 所有人工铁壁与填充块 100% 满足 Benson 净活；② 原题目标块气数、邻接与眼位结构零畸变；③ 每枚注入劫材价值 $> 2 \times S_{\text{ROI}}$。
-   * **KataGo 协议与视角转换测试**：校验 JSON 请求中 `overrideSettings.wideRootNoise`、`allowMoves` 必含 `"pass"`、`includeMovesOwnership: true`、贴目 `0.5` 步长对齐，以及 `BLACK` 视角向做活/杀棋防守方视角转换的符号一致性（100% 通过）。
-2. **L2 黄金基准题库回归测试（Golden Benchmark Suite - 共 500 题，覆盖做活与杀棋双极性）**：
-   * **基础死活与杀棋集（200 题，15K~1D）**：涵盖点眼、做眼、胀牯牛、**倒脱靴**、金鸡独立（做活与杀棋各半），要求首手与定性准确率 **$\ge 98\%$**。
-   * **劫争与双活专项集（100 题）**：包含紧气先手劫、紧气后手劫、缓一/二气劫、先手双活、有眼杀瞎，验证三态探针 + 五重双活 `Ownership` 判据的分类精确度，要求定性准确率 **$\ge 93\%$**。
-   * **字典序先手与目数优选集（80 题）**：选取“先手活 vs 后手活”及“净活收 5 目 vs 委屈净活 2 目”的实战死活题，验证 `LexicographicRanker` 剥离劫材干扰后精准选出最优正解，准确率 **$\ge 95\%$**。
-   * **高段位盲点手筋集（120 题，2D~6D，源自《死活辞典》与经典名题）**：测试 `focusMoves` 晋升 + `BudgetedSubtreeVerifier` 对低先验妙手的捕获率，要求准确率 **$\ge 90\%$**（失败的极端深层难题连同完整轨迹自动沉淀为 **Phase 2 自研 `RzsDfpnSolver` 的核心攻坚靶标集**）。
-3. **L3 性能与稳定性验收门禁（SLA Gates）**：
-   * **生产延迟指标**（Linux + 单张 RTX 4070 + KataGo `b18c384` TensorRT FP16 模型）：常规题 P50 耗时 **$< 0.6\text{s}$**，P95 耗时 **$< 2.2\text{s}$**（受 `max_subqueries <= 24` 硬预算保护）。
-   * **本地开发基线**（macOS Apple Silicon + KataGo Metal 后端）：验证功能与定性结果与 Linux TensorRT 端一致，单题常规联调耗时满足交互级验证需求。
-   * **稳定性指标**：7×24 小时压力批处理连续求解 50,000 题，C++ 主进程 RSS 内存增长 $< 10\text{MB}$，零崩溃、零管道死锁与取消句柄泄漏。
+1. **L1 确定性算子、排序与协议单元测试（GoogleTest）**：
+   * **规则与历史一致性**：构造“同一盘面、不同 `initial_ko_point` / 不同 `pre_moves` PSK 历史”成对用例，断言本地 `BoardState`、KataGo `v1.18.2`（`chinese-ogs`）合法着及 Zobrist TT 隔离 100% 一致。
+   * **Benson 与严密静态判死**：60 组用例覆盖真眼净活、双活（返回 `false`）、盘角曲四、倒脱靴/弃子做活（`kLiveInZone` 下严禁误判死），以及**“ROI 一侧攻方 Benson 净活但另一侧仍可重活”反例**（断言不得静态判死），准确率 **100%**。
+   * **排序与极性防错回归（必测三类用例）**：
+     1. 杀棋题中“一手杀净（`kDead`）与一手超时（`kUnknown`）并存” → 必须选杀净，未决手进入 `unresolved_moves`；
+     2. 杀棋题中“两手均杀净但攻方 ROI 所得不同” → 必须选 `roi_score_lead_solver` 更高（即守方失血更多）的一手；
+     3. “所有候选均未知” → 必须返回 `kUnknown` + `kUnresolved`，禁止随意选点。
+   * **构框正向与反例测试**：支持范围内 200 题 100% 通过双向不变量与劫材四步自检；**远端征子、超大开放逃出、大 ROI 放不下劫材模板**三类反例 100% 返回明确 `FramingError` / `kFramingUnsupported`。
+   * **真实 `v1.18.2` 二进制协议冒烟**：实测双边 `allowMoves`、`"pass"`、`±400.0` 贴目边界、`chinese-ogs` 规则与 `terminate` 残余包回收。
+2. **L2 黄金基准题库盲测验收（严格区分调参集 200 题 vs 冻结盲测集 500 题）**：
+   * **单题评判冻结规则**：① 要求**首手命中 `accepted_first_moves` 且 `LifeStatus` 定性同时正确**才计通过；② 任何 `kUnresolved`（含超时、预算耗尽、构框不支持）一律计入分母且**按未通过（0 分）计**；③ 同步汇报“全量通过率”、“已定性子集精确率”与“未决率”，防止通过提高拒答率刷高准确率。
+   * **18K~5D 核心验收集（380 题，对应总体 $\ge 96\%$ 目标）**：
+     * 基础死活与杀棋子集（200 题，15K~1D，做活/杀棋各半，含倒脱靴）：**$\ge 98\%$**（$\ge 196/200$）；
+     * 劫争与双活子集（100 题，含紧气先/后手劫、缓气劫、双活、有眼杀瞎）：**$\ge 93\%$**（$\ge 93/100$）；
+     * 字典序先手与目数优选子集（80 题，含先手/后手活杀与目数对比）：**$\ge 95\%$**（$\ge 76/80$）；
+     * **核心集总门槛**：三组各自达线且核心集总体 **$\ge 365/380$（$96.05\% \ge 96\%$）**，与总体目标口径 100% 自洽。
+   * **2D~6D 高段盲点手筋扩展集（120 题）**：单列考核 **$\ge 90\%$**（$\ge 108/120$）；同时对**全量 500 题盲测集设定总底线 $\ge 475/500$（$\ge 95.0\%$）**；失败难题连同 `EvidenceLevel` 与完整轨迹自动沉淀至 Phase 2 攻坚靶标集。
+3. **L3 性能、预算与稳定性验收门禁（SLA Gates）**：
+   * **生产延迟指标**（Linux + RTX 4070 + KataGo `v1.18.2` TensorRT 10 FP16 + 锁定权重）：常规题 P50 **$< 0.6\text{s}$**，P95 **$< 2.2\text{s}$**（全流程受 `total_query_budget <= 32` 硬保护）；
+   * **取消延迟拆解指标**：取消派发延迟（`request_stop` 至写入 `stdin`）**$< 5\text{ms}$**；引擎停止确认延迟（发 `terminate` 至收到终止回包）**P95 $< 50\text{ms}$**；
+   * **本地开发基线**（macOS Apple Silicon + KataGo `v1.18.2` Metal 后端）：功能、规则与定性输出与生产一致；
+   * **稳定性指标**：7×24 小时压力批处理连续求解 50,000 题，C++ 主进程 RSS 内存增长 $< 10\text{MB}$，零崩溃、零死锁与取消句柄泄漏。
