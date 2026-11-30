@@ -1,7 +1,7 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | `v1.5`（契约冻结版：统一目标/证明/最优性三元组、重构双活结构校验、冻结 `b18c384nbt` 权重与逐探针贴目、补齐低访问门禁、守方视角劫命名及人力/题库口径） |
+| **文档版本** | `v1.5.1`（契约冻结版：统一目标/证明/最优性三元组、重构双活结构校验、细化 `b18c384nbt` 两步冻结清单与逐探针贴目、补齐低访问门禁、守方视角劫命名及人力/题库口径） |
 | **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发须校验 `<stop_token>`/`std::jthread` 工具链支持） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
@@ -40,11 +40,11 @@
 * **底层推理引擎、唯一权重与规则基线冻结**：
   * **引擎发布标签冻结**：锁定 KataGo 官方稳定发布 **`v1.18.2`**（已核验支持双边独立 `allowMoves`、最高 `[-400, +400]` 贴目、TensorRT 10、Metal 内存泄漏修复及 `v1.18.0` 双活劫口目数修复）。
   * **协议边界说明**：由于上游 `focusMoves` 截至 `v1.18.2` 尚未合入正式发布（仅存在于未发布 `master` 分支 `efb7450b` 起），**Phase 1 严禁向 `v1.18.2` 二进制发送 `focusMoves` 字段**；启发式急所提权改由 C++ 控制器在统一预算内通过增量显式子查询（`moves = [m]`）实现。
-  * **唯一权重与配置 Manifest 冻结（WP-3 启动前完成）**：
-    * **一期唯一权重选型**：锁定 **`b18c384nbt` 卷积网络**（TensorRT 10 成熟度高且与既有 RTX 4070 延迟目标一致）。WP-3 前须在部署配置清单（`engine_manifest.json`）中冻结唯一具体权重文件名、SHA-256 校验和及推理后端精确版本；
-    * **生产环境（Linux）**：`KataGo v1.18.2` + **TensorRT 10**（或 CUDA + cuDNN $\ge 9.8$）+ 冻结的 `b18c384nbt` 权重；
-    * **本地开发环境（macOS Apple Silicon）**：`KataGo v1.18.2` + **Metal**（回退 Eigen）+ 同一冻结权重与同一分析配置文件；
-    * **阈值绑定与标定**：文中 `0.65 / 0.60 / 0.35` 等归属度阈值与候选最低访问门槛（`min_candidate_visits`）均为**初始参考值**，须在 WP-0 的 200 题调参集上基于冻结的 `b18c384nbt` 权重完成标定，并与权重、引擎版本一并冻结写入 `engine_manifest.json` 后，方可用于 500 题盲测与延迟实测验收；
+  * **唯一权重与配置 Manifest 两步冻结**：
+    * **一期唯一验收权重选型**：锁定 **`b18c384nbt` 卷积网络**（延续既有 RTX 4070 / TensorRT FP16 延迟目标所基于的模型家族，使归属度阈值、准确率与端到端延迟统一对齐至同一套配置）；
+    * **第一步（WP-3 前冻结具体权重文件与后端）**：推荐选用官方训练库（[KataGo 官方权重清单](https://katagotraining.org/networks/)）中的 **`kata1-b18c384nbt-s9996604416-d4316597426`**；在 `engine_manifest.json` 中显式记录**完整文件名、下载来源、实际 `.bin.gz` 文件的 SHA-256 校验和，以及 TensorRT 具体版本**；Linux 生产验收（`KataGo v1.18.2` + **TensorRT 10** FP16，备选 CUDA + cuDNN $\ge 9.8$）与 macOS Apple Silicon 本地联调（`KataGo v1.18.2` + **Metal**，回退 Eigen）共用同一份冻结权重与分析配置；
+    * **第二步（500 题盲测前冻结判定阈值）**：文中 `0.65 / 0.60 / 0.35` 等归属度阈值与候选最低访问数（`min_candidate_visits`）仅作为**初始值**，须在 200 题调参集上基于已冻结的 `b18c384nbt` 权重完成校准，并将最终阈值参数与权重 SHA-256 写入同一份 `engine_manifest.json` 后，方可用于 500 题盲测及延迟验收；
+    * **后续同条件对照说明**：`b10c384` Transformer 留作后续同条件对照实验（不把“TensorRT 10.16 以上才划算”设为硬门槛——按 KataGo `v1.18.2` 发布说明，TensorRT 在传统卷积网络上可能更快，而 Transformer 在部分 GPU 上使用 CUDA + cuDNN 更快；未来是否切换权重须在相同题集与墙钟预算下，以首手与定性联合准确率、未决率及 P95 延迟实测结果为准）；
     * **规则与视角强约束**：`reportAnalysisWinratesAs = BLACK`，全链路规则统一锁定 **`rules: "chinese-ogs"`**（中国数子 `SCORING_AREA` + 位置全局同形禁着 `KO_POSITIONAL` + `TAX_NONE` + `multiStoneSuicideLegal = false`），彻底消除 KataGo `"chinese"`（实为 `KO_SIMPLE`）与本地 Superko 状态机的合法着分歧。
 
 ### 2.2 系统分层架构图
@@ -486,7 +486,7 @@ public:
 | **WP-0** | **双拆分基准题库与数据飞轮 Schema** (`bench/datasets/`) | 按题型分组、同构去重建设**调参集（200 题）**与**冻结盲测集（500 题 = 380 核心 + 120 扩展）**，冻结每题分组理由/段位/出处、`accepted_first_moves`、极性、生存语义、历史起点与落盘 Schema | 无（与 WP-1 并行） | 工程师 B | 同构互斥的调参/盲测集、各段位题数分布表、评测口径冻结文档 | 4~5 天 |
 | **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、三类 `HistoryOrigin` 与 `pre_moves` 原盘重放核验、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | 工程师 A | `BoardState`、`SgfCodec` 及可重放历史/仅劫点未决用例 100% 通过 | 2~3 天 |
 | **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 目标块与 `kAuto` 极性解析（歧义返回 `kAmbiguousGoal`）、原盘 Benson 与 `kKeepOriginalChain` 静态判死、三项构框不变量（含加框盘重放）、**逐探针独立动态 Komi**、四步自检+参考态大劫材库、先手单官 | WP-1 | 工程师 A | 通过三项不变量与四步劫材自检；黑白互换贴目与非劫控制题无漂移；四类构框反例与“区内一手接回区外活棋”100% 达标 | 6~7 天 |
-| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 启动前冻结 **`b18c384nbt` 唯一权重 + SHA-256 + 后端版本 Manifest**；`Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + `b18c384nbt` 集成测试通过双边限制/`pass`/贴目边界；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
+| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 启动前完成第一步冻结：记录具体 `b18c384nbt` 权重完整文件名（如 `kata1-b18c384nbt-s9996604416-d4316597426`）、下载来源、`.bin.gz` SHA-256 与 TensorRT 精确版本至 `engine_manifest.json`；`Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + 冻结权重集成测试通过双边限制/`pass`/贴目边界；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
 | **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、`QueryBudgetTracker`、逐 `(候选 × 必需探针)` 访问门禁与补查、原盘规则复验、共享 `CheckSekiStructure`、仅 `kRuleProven` 触发的严格证明短路、`root_optimality_confirmed` 标记、守方/解题方双视角展示与轨迹落盘 | WP-2, WP-3 | 工程师 A | 端到端贯通，L1 全部双活/低访问/严格短路/杀棋展示/最优性未确认回归用例 100% 通过 | 6~7 天 |
 | **WP-5** | **CLI 工具、阈值标定与盲测验收** (`service/` & `bench/`) | 批处理评测 CLI、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、延迟实测与难例数据集 | 3 天 |
 
