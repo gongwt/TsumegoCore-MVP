@@ -1,7 +1,7 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | `v1.3`（契约修订版：撤销 `kLiveInZone` 静态判死、修正 OR/AND 节点短路命题、明确三类历史输入与 `history_assumption` 字段并改为仓内相对链接） |
+| **文档版本** | `v1.4`（契约冻结版：修正 OR 短路布尔公式、补齐加框探针盘历史重放校验与 `kHistoryFrameConflict`、明确仅劫点保守默认出口） |
 | **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发须校验 `<stop_token>`/`std::jthread` 工具链支持） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入 + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2` 并行分析引擎驱动 + 全流程预算受控显式子树与聚焦验证 |
@@ -107,8 +107,8 @@ bench/
    * **极性与生存语义**：显式携带 `ProblemGoal`（`kLive` 做活 / `kKill` 杀棋 / `kKoOrBetter` / `kAuto`）与 `SurvivalSemantics`（`kKeepOriginalChain` 必须保住原受攻棋串 / `kLiveInZone` 允许弃子后在 `target_zone` 内重新活棋，倒脱靴与弃子做活类默认后者）。
    * **历史起点三模式（`HistoryOrigin`，严格对齐 KataGo `v1.18.2` 协议能力）**：
      * `kSetupPosition`（纯摆子新起题，无前置劫禁）：从当前摆子盘面建立新的 PSK 历史起点，本地 `BoardState` 与 KataGo `initialStones`（`moves = []`）100% 一致，并在 `SolveReport` 中写入 `history_assumption = HistoryAssumption::kFreshSetup`。
-     * `kGameHistory`（携带可重放前序历史 `history_base_board + pre_moves`）：进入求解前，本地先按 `chinese-ogs` 规则重放 `pre_moves`，**强制核对重放所得盘面、当前行棋方与禁着状态与题面 `initial_board` / `to_play` 完全一致**（不一致则直接终止并返回 `kUnresolved` + `StopReason::kInvalidHistory`）；核验通过后将同一基准盘面与 `pre_moves` 传给 KataGo，实现本地与引擎简单劫禁及 PSK 位置历史 100% 贯通，写入 `history_assumption = HistoryAssumption::kVerifiedHistory`。
-     * `kKoOnlyWithoutHistory`（仅有摆子与 `initial_ko_point`、缺失完整可重放前序历史）：KataGo `v1.18.2` Analysis Engine 协议无独立 `initialKoPoint` 字段，即便在根节点临时屏蔽首手立即回提，也无法恢复该劫之前更早的 PSK 位置历史。因此凡仅提供 `initial_ko_point` 且答案依赖缺失前序历史的题目，**不强行构造近似查询，直接返回 `best_status = kUnknown, evidence_level = kUnresolved, stop_reason = StopReason::kIncompleteHistory`**，并记录 `history_assumption = HistoryAssumption::kIncompleteKoOnly`。
+     * `kGameHistory`（携带可重放前序历史 `history_base_board + pre_moves`）：执行两阶段重放核验——① **原盘历史核验**：本地先在原始 `history_base_board` 上按 `chinese-ogs` 规则重放 `pre_moves`，强制核对所得盘面、行棋方与禁着状态与题面 `initial_board` / `to_play` 完全一致（不一致则直接返回 `kUnresolved` + `StopReason::kInvalidHistory`）；通过即确立原始历史有效（`history_assumption = HistoryAssumption::kVerifiedHistory`）。② **加框探针盘重放核验**：在 F2 为每个实际下发的探针盘加框后，**必须在每个探针盘的 `framed_history_base_board` 上再次完整重放 `pre_moves`**，核对所得题面（ROI 与原题棋子）、行棋方及相关劫禁/PSK 禁着与原盘重放完全一致后方可提交 KataGo；若原始历史有效、但在加框盘上发生落子/气数/禁着冲突（例如历史中曾落子后被提的点与人工墙重合），须**保留 `history_assumption = HistoryAssumption::kVerifiedHistory`**，归类为构框不支持并返回 `StopReason::kFramingUnsupported` + `FramingError::kHistoryFrameConflict`（不得误报 `kInvalidHistory`）。
+     * `kKoOnlyWithoutHistory`（仅有摆子与 `initial_ko_point`、缺失完整可重放前序历史）：KataGo `v1.18.2` Analysis Engine 协议无独立 `initialKoPoint` 字段，即便在根节点临时屏蔽首手立即回提，也无法恢复该劫之前更早的 PSK 位置历史。**默认保守规则**：凡输入为 `kKoOnlyWithoutHistory`，只要无法静态确认结论独立于缺失历史，一律不构造近似查询，直接返回 `best_status = kUnknown, evidence_level = kUnresolved, stop_reason = StopReason::kIncompleteHistory`，并记录 `history_assumption = HistoryAssumption::kIncompleteKoOnly`。
    * **攻防角色识别**：泛洪填充提取棋块（`Chain`）与气集（`Liberties`），结合 `ProblemGoal` 与包围拓扑度锁定防守方 `target_chains`、`target_zone` 及攻方外围墙 `attacker_walls`，明确区分**解题方（OR 节点，即 `to_play`）**与**防守方（Defender）**。
 2. **严密静态终局算子（仅满足数学充分条件才标记 `kRuleProven`）**：
    * **静态净活（`ProvenAlive` / `kRuleProven`）**：运行经典 Benson 图论迭代消去算法。仅当防守方目标块（或 `kLiveInZone` 下 `target_zone` 内任一防守方活块，含与区外活棋连通成活者）满足 Benson 无条件净活（拥有 $\ge 2$ 个互不依赖的全封闭真眼核心区）时，直接标记 `kUnconditionalAlive` + `kRuleProven`。
@@ -129,14 +129,15 @@ bench/
      * `kRoiTooLarge`：ROI 面积超过安全构框上限；
      * `kOpenLadderEscapeRisk`：静态征子/逃出扫描检测到通往 ROI 边界外的长距离逃出或征子路线，强行加墙会破坏远端战术语义；
      * `kKoBankInfeasible`：剩余空白区无法排布满足价值下界且物理隔离的劫材模板；
-     * `kFrameInvariantFailed`：双向不变量自检未通过。
-   * 当无法构框（或仅能构造无劫材框而无法安全注入劫材）时，向上层如实返回 `kFramingUnsupported`（归入 `EvidenceLevel::kUnresolved`），绝不以畸变盘面掩盖失败。
+     * `kFrameInvariantFailed`：双向不变量自检未通过；
+     * `kHistoryFrameConflict`：原始 `kGameHistory` 重放有效，但任一实际加框探针盘重放 `pre_moves` 时与人工墙/填充子发生落点或禁着冲突。
+   * 当无法构框（或仅能构造无劫材框而无法安全注入劫材、或加框盘历史重放冲突）时，向上层如实返回 `kFramingUnsupported`（归入 `EvidenceLevel::kUnresolved`），并保留已核验的 `history_assumption`，绝不以畸变盘面掩盖失败。
 2. **动态 ROI 计算与 `pass` 放行硬约束**：
-   * 计算原题棋子最小包围盒并外扩 `margin`（封闭方向 `2` 路；半开放方向 `3 ~ 4` 路，边缘自然截断）。
+   * 计算原题棋子最小包围盒并外扩 `margin`（封闭方向 `2` 路；半开放方向 `3 ~ 4` 路，边缘自然截断）；当 `history_origin == kGameHistory` 时，构框阶段应尽量避开 `pre_moves` 涉及的历史落点。
    * **强制规则**：传给 KataGo `v1.18.2` 的黑白双边 `allowMoves` 列表，除 `ROI ∪ 劫材区合法点` 外，**必须显式包含 `"pass"`**，保障双活与局部终局停一手合法。
-3. **外围铁壁、双向不变量与中性先手测试单官**：
+3. **外围铁壁、三项构框不变量与中性先手测试单官**：
    * **封锁层与蜂窝活棋填充**：紧贴 ROI 外侧铺设双层攻方铁壁并留足独立真眼；其余空白区一分为二填充黑白蜂窝真眼阵列。
-   * **双向自检不变量**：① *正向*：全部人工铁壁与填充块 100% 通过 Benson 净活自检；② *反向*：原题所有活跃棋块（含目标块与外围气紧攻方子）的气数、邻接结构及可成眼拓扑与原题 100% 一致，无意外粘连或借气。
+   * **三项自检不变量**：① *正向*：全部人工铁壁与填充块 100% 通过 Benson 净活自检；② *反向*：原题所有活跃棋块（含目标块与外围气紧攻方子）的气数、邻接结构及可成眼拓扑与原题 100% 一致，无意外粘连或借气；③ *加框历史重放不变量*（仅 `kGameHistory`）：每个实际下发的探针盘均须在 `framed_history_base_board` 上重放 `pre_moves`，核对所得题面、行棋方及相关劫禁/PSK 禁着与原盘重放完全一致，否则返回 `FramingError::kHistoryFrameConflict`。
    * **中性先手测试单官（按需启用）**：在远离 ROI 与劫材区的隔离边界预留 1 处价值约 `2` 目的独立中立官子点，辅助放大“先手活/先手杀”与“后手活/后手杀”的估值差异。
 4. **精确贴目配平公式（Dynamic Komi Calibration）**：
    * 固定采用 `rules: "chinese-ogs"`（中国数子 + 位置全局同形禁着）。
@@ -232,7 +233,8 @@ enum class FramingError : uint8_t {
     kRoiTooLarge          = 1,
     kOpenLadderEscapeRisk = 2,
     kKoBankInfeasible     = 3,
-    kFrameInvariantFailed = 4
+    kFrameInvariantFailed = 4,
+    kHistoryFrameConflict = 5  // 原始历史有效，但加框探针盘重放 pre_moves 冲突
 };
 
 struct QueryBudgetConfig {
@@ -311,8 +313,8 @@ struct KataGoOverrideSettings {
 struct KataGoQuery {
     std::string query_id;
     std::string rules = "chinese-ogs";          // 锁定 AREA + KO_POSITIONAL，与本地状态机对齐
-    BoardState initial_framed_board;            // 固定初始死活框盘面（kGameHistory 时为 history_base_board 加框态）
-    std::vector<MoveOrPass> moves;              // 仅用于 kSetupPosition(展开路径) 或已核验的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
+    BoardState initial_framed_board;            // 固定初始死活框盘面（kGameHistory 时为已通过加框重放核验的 framed_history_base_board）
+    std::vector<MoveOrPass> moves;              // 仅用于 kSetupPosition(展开路径) 或通过原盘+加框盘双重核验的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
     Color initial_player;
     float calibrated_komi;                      // 0.5 步长对齐，范围 [-400, +400]
     uint32_t max_visits = 800;
@@ -365,7 +367,9 @@ public:
    * **历史保真与防误复用置换表**：始终固定初始死活框 `initialStones` 并增量传递 `moves`（若为 `kGameHistory` 则前置 `pre_moves`）；内存级 Zobrist 置换表键必须混入**棋盘状态 + 行棋方 + 简单劫禁点 + Superko 路径位置哈希**，杜绝“同盘面不同劫禁/历史”误复用。
    * **Best-First 窄分支展开与命题绑定短路（严禁败着取消正解）**：
      * **OR 节点（解题方回合）**：短路条件严格绑定到“证明当前节点解题命题成立”，**单手证败绝不得取消兄弟查询**！做活题（`kLive`）中某候选证出 `kDead`（即便为 `kRuleProven`）仅排除该单一候选并继续检查其余兄弟候选；杀棋题（`kKill`）中某候选证出 `kUnconditionalAlive` 亦仅排除该候选。
-     * **两阶段目标状态分离**：当 `optimize_sente_and_score == true`（对外承诺先手与 ROI 目数优选）时，控制器必须分别记录 **`status_goal_achieved`**（已证出当前极性的最高可达生死等级，如做活证出 `kUnconditionalAlive` 或杀棋证出 `kDead`）与 **`tiebreak_optimization_completed`**（所有潜在同级候选已完成先手与 ROI 目数评估）。`status_goal_achieved` 达成后，仅可剪除明确无法达到该生死等级的分支；**只有当 `status_goal_achieved && tiebreak_optimization_completed` 同时成立（或 `optimize_sente_and_score == false`）时**，方可触发 `std::stop_source::request_stop()` 短路取消剩余兄弟查询。
+     * **两阶段目标状态分离与精确短路公式**：控制器始终记录 **`status_goal_achieved`**（已证出当前极性的最高可达生死等级，如做活证出 `kUnconditionalAlive` 或杀棋证出 `kDead`）与 **`tiebreak_optimization_completed`**（所有潜在同级候选已完成先手与 ROI 目数评估）。`status_goal_achieved` 达成后，仅可剪除明确无法达到该生死等级的分支；**因求解成功而触发 `std::stop_source::request_stop()` 短路取消剩余兄弟查询的唯一合法条件为**：
+       `status_goal_achieved && (!optimize_sente_and_score || tiebreak_optimization_completed)`
+       （即无论是否开启先手与目数优选，`status_goal_achieved == true` 均为短路必要前提；关闭优选时生死目标达成即可短路，开启优选时须同时完成同级优选）。
      * **AND 节点（对手回合，对称规则）**：仅当对手证出一手**推翻解题方目标等级的反驳着法**（如做活题对手证出 `kDead + kRuleProven`、杀棋题对手证出 `kUnconditionalAlive + kRuleProven`）时，才可短路取消对手的其余应手；对手某步弱应手让解题方成活/杀棋绝不得取消对手的其他抵抗着法。
 4. **回退全扫（Fallback Sweep）的预算截断规则**：
    * 仅当题目预期有解但常规搜索失败时触发，且严格受 `remaining = total_query_budget - used` 与 `max_fallback_queries` 较小值约束；
@@ -450,9 +454,9 @@ public:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **WP-0** | **双拆分基准题库与数据飞轮 Schema** (`bench/datasets/`) | 建设物理隔离的**调参集（200 题）**与**冻结盲测验收集（500 题 = 380 核心 + 120 扩展）**，补全 `accepted_first_moves`、`ProblemGoal`、`SurvivalSemantics`、`HistoryOrigin` 标注及带 `EvidenceLevel` 的落盘 Schema | 无（与 WP-1 并行） | 调参集/盲测集 SGF 与 JSON 清单、评测口径冻结文档 | 4~5 天 |
 | **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、三类 `HistoryOrigin` 与 `pre_moves` 重放核验、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | `BoardState`、`SgfCodec` 及可重放历史/仅劫点未决用例 100% 通过 | 2~3 天 |
-| **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 极性/生存语义识别、Benson 算法、静态判死（仅 `kKeepOriginalChain` 启用，`kLiveInZone` 禁止静态判死）、支持范围校验与 `FramingError`、双向不变量铁壁、解析动态 Komi、四步自检三态劫材库、先手单官 | WP-1 | 支持范围内 100% 通过双向不变量与劫材四步自检；“区内一手接回区外活棋”不误判死；远端征子/大开放逃出/大 ROI 放不下模板三类反例正确返回失败码 | 6~7 天 |
+| **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 极性/生存语义识别、Benson 算法、静态判死（仅 `kKeepOriginalChain` 启用，`kLiveInZone` 禁止静态判死）、支持范围校验与 `FramingError`、三项构框不变量（含加框盘 `pre_moves` 重放核验）、解析动态 Komi、四步自检三态劫材库、先手单官 | WP-1 | 支持范围内 100% 通过三项不变量与劫材四步自检；“区内一手接回区外活棋”不误判死；远端征子/大开放逃出/大 ROI 放不下模板/**历史落点与人工墙重合**四类反例正确返回失败码 | 6~7 天 |
 | **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | `Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化（`chinese-ogs`、双边 `allowMoves`+`pass`、`±400` 贴目、`overrideSettings`、`includeMovesOwnership`）、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 真实 `v1.18.2` 二进制集成测试通过双边限制/`pass`/贴目边界；1000 并发压测零泄漏，派发延迟 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
-| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、`QueryBudgetTracker` 全流程账本、三态探针、C++ 显式聚焦子查询、命题绑定短路与两阶段目标追踪、预算受控深化+TT+回退截断、三类证据等级输出、隔离未决的解题方视角字典序排序、反驳树与轨迹落盘 | WP-2, WP-3 | 端到端贯通，完整输出 `LifeStatus`+`EvidenceLevel`+`StopReason`+`HistoryAssumption`+两阶段状态；交换返回顺序防败着取消正解及杀棋/超时/未决回归用例 100% 通过 | 6~7 天 |
+| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、`QueryBudgetTracker` 全流程账本、三态探针、C++ 显式聚焦子查询、命题绑定短路与两阶段目标追踪、预算受控深化+TT+回退截断、三类证据等级输出、隔离未决的解题方视角字典序排序、反驳树与轨迹落盘 | WP-2, WP-3 | 端到端贯通，完整输出 `LifeStatus`+`EvidenceLevel`+`StopReason`+`HistoryAssumption`+两阶段状态；开启与关闭优选下的败着先返回测试及杀棋/超时/未决回归用例 100% 通过 | 6~7 天 |
 | **WP-5** | **CLI 工具、调参隔离与盲测验收** (`service/` & `bench/`) | 批处理评测 CLI、仅在 **200 题调参集**上网格调优参数并冻结、在 **500 题盲测集**上单次运行生成最终验收报告、火焰图与 Phase 2 难例靶标沉淀 | WP-0, WP-4 | 盲测验收报告、参数冻结 manifest、难例数据集 | 3 天 |
 
 ---
@@ -464,15 +468,15 @@ public:
 1. **L1 确定性算子、排序与协议单元测试（GoogleTest）**：
    * **规则与三类历史一致性**：
      1. `kSetupPosition`：从摆子盘面建立新历史，报告 `history_assumption = kFreshSetup`；
-     2. `kGameHistory`：构造“同一终局盘面、不同可重放 `pre_moves` 导致不同简单劫禁/PSK 禁着”成对用例，核验回放盘面、行棋方与禁着一致性，断言本地 `BoardState`、KataGo `v1.18.2`（`chinese-ogs`）合法着及 Zobrist TT 隔离 100% 一致（并验证错误历史返回 `kInvalidHistory`）；
-     3. `kKoOnlyWithoutHistory`：仅有 `initial_ko_point` 且答案依赖缺失前序历史时，断言返回 `kUnknown` + `kUnresolved` + `StopReason::kIncompleteHistory` + `history_assumption = kIncompleteKoOnly`。
+     2. `kGameHistory`：构造“同一终局盘面、不同可重放 `pre_moves` 导致不同简单劫禁/PSK 禁着”成对用例，核验**原盘及每个实际加框探针盘**的重放盘面、行棋方与禁着一致性，断言本地 `BoardState`、KataGo `v1.18.2`（`chinese-ogs`）合法着及 Zobrist TT 隔离 100% 一致（验证原始错误历史返回 `kInvalidHistory`）；另构造**“原始历史有效，但历史曾落子后被提的点与人工墙重合导致加框盘重放冲突”反例**，断言保留 `history_assumption = kVerifiedHistory` 并返回 `kUnknown` + `kUnresolved` + `StopReason::kFramingUnsupported` + `FramingError::kHistoryFrameConflict`（绝不误报 `kInvalidHistory`）；
+     3. `kKoOnlyWithoutHistory`：仅有 `initial_ko_point` 且无法静态确认结论独立于缺失前序历史时，断言默认返回 `kUnknown` + `kUnresolved` + `StopReason::kIncompleteHistory` + `history_assumption = kIncompleteKoOnly`。
    * **Benson 与静态终局边界测试**：60 组用例覆盖真眼净活、双活（返回 `false`）、盘角曲四、倒脱靴/弃子做活、**“目标区内仅余 1 个空点但紧邻区外守方两眼活棋（守方落子即可接回活棋）”**以及“ROI 一侧攻方净活但另一侧仍可重活”反例——断言 `kLiveInZone` 下上述用例**100% 不触发静态 `ProvenDead`（`kRuleProven`）**；仅 `kKeepOriginalChain` 在原棋串被提空时触发 `ProvenDead`（`kRuleProven`）。
-   * **OR/AND 命题短路顺序不变性回归**：在异步并发单测中构造做活题（候选 A 证死、候选 B 证活）与杀棋题（候选 A 证活失败、候选 B 证死杀净），**显式交换两个候选的完成返回顺序**，断言无论败着是否先返回，绝不取消正解兄弟查询且最终输出完全一致；同时验证存在两手同级最优时，`status_goal_achieved` 不会在 `tiebreak_optimization_completed` 之前提前取消可能更优先手/目数的兄弟候选。
+   * **OR/AND 命题短路顺序不变性回归**：在异步并发单测中构造做活题（候选 A 证死、候选 B 证活）与杀棋题（候选 A 证活失败、候选 B 证死杀净），**分别在 `optimize_sente_and_score = true` 和 `optimize_sente_and_score = false` 两种模式下**显式测试“败着先返回、胜着后返回”与相反顺序，断言两次均须保留胜着且最终输出完全一致（校验精确公式 `status_goal_achieved && (!optimize_sente_and_score || tiebreak_optimization_completed)`）；同时验证开启优选且存在两手同级最优时，`status_goal_achieved` 不会在 `tiebreak_optimization_completed` 之前提前取消可能更优先手/目数的兄弟候选。
    * **排序与极性防错回归（必测三类用例）**：
      1. 杀棋题中“一手杀净（`kDead`）与一手超时（`kUnknown`）并存” → 必须选杀净，未决手进入 `unresolved_moves`；
      2. 杀棋题中“两手均杀净但攻方 ROI 所得不同” → 必须选 `roi_score_lead_solver` 更高（即守方失血更多）的一手；
      3. “所有候选均未知” → 必须返回 `kUnknown` + `kUnresolved`，禁止随意选点。
-   * **构框正向与反例测试**：支持范围内 200 题 100% 通过双向不变量与劫材四步自检；**远端征子、超大开放逃出、大 ROI 放不下劫材模板**三类反例 100% 返回明确 `FramingError` / `kFramingUnsupported`。
+   * **构框正向与反例测试**：支持范围内 200 题 100% 通过三项不变量与劫材四步自检；**远端征子、超大开放逃出、大 ROI 放不下劫材模板、历史落点与人工墙重合**四类反例 100% 返回明确 `FramingError` / `kFramingUnsupported`。
    * **真实 `v1.18.2` 二进制协议冒烟**：实测双边 `allowMoves`、`"pass"`、`±400.0` 贴目边界、`chinese-ogs` 规则与 `terminate` 残余包回收。
 2. **L2 黄金基准题库盲测验收（严格区分调参集 200 题 vs 冻结盲测集 500 题）**：
    * **单题评判冻结规则**：① 要求**首手命中 `accepted_first_moves` 且 `LifeStatus` 定性同时正确**才计通过；② 任何 `kUnresolved`（含超时、预算耗尽、构框不支持）一律计入分母且**按未通过（0 分）计**；③ 同步汇报“全量通过率”、“已定性子集精确率”与“未决率”，防止通过提高拒答率刷高准确率。
