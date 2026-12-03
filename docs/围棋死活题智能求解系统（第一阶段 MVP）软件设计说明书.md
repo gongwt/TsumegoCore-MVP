@@ -1,7 +1,7 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | v1.9 设计评审修订稿（2026-12-01）。继承 v1.8 的 S1–S9 排序契约，修订候选登记、探针、预算、定性和验收。运行结果待实现验证。 |
+| **文档版本** | v1.10 设计评审修订稿（2026-12-02）。继承 v1.9 求解与验收契约，明确“核心解题验证优先、人机交互预留接口后置实现”路线：预留只读进度回调契约 `ISolveProgressSink`，并补充验证后置的单题/目录批量 CLI、标注 SGF、结构化输出目录及独立静态 `report.html` 展示规划（WP-6）。运行结果待实现验证。 |
 | **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发须校验 `<stop_token>`/`std::jthread` 工具链支持） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
@@ -54,9 +54,10 @@
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                        接入与服务编排层 (Facade & API Layer)                    │
 │   SgfCodec (零拷贝解析/导出)  │  TsumegoSolverService (协程生命周期/超时/落盘)   │
+│   预留只读观测通道: ISolveProgressSink (WP-4 预留，WP-6 人机 CLI / HTML / 二期 GUI 消费) │
 └───────────────────────────────────────┬──────────────────────────────────────┘
                                         ▼ (C++20 Concept: TsumegoSolverBackend)
-                                        │  Input: TsumegoProblem -> Output: SolveReport
+                                        │  Input: TsumegoProblem (+ 可选 ISolveProgressSink*) -> Output: SolveReport
            ┌────────────────────────────┴────────────────────────────┐
            ▼                                                         ▼
 ┌───────────────────────────────────────────────────┐  ┌───────────────────────┐
@@ -94,8 +95,10 @@ src/
 ├── topology/        # 连通块分析、气数计算、攻防极性解析（含kAuto歧义检测）、原盘Benson净活、原盘静态判死、局部急所扫描器
 ├── framing/         # ROI计算、支持范围校验、FramingError、三项构框不变量、逐探针动态Komi计算器、四步自检三态劫材模板库、先手单官探针
 ├── engine/          # KataGo v1.18.2 异步子进程客户端（Boost.Process v2 + Asio + simdjson）、Manifest校验、协议DTO、视角归一化与取消延迟埋点
-├── solver/          # TsumegoSolverBackend Concept、KataGoFramedSolver、全流程预算账本、三态探针与低访问补查、双活结构校验、严格证明短路、解题方视角排序、反驳树裁剪
-└── service/         # 对外C++ SDK头文件、批处理 CLI（gRPC 留作后续扩展）及带证据等级的Phase 2轨迹导出器
+├── solver/          # TsumegoSolverBackend Concept、ISolveProgressSink 预留回调、KataGoFramedSolver、全流程预算账本、三态探针与低访问补查、双活结构校验、严格证明短路、解题方视角排序、反驳树裁剪
+└── service/         # 对外C++ SDK头文件、JSONL 评测批处理 CLI（WP-5 优先），以及验证后置的单题/目录批量 CLI 与终端展示层（WP-6a；HTTP/SSE/gRPC 留作 Phase 2 扩展）
+tools/
+└── report_viewer/   # （WP-6b 验证后置，独立解耦）只读消费输出目录生成离线单文件交互棋盘战报 report.html
 bench/
 └── datasets/        # 物理隔离且同构去重的调参集（200题）与冻结盲测集（500题 = 380核心 + 120扩展）、engine_manifest.json 与回归评测脚本
 tests/               # 规划中的单元测试、协议回包样例、SGF 回放与引擎集成测试
@@ -336,11 +339,43 @@ struct SolveReport {
     TrajectoryRecord flywheel_record;                 // 显式继承 goal_proving_move、单候选证据级、all_candidates_evaluated、root_optimality_confirmed 与 manifest 哈希
 };
 
+// ---------------- 预留只读进度观测契约（WP-4 预留，WP-6/二期人机交互消费） ----------------
+enum class SolveStage : uint8_t {
+    kProblemParsed     = 0,
+    kRootRuleCheck     = 1,
+    kFramed            = 2,
+    kRootProbesRunning = 3,
+    kRefillAndFocus    = 4,
+    kTier2Verifying    = 5,
+    kFallbackSweep     = 6,
+    kCompleted         = 7
+};
+
+struct SolveProgressEvent {
+    SolveStage stage = SolveStage::kProblemParsed;
+    uint32_t queries_used = 0;
+    uint32_t total_query_budget = 0;
+    uint32_t elapsed_ms = 0;
+    std::optional<MoveOrPass> tentative_best_move; // 仅原盘合法候选（绝不含探针人工着法），仅作过程展示提示
+    LifeStatus tentative_status = LifeStatus::kUnknown;
+    EvidenceLevel tentative_evidence = EvidenceLevel::kUnresolved; // 不得将估计态抬升为 kRuleProven
+};
+
+class ISolveProgressSink {
+public:
+    virtual ~ISolveProgressSink() = default;
+    // 只读、非阻塞、noexcept：在求解器 Asio strand 上同步触发，严禁阻塞或修改求解状态/预算/排序/短路行为；
+    // problem_id 由上层 service/CLI 适配器在各自的 Sink 实例中绑定，不侵入 TsumegoProblem 领域结构。
+    virtual void on_progress(const SolveProgressEvent& event) noexcept = 0;
+};
+
 // Phase 1 与 Phase 2 领域层解耦的核心 C++20 Concept（零 KataGo DTO 泄露）
+// 兼容两参默认调用（sink = nullptr 零开销）与三参进度观测调用；同一确定性回包下两者的 SolveReport 必须完全一致
 template <typename S>
 concept TsumegoSolverBackend = requires(
-    S& solver, const TsumegoProblem& problem, std::stop_token st) {
+    S& solver, const TsumegoProblem& problem, std::stop_token st, ISolveProgressSink* sink) {
     { solver.async_solve(problem, st) } -> std::same_as<boost::asio::awaitable<SolveReport>>;
+    { solver.async_solve(problem, st, sink) } -> std::same_as<boost::asio::awaitable<SolveReport>>;
 };
 
 // ---------------- 以下为 Phase 1 内部 KataGo v1.18.2 客户端契约 ----------------
@@ -543,6 +578,43 @@ public:
 
 S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_move 找到已证 A。若要统计“已证理论最高档”，每题有至少一手获原盘规则见证且达到当前极性最高档时计一次，以进入选着阶段的题数为分母；同时单列以全部题目为分母的根最优率与根盘直接终局数。
 
+---
+
+### 人机交互与结果展示扩展规划（原则：验证功能优先、预留接口、WP-5 验收后置实现）
+
+为保证第一阶段聚焦核心求解正确性与盲测验收，**WP-0 ~ WP-5 仅交付上述 JSONL 批处理评测 CLI 并预留只读观测接口 `ISolveProgressSink`**；面向人类用户的单题/目录批量交互与可视化展示安排在验证验收通过后的 **WP-6（方案 A：WP-6a 人机 CLI + WP-6b 独立静态 HTML 报告器）** 实现，且全程不改动已冻结的 `SolveReport` 与 S1–S9 契约：
+
+1. **输入端扩展（WP-6a：统一 `tsumego-cli` 三种入口模式，100% 兼容 JSONL 管道）**：
+   * **单题指定模式（`tsumego-cli solve <problem.sgf>`）**：
+     * 支持直接读取单个 19 路 `.sgf` 文件（非 19 路按 `kInvalidProblemConfig` 返回）；支持人类 GTP 坐标（如 `C18`，跳过 `I`）与 SGF 双字母坐标（如 `cb`）双格式参数（如 `--target C18 --polarity live --mode best|satisfying --acceptable alive,seki --budget 32|64 --out-dir ./out`），非法命令行坐标语法以退出码 `2` 报错。
+     * **原题 SGF 导入预处理**：默认启用 `--strip-variations` 剥离题库 SGF 自带答案/变化分支、仅保留根盘 `AB/AW/PL` 作为 `kSetupPosition`（有剥离时向 `stderr` 打印提示）；若显式指定 `--with-history`，则提取主线前序着法构造 `kGameHistory`（遇歧义分支返回 `kInvalidProblemConfig`）。
+     * **可选 sidecar 与参数优先级**：支持同目录同名 `<stem>.meta.json` 补充 `target_zone`/`acceptable_statuses`/`survival_semantics` 等结构化字段；生效优先级固定为 **`CLI 显式参数 > sidecar 元数据 > SGF 内属性 > TsumegoProblem 默认值`**（显式输入与棋盘规则/尺寸冲突时仍按 `kInvalidProblemConfig` 返回）。
+     * **歧义交互引导**：单题触发 `kAmbiguousGoal` 时，终端输出带 `A–T / 1–19` 坐标的局部棋盘与候选连通块列表，提示用户追加 `--target <coord>` 重跑。
+   * **目录批量模式（`tsumego-cli batch <dir-or-file>`）**：
+     * 支持指定单文件 `.jsonl`、多题合集 `.sgf` 或题库目录（`[--recursive] [--glob "*.sgf"] [--jobs N] [--resume] [--out-dir ./out]`）；目录模式按规范 POSIX 相对路径字典序确定性扫描，以去扩展名的相对路径作为默认 `problem_id`（多题合集 `.sgf` 追加 `#001` 序号防冲突）。
+     * **引擎池复用、容错与断点续跑**：整批共享同一 KataGo 守护池，通过 `--jobs` 与 `engine_manifest.json` 的 `max_in_flight` 控流；单题失败（构框不支持、历史不完整、非法盘面等）记录对应 `stop_reason` 并继续下一题；启用 `--resume` 时先校验 `out_dir/run_meta.json` 的 `manifest_sha256` 与当前配置一致（不一致则拒绝混跑并退出 `2`），再跳过 `summary.jsonl` 中已有 `problem_id` 续跑并逐条刷盘。
+     * **优雅中断与退出码**：捕获 `SIGINT/SIGTERM` 后调用 `std::stop_source::request_stop()`，等待已完成题落盘并按难点 4 排空回收 KataGo 子进程后以退出码 `130` 退出；其余退出码与上文完全一致（`0` 整批完成、`2` 调用/配置/续跑清单错误、`1` 引擎或 I/O 故障）。
+2. **解题过程实时展示（WP-4 预留 `ISolveProgressSink`，WP-6a 接入终端看板）**：
+   * 求解器在各阶段切换点通过可选 `ISolveProgressSink::on_progress` 抛出只读 `SolveProgressEvent`；`stdout` 为管道/重定向时保持纯净 JSONL，所有实时进度一律输出至 `stderr`：
+     * **单题终端视图**：实时刷新当前阶段（原盘规则→构框→三探针→补查→Tier-2→回退）、已用查询 `used/total`、耗时与暂定领跑手（显式区分 `[规则已证明]` / `[引擎估计]`）；
+     * **批量终端进度条**：实时显示完成比、速率（题/秒）、预计剩余时间（ETA）及三类证据计数（`规则已证 / 引擎估计 / 未决`）。
+3. **解题结果多形态展示（WP-6a 终端 + 标注 SGF + 结构化目录；WP-6b 独立静态 HTML）**：
+   * **终端人类可读解答卡（`--format text|json`，单题 TTY 默认 `text`）**：裁剪渲染 ROI+2 路 ASCII/Unicode 棋盘（标出目标块与 `1/2/3` 推荐位），分列主推荐着法（GTP 坐标 + 解题方视角标签 + 先手/目差 + 证据徽章）、`goal_proving_move`（直观区分 S4 中“推荐高目数 B、证明归属 A”）、`root_optimality_confirmed` 状态说明、主变化着序及预算耗时。
+   * **标准 SGF 视觉标记规范（兼容 Sabaki / Lizzie / GoGui）**：在既有 FF[4] SGF（`AB/AW/PL/B/W/C`）基础上补充标准图形属性：`SQ` 标原目标块/目标区、`LB[A:1][B:2]` 标候选排名、`TR` 标 `goal_proving_move`、`MA` 标 Top-3 诱错败着；根盘已终局（`kRuleTerminated` 且 `best_moves` 为空）仅标 `SQ` 与根注释，不生成分支或伪造 `pass`；人工劫材与先手测试单官仍严格隔离在独立探针轨迹中。
+   * **标准化批量输出目录（WP-6a）**：
+     ```text
+     out_dir/
+     ├── run_meta.json          # manifest_sha256、CLI 参数、起止时间与汇总计数（兼作 --resume 校验基准）
+     ├── summary.jsonl          # 机器可读全量摘要（与上文 v1.9 JSONL 格式 100% 一致）
+     ├── summary.csv            # UTF-8 表格汇总（题号、极性、状态、证据级、首手与证明着 GTP 坐标、最优标志、耗时、stop_reason）
+     ├── traces.jsonl           # 完整 TrajectoryRecord 诊断轨迹
+     ├── sgf/<problem_id>.sgf   # 每题独立带标注教学变化图（保留目录层级）
+     └── report.html            # （WP-6b 可选生成）离线单文件交互式棋盘战报
+     ```
+   * **Phase 1B 独立可插拔静态交互 HTML 报告器（WP-6b，`tools/report_viewer/`）**：
+     * 严格只读消费 `out_dir/` 产物，**零后端服务、零外网 CDN 依赖、零 C++ 内核耦合**，生成单文件 `report.html`（浏览器双击打开）：提供批量总览筛选（按状态、证据级、未决原因、耗时排序）、单题内嵌 SVG 棋盘交互打谱（前进/后退、切换正解主线与 Top-3 反驳、展示 S1–S9 证据徽章与 `goal_proving_move`），以及直接基于 `TrajectoryRecord` 的阶段耗时时间线与严苛/宽松/均衡三探针对比面板。
+   * **Phase 2 双向交互式 Web/桌面 GUI 预留**：在 `service/` 扩展本地 HTTP + SSE 接口，直接复用 `TsumegoSolverBackend` 与 `ISolveProgressSink`，实现可视化摆题、鼠标点选/框选目标块、求解过程棋盘实时动画及用户试下即时反驳（Try-Move）。
+
 ## 四、 本期项目实现重点与技术难点攻关
 
 ### 难点 1：死活框围墙“借气畸变”、逐探针贴目漂移与不可构造防线
@@ -575,12 +647,13 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 ## 五、 任务分解（WBS）与验证准备规划
 
 ### 5.1 研发任务分解表（WBS）与人力排期假设
-* **工期与人力核算说明**：
-  * 6 个工作包串行累计工作量为 **24 ~ 29 个工作日**；在依赖允许充分并行下，关键路径 `WP-1 -> WP-2 -> WP-4 -> WP-5` 为 **17 ~ 20 个工作日**。
-  * **计划工期 20 ~ 24 个工作日（约 4~5 周）基于 2 名工程师并行分工**：
-    * **工程师 A（核心算法主线）**：`WP-1 -> WP-2 -> WP-4`（棋盘状态机、拓扑与构框引擎、协程求解与双活结构校验）；
-    * **工程师 B（数据、引擎与评测线）**：并行负责 `WP-0`（题库与标注冻结）→ `WP-3`（KataGo `v1.18.2` 异步适配器与 `b18c384nbt` Manifest）→ `WP-5`（CLI、调参标定与盲测验收）；
-    * 若由 **1 名工程师单人串行**承担，整体计划工期按 **24 ~ 29 个工作日**安排。
+* **工期与人力核算说明（核心解题验证优先、人机交互后置）**：
+  * **核心求解与验证主线（WP-0 ~ WP-5，最高优先级）**：6 个核心工作包串行累计工作量为 **24 ~ 29 个工作日**；在依赖允许充分并行下，关键路径 `WP-1 -> WP-2 -> WP-4 -> WP-5` 为 **17 ~ 20 个工作日**。
+  * **核心计划工期 20 ~ 24 个工作日（约 4~5 周）基于 2 名工程师并行分工**：
+    * **工程师 A（核心算法主线）**：`WP-1 -> WP-2 -> WP-4`（棋盘状态机、拓扑与构框引擎、协程求解、双活结构校验与 `ISolveProgressSink` 只读接口预留）；
+    * **工程师 B（数据、引擎与评测线）**：并行负责 `WP-0`（题库与标注冻结）→ `WP-3`（KataGo `v1.18.2` 异步适配器与 `b18c384nbt` Manifest）→ `WP-5`（JSONL 评测 CLI、调参标定与 500 题盲测验收）；
+    * 若由 **1 名工程师单人串行**承担，核心计划工期按 **24 ~ 29 个工作日**安排。
+  * **验证后置的人机交互扩展（WP-6，不阻塞 WP-5 盲测验收，不计入上述 20~24 日核心工期）**：在 WP-5 盲测与核心验证达标后启动，分两段独立交付——**WP-6a**（单题/目录批量 CLI、终端进度与棋盘解答卡、标注 SGF、输出目录，约 **1.5 ~ 2 天**）与 **WP-6b**（独立离线静态 `report.html` 棋盘播放器，约 **2 ~ 3 天**）；可与 7×24h 稳定性压测窗口并行实施。
   * **7×24 小时稳定性压测边界**：安排在 **WP-5 盲测验收通过之后的发布前稳定性门禁窗口（Release Hardening Soak，连续 7 个自然日）**执行，**不计入上述 20~24 个工作日核心开发工期内**。
 
 | 阶段 / 任务编号 | 模块名称 | 核心开发内容 | 前置依赖 | 建议分工 | 交付物与接口验收点 | 预估工期 |
@@ -589,8 +662,10 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 | **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、三类 `HistoryOrigin` 与 `pre_moves` 原盘重放核验、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | 工程师 A | `BoardState`、`SgfCodec` 及可重放历史/仅劫点未决用例 100% 通过 | 2~3 天 |
 | **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 目标块与 `kAuto` 极性解析（歧义返回 `kAmbiguousGoal`）、原盘 Benson 与 `kKeepOriginalChain` 静态判死、三项构框不变量（含加框盘重放）、**逐探针独立动态 Komi**、四步自检+参考态大劫材库、先手单官 | WP-1 | 工程师 A | 通过三项不变量与四步劫材自检；黑白互换贴目与非劫控制题无漂移；四类构框反例与“区内一手接回区外活棋”100% 达标 | 6~7 天 |
 | **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 构建并冒烟验证 Linux TensorRT 与 macOS Metal 二进制，启动前完成第一步冻结：记录具体 `b18c384nbt` 权重完整文件名（如 `kata1-b18c384nbt-s9996604416-d4316597426`）、下载来源、`.bin.gz` SHA-256 与 TensorRT 精确版本至 `engine_manifest.json`；`Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + 冻结权重集成测试通过双边限制/`pass`/贴目边界；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
-| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、`QueryBudgetTracker`、逐 `(候选 × 必需探针)` 访问门禁与补查、原盘规则复验、共享 `CheckSekiStructure`、仅 `kRuleProven` 触发的严格证明短路、`root_optimality_confirmed` 标记、守方/解题方双视角展示与轨迹落盘 | WP-2, WP-3 | 工程师 A | 端到端贯通，L1 全部双活/低访问/严格短路/杀棋展示/最优性未确认回归用例 100% 通过，交付下表两项边界用例与逐探针／分支轨迹 | 6~7 天 |
-| **WP-5** | **CLI 工具、阈值标定与盲测验收** (`service/` & `bench/`) | 批处理评测 CLI、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 两项专项对照结果及取值理由、冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、延迟实测与难例数据集 | 3 天 |
+| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、预留只读 `ISolveProgressSink` 阶段钩子、`QueryBudgetTracker`、逐 `(候选 × 必需探针)` 访问门禁与补查、原盘规则复验、共享 `CheckSekiStructure`、仅 `kRuleProven` 触发的严格证明短路、`root_optimality_confirmed` 标记、守方/解题方双视角展示与轨迹落盘 | WP-2, WP-3 | 工程师 A | 端到端贯通，L1 全部双活/低访问/严格短路/杀棋展示/最优性未确认及进度回调零干扰用例 100% 通过，交付下表两项边界用例与逐探针／分支轨迹 | 6~7 天 |
+| **WP-5** | **评测 CLI、阈值标定与盲测验收** (`service/` & `bench/`) | JSONL 批处理评测 CLI、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 两项专项对照结果及取值理由、冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、延迟实测与难例数据集 | 3 天 |
+| **WP-6a** *(后置)* | **人机 CLI 与结构化输出层** (`service/`) | 验证通过后实施：`tsumego-cli solve/batch`（单题 `.sgf` 与目录递归批量、GTP/SGF 双坐标、原答案剥离、sidecar、`--jobs`/`--resume` 校验与 `SIGINT` 优雅退出）、终端进度条与 ROI 棋盘卡片、标准 SGF 图形标记（`SQ/LB/TR/MA`）及 `summary.csv`/`run_meta.json` | WP-5 验收通过 | 工程师 B（或 A） | 单题/目录批量端到端可用，`--resume` 清单不一致安全拒跑（退出码 2），标注 SGF 兼容 Sabaki/GoGui 且零人工子泄露 | 1.5~2 天 *(不计入核心工期)* |
+| **WP-6b** *(后置)* | **独立静态 HTML 交互战报** (`tools/report_viewer/`) | 只读消费 `out_dir/`（`summary.jsonl`/`traces.jsonl`/`sgf/`/`run_meta.json`）生成零后端离线单文件 `report.html`（批量筛选总览 + SVG 棋盘变化树打谱 + S1–S9 证据徽章 + 阶段/探针回放面板） | WP-6a | 独立可并行 | 浏览器离线打开无外网请求，准确渲染 S4 双字段、根盘已终局与未决题，与 C++ 核心零耦合 | 2~3 天 *(不计入核心工期)* |
 
 #### WP-4 与 WP-5 的两项专项验证
 
@@ -654,6 +729,10 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      | 两探针目标均值 0.62 且无双活结构；填气后可倒扑；仅靠人工劫材才能重放 PV | 第一例未决；后两例需合法反驳验证，无法还原或未定型即 kIndeterminate，均不得授予规则证明。另测单劫翻转但均衡态只有首提优势，无交换损益见证须未决。 |
      | ROI 同档同先后手候选 A、B，两探针中 A 相对 B 的目差分别为 +3、−1 | 从逐手轨迹重算出均值差 +1 和次序冲突。分别覆盖均值与整组跳过目差两种策略；启用后者时核对后续破平键与优选完成标志。 |
      | 命令回显先于原查询终包，或子进程重启后旧包迟到 | 回显不释放在途槽。原查询最终响应到达后只回收一次；进程故障单独记录，不能算作正常停算延迟样本。 |
+     | WP-4 预留 `ISolveProgressSink` 零干扰回归 | 固定回包下对比 `sink = nullptr` 与非空 `sink`，两者的 `SolveReport` 字段完全一致；事件阶段单调有序、不暴露探针人工着法、不抬升证据等级。 |
+   * **WP-6 人机交互与静态战报后置验收（WP-5 盲测通过后执行，不阻塞核心门禁）**：
+     1. **单题 `.sgf` 与目录批量 CLI**：验证 `--strip-variations` 剥离自带答案、GTP 坐标 `C18` 与 SGF 坐标 `cb` 等价、多子目录递归确定性 `problem_id`、单题异常不中断整批、`--resume` 遇到不同 `manifest_sha256` 拒跑并退出 `2`、`SIGINT` 刷盘并干净终止 KataGo 后退出 `130`；
+     2. **SGF 图形标记与静态 `report.html`**：验证 `SQ/LB/TR/MA` 标记合法且不含人工劫材或测试单官（根盘终局仅 `SQ` 无分支）；验证 `report.html` 离线打开可完整交互打谱并正确区分 S4 主推荐/已证着与未决项。
 
 2. **L2 黄金基准题库盲测验收（按题型主分组、按段位附统计，同构去重严格隔离）**：
    * **数据集隔离规则**：200 题调参集（仅用于 WP-5 标定）与 500 题冻结盲测集物理隔离，**每道原题及其全部 D4/黑白翻转同构变体仅归入唯一一个集合**；WP-0 冻结每题分组理由、段位标签与来源，盲测报告须公布**各段位实际题数与分段位准确率**。
