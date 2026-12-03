@@ -1,0 +1,118 @@
+cmake_minimum_required(VERSION 3.25)
+
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{VCPKG_ROOT} AND NOT "$ENV{VCPKG_ROOT}" STREQUAL "")
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        CACHE FILEPATH "vcpkg toolchain file")
+endif()
+
+project(TsumegoCoreMVP VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(CheckCXXSourceCompiles)
+set(_tsumego_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+if(MSVC)
+    set(CMAKE_REQUIRED_FLAGS "/std:c++20 /EHsc")
+else()
+    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+endif()
+check_cxx_source_compiles("
+#include <bit>
+#include <concepts>
+#include <coroutine>
+#include <stop_token>
+#include <thread>
+int main() {
+    std::stop_source ss;
+    std::stop_token st = ss.get_token();
+    std::jthread t([](std::stop_token) {});
+    return (std::popcount(7u) == 3 && !st.stop_requested()) ? 0 : 1;
+}
+" TSUMEGO_HAS_CXX20_STOP_TOKEN_AND_JTHREAD)
+set(CMAKE_REQUIRED_FLAGS "${_tsumego_saved_flags}")
+
+if(NOT TSUMEGO_HAS_CXX20_STOP_TOKEN_AND_JTHREAD)
+    message(FATAL_ERROR
+        "C++20 <stop_token>, std::jthread, <coroutine>, <concepts>, and <bit> are required. "
+        "Please upgrade your compiler toolchain (MSVC >= 19.34, GCC >= 12, Clang >= 15, or Homebrew LLVM/GCC on macOS).")
+endif()
+
+add_library(tsumego_compiler_options INTERFACE)
+target_compile_features(tsumego_compiler_options INTERFACE cxx_std_20)
+if(MSVC)
+    if(MSVC_VERSION LESS 1934)
+        message(FATAL_ERROR "MSVC >= 19.34 (Visual Studio 2022 v143) is required.")
+    endif()
+    target_compile_options(tsumego_compiler_options INTERFACE
+        /utf-8
+        /Zc:__cplusplus
+        /permissive-
+        /W4
+        /WX
+    )
+    target_compile_definitions(tsumego_compiler_options INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _WIN32_WINNT=0x0A00
+    )
+else()
+    target_compile_options(tsumego_compiler_options INTERFACE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
+
+find_package(boost_asio CONFIG REQUIRED)
+find_package(boost_process CONFIG REQUIRED)
+find_package(simdjson CONFIG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(tl-expected CONFIG REQUIRED)
+find_package(CLI11 CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+find_package(GTest CONFIG REQUIRED)
+
+add_library(tsumego_v1 INTERFACE)
+target_include_directories(tsumego_v1 INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_include_directories(tsumego_v1 SYSTEM INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party>
+)
+target_link_libraries(tsumego_v1 INTERFACE
+    tsumego_compiler_options
+    tl::expected
+    Boost::asio
+)
+
+enable_testing()
+
+add_executable(toolchain_smoke_test
+    tests/toolchain_smoke_test.cpp
+)
+target_link_libraries(toolchain_smoke_test PRIVATE
+    tsumego_v1
+    Boost::process
+    simdjson::simdjson
+    nlohmann_json::nlohmann_json
+    CLI11::CLI11
+    spdlog::spdlog
+    GTest::gtest_main
+)
+
+add_executable(contract_concepts_test
+    tests/contract_concepts_test.cpp
+    tests/domain_isolation_check.cpp
+)
+target_link_libraries(contract_concepts_test PRIVATE
+    tsumego_v1
+    GTest::gtest_main
+)
+
+include(GoogleTest)
+gtest_discover_tests(toolchain_smoke_test)
+gtest_discover_tests(contract_concepts_test)
