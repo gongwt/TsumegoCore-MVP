@@ -1,6 +1,6 @@
 # TsumegoCore-MVP 第一阶段研发任务分解清单（`task.md`）
 
-> **唯一来源声明**：本文件为 `TsumegoCore-MVP` 第一阶段（Phase 1 MVP）研发任务拆解、角色分工、前置依赖与可执行验收标准的唯一事实来源。系统架构、C++20 契约、定性分类、S1–S9 推荐规则及 L1/L2/L3 验收口径详见 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》（v1.13）](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md)；二期演进参考 [《围棋死活题精准求解方案》](./docs/围棋死活题精准求解方案by%20google%20carbon.md)。
+> **唯一来源声明**：本文件为 `TsumegoCore-MVP` 第一阶段（Phase 1 MVP）研发任务拆解、角色分工、前置依赖与可执行验收标准的唯一事实来源。系统架构、C++20 契约、定性分类、S1–S9 推荐规则及 L1/L2/L3 验收口径详见 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》（v1.14）](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md)；二期演进参考 [《围棋死活题精准求解方案》](./docs/围棋死活题精准求解方案by%20google%20carbon.md)。
 
 ---
 
@@ -98,7 +98,7 @@ flowchart TD
     T4_4 --> T4_5
     T0_3 --> T5_1
     T4_5 --> T5_1
-    T0_4 --> T5_2
+    T0_6 --> T5_2
     T3_4 --> T5_2
     T5_1 --> T5_2
     T0_6 --> T5_3
@@ -150,12 +150,12 @@ flowchart TD
   * `include/tsumego/v1/engine_client.hpp`（`KataGoOverrideSettings`、`KataGoQuery`、`MoveEvalInfo`、`KataGoResult`、`EngineErrorCode`、`EngineError`、`IKataGoClient`）
   * `include/tsumego/v1/solver_config.hpp`（`SolverConfig` 只读参数承载结构体）
   * `tests/contract_concepts_test.cpp`
-* **实现边界**：严格对照设计说明书 [F4 C++20 接口契约](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L195-L514)，保证 `SolveReport` 不泄露任何 KataGo DTO，且 `TsumegoSolverBackend` 同时约束两参及三参 `async_solve`；在 `problem_report.hpp` 中显式固化 `ISolveProgressSink` 生命周期契约（调用方负责在含 `Cancelling`/`Draining` 在内的整个 `async_solve` 协程期间保持 `*sink` 存活、返回后保证零回调、`SolveProgressEvent` 按值复制及取消前派发终态 `SolveStage::kCompleted`）。
+* **实现边界**：严格对照设计说明书 [F4 C++20 接口契约](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L195-L516)，保证 `SolveReport` 不泄露任何 KataGo DTO，且 `TsumegoSolverBackend` 同时约束两参及三参 `async_solve`；在 `problem_report.hpp` 中显式固化 `ISolveProgressSink` 生命周期契约（调用方负责在含 `Cancelling`/`Draining` 在内的整个 `async_solve` 协程期间保持 `*sink` 存活；当 `sink != nullptr` 时，无论正常完成还是取消排空结束，均在 `co_return SolveReport` 前**恰好同步回调 1 次**终态 `SolveStage::kCompleted` 事件，返回后保证零回调；事件须在同步 `on_progress` 回调内完成按值复制后再交给显示线程）。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "ContractConceptsTest" --output-on-failure
   ```
-  * 判据：`static_assert(TsumegoSolverBackend<MockSolver>)`、`static_assert(std::is_copy_constructible_v<SolveProgressEvent>)`、`ToStatusBit`/`kValidDefinedStatusMask` 编译期 `constexpr` 断言、以及 `MoveOrPass` 规范序（`(0,0) < ... < (18,18) < pass(361)`）全部通过。
+  * 判据：`static_assert(TsumegoSolverBackend<MockSolver>)`、`static_assert(std::is_copy_constructible_v<SolveProgressEvent>)`、`ToStatusBit`/`kValidDefinedStatusMask` 编译期 `constexpr` 断言、`MoveOrPass` 规范序（`(0,0) < ... < (18,18) < pass(361)`），以及 `MockSolver` 正常完成/取消排空时 `kCompleted` 恰好回调 1 次且 `co_await` 返回后零回调全部通过。
 
 ---
 
@@ -303,7 +303,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "OriginalBoardProofTest" --output-on-failure
   ```
-  * 判据：必须通过 L1 [原盘规则证明与反例](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L776-L780) 全部反例（含“区内 1 空点紧邻区外两眼活棋”、“原有无关活块不作证”、“根盘两眼已活直接 `kRuleTerminated`”）。
+  * 判据：必须通过 L1 [原盘规则证明与反例](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L778-L782) 全部反例（含“区内 1 空点紧邻区外两眼活棋”、“原有无关活块不作证”、“根盘两眼已活直接 `kRuleTerminated`”）。
 
 #### `T2.3`：实现四步自检三态劫材模板库（`KoThreatInjector`）与可选中性先手单官模块
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -428,7 +428,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "BudgetTrackerTest" --output-on-failure
   ```
-  * 判据：覆盖预算跨阶段借调阻断（`root+refill+tier2+fallback <= total`）、L1 [L805](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L805)“引擎漏报 B 和 `pass` 时必须留存 `unchecked_candidates`”。
+  * 判据：覆盖预算跨阶段借调阻断（`root+refill+tier2+fallback <= total`）、L1 [L807](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L807)“引擎漏报 B 和 `pass` 时必须留存 `unchecked_candidates`”。
 
 #### `T4.2`：实现三态并发探针编排、原盘独立复验免门禁与 `(候选 × 必需探针)` 补查门禁
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -444,7 +444,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "ProbeGateTest" --output-on-failure
   ```
-  * 判据：100% 通过 L1 [L778、L785–L787、L807](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L785-L787) 全部用例（1 visit 原盘证杀直通、缺第三探针/补查提前终止保持未决、中途 `kRulesOverridden` 丢弃污染估计）。
+  * 判据：100% 通过 L1 [L780、L787–L789、L809](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L787-L789) 全部用例（1 visit 原盘证杀直通、缺第三探针/补查提前终止保持未决、中途 `kRulesOverridden` 丢弃污染估计）。
 
 #### `T4.3`：实现 Tier-2 预算受控显式子树验证、Zobrist TT 缓存与严格证明短路取消
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -475,7 +475,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "SekiAndMatrixTest" --output-on-failure
   ```
-  * 判据：100% 通过 L1 [双活三项用例 L781–L784](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L781-L784) 及 [v1.9 反例 L808、L810](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L808-L810)。
+  * 判据：100% 通过 L1 [双活三项用例 L783–L786](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L783-L786) 及 [v1.9 反例 L810、L812](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L810-L812)。
 
 #### `T4.5`：实现 `LexicographicRanker`（完整 S1–S9 契约）、`TreeDistiller`、飞轮记录与 `KataGoFramedSolver`（含 `ISolveProgressSink`）
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -488,12 +488,12 @@ flowchart TD
   * `tests/solver/progress_sink_test.cpp`
 * **实现边界**：
   * 严格实现 `StatusRank`（含 `kKill + kSekiOverKo`）、`goal_proving_move`、规则 1/2/3a/3b/3c、情况 A/B1/B2/C `root_optimality_confirmed` 真值表、固定坐标破平、`M` 区先验非人工点局部目差均值（保留严格/宽松单探针分到轨迹，同档目差整组缺值跳过规则）与 `StopReason` 确定性裁决优先级；
-  * 按要求预留 `ISolveProgressSink*`（在各阶段切换点触发只读事件，不暴露人工子且 `sink == nullptr` 与非空两路输出完全相同 `SolveReport`）；取消排空结束在 `co_return SolveReport` 前派发终态 `SolveStage::kCompleted`，返回后保证零进一步回调。
+  * 按要求预留 `ISolveProgressSink*`（在各阶段切换点触发只读事件，不暴露人工子且 `sink == nullptr` 与非空两路输出完全相同 `SolveReport`）；当 `sink != nullptr` 时，正常完成或取消排空结束后在 `co_return SolveReport` 前**恰好同步回调 1 次**终态 `SolveStage::kCompleted`（事件须在同步回调内完成按值复制再交显示线程），返回后保证零进一步回调。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "(RankerS1S9Test|ProgressSinkTest)" --output-on-failure
   ```
-  * 判据：**S1, S2a, S2b（短路+双返坐标破平）, S3, S4, S5a, S5b, S6, S7a, S7b, S8, S9 全部 12 组子场景**及回包交换顺序不变性、非法掩码、极性展示、WP-4 ROI 冲突样本全部通过；`ProgressSinkTest` 在确定性模拟时钟与固定回包下验证 `sink == nullptr` 与非空 `SolveReport` 等价、strand 外慢消费者（带 latest-wins 合并）不阻塞求解且终态 `kCompleted` 必达、取消排空时派发终态事件且 `async_solve` 返回后零回调（允许立即析构 `sink`）。
+  * 判据：**S1, S2a, S2b（短路+双返坐标破平）, S3, S4, S5a, S5b, S6, S7a, S7b, S8, S9 全部 12 组子场景**及回包交换顺序不变性、非法掩码、极性展示、WP-4 ROI 冲突样本全部通过；`ProgressSinkTest` 在确定性模拟时钟与固定回包下验证 `sink == nullptr` 与非空 `SolveReport` 等价、同步回调内值复制 + strand 外慢消费者（latest-wins 合并）不阻塞求解、正常完成与取消排空均**恰好派发 1 次** `kCompleted` 且 `async_solve` 返回后零回调（允许立即析构 `sink`）。
 
 ---
 
@@ -517,14 +517,15 @@ flowchart TD
   * 判据：`corner-two-eyes` 精确输出 `best_status: kUnconditionalAlive, evidence_level: kRuleProven, best_moves: [], stop_reason: kRuleTerminated`；CRLF 与坏 JSON 行行为正确。
 
 #### `T5.2`：执行 WP-4 与 WP-5 两项专项验证并确定生产默认策略
-* **负责角色**：角色 B 主责数据与离线重算，角色 A 复核算法错例 | **推进阶段**：P1（固定回包逻辑验收）→ P2（200 题真实权重对照）
-* **前置依赖**：`T0.4`, `T3.4`, `T5.1`
+* **负责角色**：角色 B 主责数据与离线重算，角色 A 复核算法错例 | **推进阶段**：P1（固定回包逻辑验收已在 `T4.3`/`T4.5` 并行完成）→ P2（**须在 `T0.6` 跨集去重冻结通过后**方可用真实 `tune_200.jsonl` 选定生产策略）
+* **前置依赖**：`T0.6`, `T3.4`, `T5.1`
 * **涉及文件**：
   * `bench/reports/wp4_wp5_tier2_depth_ablation.md`
   * `bench/reports/wp4_wp5_roi_score_tiebreak_study.md`
 * **实现边界**：
-  * ① 在相同硬件/权重/visits/总预算/墙钟下跑 `tier2_max_plies ∈ {2, 4, 6}`，统计误判、未决、查询用量、回退余额及端到端 P95；
-  * ② 在 200 题调参集比较“严格/宽松均值目差”与“次序冲突整组跳过目差”两种策略的首选命中数与反例，形成冻结决策。
+  * ① 固定回包逻辑对照已在 `T4.3`/`T4.5` 并行完成；本任务启动真实 `tune_200.jsonl` 对照前必须确认 `T0.6` 跨集同构去重门禁已通过（严防同构污染 `blind_500.jsonl`）；
+  * ② 在相同硬件/权重/visits/总预算/墙钟下跑 `tier2_max_plies ∈ {2, 4, 6}`，统计误判、未决、查询用量、回退余额及端到端 P95；
+  * ③ 在 200 题调参集比较“严格/宽松均值目差”与“次序冲突整组跳过目差”两种策略的首选命中数与反例，形成冻结决策。
 * **可执行验收标准**：
   ```bash
   python3 bench/scripts/analyze_roi_tiebreak.py --traces bench/out/tune_ablation_traces.jsonl --catalog bench/datasets/tune_200_catalog.json
@@ -576,10 +577,10 @@ flowchart TD
 * **涉及文件**：
   * `scripts/package_windows_release.ps1`、`scripts/smoke_windows_release.ps1`
   * `dist/release_manifest.windows.json`（随包交付清单，记录选定后端、随包 DLL 及版本、先决系统运行库要求与全量 SHA-256）
-  * `tests/fixtures/smoke_known_answers.jsonl`、`bench/reports/windows_release_deploy_<backend>_<manifest8>.md`
+  * `tests/fixtures/smoke_known_answers.jsonl`（须同时包含：① 原盘 `kRuleProven`/`kRuleTerminated` 静态题；② **至少 1 道无法原盘静态终局、必须向随包 KataGo 发出真实 `analysis` 查询并返回终包方能答对的已知答案题**）、`bench/reports/windows_release_deploy_<backend>_<manifest8>.md`
 * **实现边界**：
   * 明确选定生产后端（官方 `v1.18.2` CUDA+cuDNN $\ge 9.8$ 或自建 `v1.18.2` TensorRT 10），随发布压缩包交付 `tsumego-eval.exe`、`katago.exe`、随包依赖 DLL（不含本地开发机硬编码路径）、`engine_manifest.windows.json`、冻结 `kata1-b18c384nbt` 权重、`smoke_windows_release.ps1` 与 `release_manifest.windows.json`；
-  * 明确列出目标机系统先决条件（NVIDIA 驱动版本/CUDA 运行时、VC++ Redistributable）；并在**无 Visual Studio / MSVC / CMake / vcpkg 等任何开发工具链**的纯净 Windows x64 目标机（仅具备约定驱动与运行库）解压至**含中文与空格路径**（例如 `C:\部署 验收\Tsumego Core\`）运行。
+  * 明确列出目标机系统先决条件（NVIDIA 驱动版本/CUDA 运行时、VC++ Redistributable）；并在**无 Visual Studio / MSVC / CMake / vcpkg 等任何开发工具链**的纯净 Windows x64 目标机（仅具备约定驱动与运行库）解压至**含中文与空格路径**（例如 `C:\部署 验收\Tsumego Core\`）运行，输出报告显式记录本次实际使用的 **后端名称** 与 **`manifest_sha256`**。
 * **可执行验收标准**：
   ```powershell
   # 1) 构建机打包：
@@ -588,7 +589,7 @@ flowchart TD
   Expand-Archive .\tsumego-win64-release.zip -DestinationPath "C:\部署 验收\Tsumego Core" -Force
   & "C:\部署 验收\Tsumego Core\scripts\smoke_windows_release.ps1" -PackageRoot "C:\部署 验收\Tsumego Core" -ReportOut "bench\reports\windows_release_deploy_report.md"
   ```
-  * 判据：全量文件 SHA-256 自校验通过；零缺 DLL 报错；`smoke_known_answers.jsonl` 在含中文与空格目录下 100% 匹配预期答案与 `kRuleProven`/`kRuleTerminated` 字段；强杀主进程演练后本次启动的 `katago.exe` 子进程/Job 成员零残留。
+  * 判据：全量文件 SHA-256 自校验通过；零缺 DLL 报错；`smoke_known_answers.jsonl` 在含中文与空格目录下 100% 匹配预期答案与 `kRuleProven`/`kRuleTerminated`/`kEngineEstimated` 字段，且**真实调用引擎题至少有 1 次真实 `analysis` 查询收到非空终包（`queries_used >= 1`）并记录实际后端与 `manifest_sha256` 到部署报告**；强杀主进程演练后本次启动的 `katago.exe` 子进程/Job 成员零残留。
 
 ---
 
@@ -663,7 +664,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "BatchExporterTest" --output-on-failure
   ```
-  * 判据：用 `SgfCodec` 往返解析所有导出 `.sgf` 验证合法无人工子；CSV `--csv-bom` 前 3 字节为 `EF BB BF`；验证“写完 `summary.jsonl`/`traces.jsonl` 但未写完 `.sgf` 与 `checkpoint.jsonl` 时强停（及删除已提交 `.sgf`）”，`--resume` 必须正确重算补齐必需产物且所有 `summary.jsonl`/`summary.csv`/`traces.jsonl`/`checkpoint.jsonl` 中每题严格仅保留 1 条有效记录。
+  * 判据：用 `SgfCodec` 往返解析所有导出 `.sgf` 验证合法无人工子；CSV `--csv-bom` 前 3 字节为 `EF BB BF`；验证写盘序对应的两类可达强停场景（① `sgf/<problem_id>.sgf` 已替换落盘但 `summary.jsonl` 未写入时强停；② `summary.jsonl` 已写入但 `checkpoint.jsonl` 未写入时强停）以及“已提交后删除 `sgf/<problem_id>.sgf`”场景，`--resume` 必须正确重算补齐必需产物且所有 `summary.jsonl`/`summary.csv`/`traces.jsonl`/`checkpoint.jsonl` 中每题严格仅保留 1 条有效记录。
 
 #### `T6.4`：WP-6b 实现独立零后端静态交互 HTML 战报生成器（`tools/report_viewer/`）
 * **负责角色**：独立可并行（Python 3.10+） | **推进阶段**：P1 / P2 通用

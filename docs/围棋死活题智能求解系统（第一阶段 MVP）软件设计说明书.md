@@ -1,7 +1,7 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | v1.13 评审闭环与部署门禁对齐版（2026-12-02）。闭环 v1.12 评审意见：补齐 `ISolveProgressSink` 调用方生命周期、取消终态 `kCompleted` 与慢消费者 strand 外值复制/最新覆盖合并契约（D3）；将 SGF 导入正交拆解为起点节点、历史来源与答案剥离三参数及来源歧义输入诊断（D1）；定义每题 `input_sha256`、`checkpoint.jsonl` 原子提交点与残缺尾行恢复机制（D2）；收口 §5.2 角色分工与交付归属至根目录 [task.md](../task.md)（D4）。运行结果待实现验证。 |
+| **文档版本** | v1.14 M0 冻结与复核尾项闭环版（2026-12-02）。对齐 v1.13 复核尾项：统一 `ISolveProgressSink` 在 `sink != nullptr` 时正常完成或取消排空结束后、`co_return SolveReport` 前**恰好回调 1 次**终态 `SolveStage::kCompleted`（事件须在同步回调内完成按值复制再交显示线程、返回后零回调，D3）；同步精确描述与写盘顺序一致的两类可达强停恢复点（D2）。运行结果待实现验证。 |
 | **文档权责** | **第一阶段（Phase 1 MVP）架构、契约与验收唯一依据**；研发任务拆解、分工与排期唯一事实来源见 [task.md](../task.md)；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（Linux GCC $\ge 12$ / Clang $\ge 15$、Windows MSVC $\ge 19.34$ [VS 2022 v143 + `/utf-8` `/Zc:__cplusplus` `/permissive-`]、macOS Homebrew LLVM/GCC $\ge 12$，均须校验 `<stop_token>`/`std::jthread`） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
@@ -423,8 +423,10 @@ public:
     // 1) 调用方生命周期：`sink` 为非拥有裸指针，调用方必须保持 `*sink` 在整个 `async_solve` 协程生命周期内有效——
     //    包括收到取消信号后的 `Cancelling` / `Draining` 排空期间，直至 `async_solve` 协程返回（`co_return SolveReport` 或退出）；
     //    `async_solve` 返回后求解器保证零进一步 `on_progress` 回调，调用方可安全析构 `sink`；
-    // 2) 取消与完结终态：正常结束或取消排空结束在 `co_return SolveReport` 前至多派发 1 次终态 `SolveStage::kCompleted` 事件，随后停止回调；
-    // 3) 事件引用与跨线程转发：`const SolveProgressEvent&` 仅在本次同步 `on_progress` 调用期间有效；跨线程适配器必须按值复制 `SolveProgressEvent`；
+    // 2) 终态派发与返回后静默：当 `sink != nullptr` 时，无论正常完成还是取消排空（`Cancelling` / `Draining`）结束，
+    //    求解器在 `co_return SolveReport` 前恰好同步回调 1 次终态 `SolveStage::kCompleted` 事件，随后停止回调；
+    // 3) 事件引用与跨线程转发：`const SolveProgressEvent&` 仅在本次同步 `on_progress` 调用期间有效；
+    //    跨线程适配器必须在同步 `on_progress` 回调内完成按值复制 `SolveProgressEvent`，再交给显示线程；
     // 4) 慢消费者隔离与合并：终端/UI 等慢 I/O 严禁直接在求解 strand 执行；适配器须在 strand 外维护“最新覆盖单槽位（latest-wins）”缓冲，
     //    消费者未及时消费时允许合并/丢弃中间非终态帧，但终态 `SolveStage::kCompleted` 必须送达且不得被覆盖丢失；
     // 5) `problem_id` 由上层 service/CLI 适配器在各自的 Sink 实例中绑定，不侵入 `TsumegoProblem` 领域结构。
@@ -688,7 +690,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
        * 整批共享同一 KataGo 守护池，通过 `--jobs` 与 `engine_manifest.json` 的 `max_in_flight` 控流；单题业务/输入失败（构框不支持、历史不完整、非法盘面、来源歧义等）记录对应 `stop_reason` 并继续下一题；
        * **单题有效输入摘要（`input_sha256`）**：在应用 `CLI > sidecar > SGF > 默认值` 后，对每题规范化有效输入计算 SHA-256（覆盖 `board_size` / `initial_board` / `to_play` / `history_origin` / `history_base_board` / `pre_moves` / `initial_ko_point` / `target_coord` / `target_zone` / `polarity` / `survival_semantics` / `objective_mode` / `acceptable_statuses` / `preference_order` / `optimize_sente_and_score` 与生效预算参数），并写入 `summary.jsonl` 与 `checkpoint.jsonl`；
        * **单题写盘序与原子完成判据**：每题按固定顺序落盘——先写入启用的外部必需产物（如通过 `.tmp` 写完并原子 rename 的 `sgf/<problem_id>.sgf`），再追加并 `flush` 完整行至 `traces.jsonl` 与 `summary.jsonl`，**最后**追加并 `flush` 一条提交记录至 `checkpoint.jsonl`（含 `problem_id`、`input_sha256`、`manifest_sha256`、`required_artifacts`）；
-       * **`--resume` 校验、残缺恢复与冲突处置**：先核验 `out_dir/run_meta.json` 的 `manifest_sha256` 与当前配置一致（不一致则拒绝混跑并退出 `2`）；随后清理残留 `.tmp` 文件并将 `checkpoint.jsonl` / `summary.jsonl` / `traces.jsonl` 末尾可能存在的未闭合残缺尾行截断至最后一条完整 `\n` 合法 JSON；仅当 `checkpoint.jsonl` 存在匹配的 `(problem_id, manifest_sha256, input_sha256)` 提交记录、对应 `summary.jsonl`/`traces.jsonl` 记录存在且 `required_artifacts` 全部存在非空时才可跳过；若发现同一 `problem_id` 的 `input_sha256` 发生变更（如同名换题、修改目标或 sidecar），**默认拒绝续跑并退出 `2`**（显式传入 `--recompute-changed` 时方重算并原子压缩旧记录）；对已写入 `summary.jsonl` 但未完成 `checkpoint.jsonl` 提交或缺失必需产物的未提交孤儿记录，自动清理/去重并在本轮重算，确保恢复后必需产物完整且每题最终仅保留严格 1 条有效结果。
+       * **`--resume` 校验、残缺恢复与冲突处置**：先核验 `out_dir/run_meta.json` 的 `manifest_sha256` 与当前配置一致（不一致则拒绝混跑并退出 `2`）；随后清理残留 `.tmp` 文件并将 `checkpoint.jsonl` / `summary.jsonl` / `traces.jsonl` 末尾可能存在的未闭合残缺尾行截断至最后一条完整 `\n` 合法 JSON；仅当 `checkpoint.jsonl` 存在匹配的 `(problem_id, manifest_sha256, input_sha256)` 提交记录、对应 `summary.jsonl`/`traces.jsonl` 记录存在且 `required_artifacts` 全部存在非空时才可跳过；若发现同一 `problem_id` 的 `input_sha256` 发生变更（如同名换题、修改目标或 sidecar），**默认拒绝续跑并退出 `2`**（显式传入 `--recompute-changed` 时方重算并原子压缩旧记录）；对已替换写入 `sgf/<problem_id>.sgf` 但 `summary.jsonl` 尚未写完、已写入 `summary.jsonl` 但未完成 `checkpoint.jsonl` 提交，或已提交后缺失必需产物的未完成/残缺条目，自动清理/去重并在本轮重算，确保恢复后必需产物完整且每题最终仅保留严格 1 条有效结果。
      * **跨平台优雅中断与退出码**：Linux/macOS 捕获 `SIGINT/SIGTERM`、**Windows 注册 `SetConsoleCtrlHandler`（覆盖 `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT`，配合 `asio::signal_set`；作为 Windows 服务部署时同步桥接 SCM `SERVICE_CONTROL_STOP`）**，统一调用 `std::stop_source::request_stop()`，等待已完成题落盘并按难点 4 排空回收 KataGo 子进程后以退出码 `130` 退出；其余退出码与上文完全一致（`0` 整批完成、`2` 调用/配置/输入歧义/续跑清单或输入摘要冲突错误、`1` 引擎或 I/O 故障）。
 2. **解题过程实时展示（WP-4 预留 `ISolveProgressSink`，WP-6a 接入终端看板）**：
    * 求解器在各阶段切换点通过可选 `ISolveProgressSink::on_progress` 抛出只读 `SolveProgressEvent`；`stdout` 为管道/重定向时保持纯净 JSONL，所有实时进度一律输出至 `stderr`；终端/看板适配器必须在求解 Asio strand 外运行，按值复制事件并采用**最新覆盖单槽位（latest-wins）合并**消费（终端写入变慢时允许丢弃中间过程帧但绝不阻塞求解 strand，并确保终态 `SolveStage::kCompleted` 刷新送达）：
@@ -810,9 +812,9 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      | 两探针目标均值 0.62 且无双活结构；填气后可倒扑；仅靠人工劫材才能重放 PV | 第一例未决；后两例需合法反驳验证，无法还原或未定型即 kIndeterminate，均不得授予规则证明。另测单劫翻转但均衡态只有首提优势，无交换损益见证须未决。 |
      | ROI 同档同先后手候选 A、B，两探针中 A 相对 B 的目差分别为 +3、−1 | 从逐手轨迹重算出均值差 +1 和次序冲突。分别覆盖均值与整组跳过目差两种策略；启用后者时核对后续破平键与优选完成标志。 |
      | 命令回显先于原查询终包，或子进程重启后旧包迟到 | 回显不释放在途槽。原查询最终响应到达后只回收一次；进程故障单独记录，不能算作正常停算延迟样本。 |
-     | WP-4 预留 `ISolveProgressSink` 零干扰、慢消费者与取消生命周期回归 | 确定性时钟 + 固定回包下对比 `sink = nullptr` 与非空 `sink`，两者 `SolveReport` 字段完全一致；事件阶段单调有序、不暴露探针人工着法、不抬升证据等级；strand 外慢消费者模拟不阻塞求解，且取消排空时派发终态 `kCompleted`、`async_solve` 返回后零回调（可立即析构 `sink`）。 |
+     | WP-4 预留 `ISolveProgressSink` 零干扰、慢消费者与取消生命周期回归 | 确定性时钟 + 固定回包下对比 `sink = nullptr` 与非空 `sink`，两者 `SolveReport` 字段完全一致；事件阶段单调有序、不暴露探针人工着法、不抬升证据等级；在同步回调内完成事件按值复制后再交 strand 外慢消费者线程（不阻塞求解）；无论正常完成还是取消排空结束，在 `co_return SolveReport` 前**恰好回调 1 次**终态 `kCompleted`，`async_solve` 返回后零回调（可立即析构 `sink`）。 |
    * **WP-6 人机交互与静态战报后置验收（WP-5 盲测通过后执行，不阻塞核心门禁）**：
-     1. **单题 `.sgf` 与目录批量 CLI（含正交三轴导入与原子断点续跑）**：验证 `--at-node` + `--history-origin (setup|game|ko-only)` + `--strip-answers` 三类关键样例（同终局异历史、主线同含前序手与答案、明确新起，以及 `ko-only` 保守退回与来源歧义诊断拒收）、GTP 坐标 `C18` ≡ `cb`、Windows/Linux 多子目录递归（含中文路径与 CRLF）产出完全一致的归一化 `problem_id`、`--resume` 校验 `manifest_sha256` 不一致退 `2`、同名换题/仅改目标拒跑（及 `--recompute-changed` 重算去重）、写完 `summary.jsonl` 未写 `checkpoint.jsonl`/残缺尾行强停恢复后产物完整且每题仅 1 条有效结果、Linux/macOS `SIGINT` 与 Windows `CTRL_C_EVENT` 刷盘并干净终止 KataGo 后退出 `130`；
+     1. **单题 `.sgf` 与目录批量 CLI（含正交三轴导入与原子断点续跑）**：验证 `--at-node` + `--history-origin (setup|game|ko-only)` + `--strip-answers` 三类关键样例（同终局异历史、主线同含前序手与答案、明确新起，以及 `ko-only` 保守退回与来源歧义诊断拒收）、GTP 坐标 `C18` ≡ `cb`、Windows/Linux 多子目录递归（含中文路径与 CRLF）产出完全一致的归一化 `problem_id`、`--resume` 校验 `manifest_sha256` 不一致退 `2`、同名换题/仅改目标拒跑（及 `--recompute-changed` 重算去重）、`.sgf` 已替换但 `summary.jsonl` 未写与 `summary.jsonl` 已写但 `checkpoint.jsonl` 未写（及残缺尾行、提交后缺 `.sgf`）强停恢复后产物完整且每题仅 1 条有效结果、Linux/macOS `SIGINT` 与 Windows `CTRL_C_EVENT` 刷盘并干净终止 KataGo 后退出 `130`；
      2. **SGF 图形标记与静态 `report.html`**：验证 `SQ/LB/TR/MA` 标记合法且不含人工劫材或测试单官（根盘终局仅 `SQ` 无分支）；验证 `report.html` 离线打开可完整交互打谱并正确区分 S4 主推荐/已证着与未决项。
 
 2. **L2 黄金基准题库盲测验收（按题型主分组、按段位附统计，同构去重严格隔离）**：
