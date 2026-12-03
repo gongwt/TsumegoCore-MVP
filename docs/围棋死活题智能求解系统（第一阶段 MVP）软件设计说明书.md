@@ -1,11 +1,11 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | v1.11 设计评审修订稿（2026-12-02）。在 v1.10 基础上补齐 **Windows x64 开发与生产部署**全链路规范：覆盖 MSVC 2022/UTF-8 工具链、KataGo `v1.18.2` Windows GPU 后端与运行时 Manifest、`Boost.Process v2` 管道/Job Object 防孤儿进程、跨平台 CRLF/路径/优雅中断（`SetConsoleCtrlHandler`）及 Windows 稳定性监测指标（Private Working Set / Handle Count）。运行结果待实现验证。 |
-| **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
+| **文档版本** | v1.12 契约冻结与任务拆解对齐版（2026-12-02）。补齐四维审计发现的数据模型（`ColoredMove`、`ErrorDetail`、`KataGoQuery::defender_color`、`KataGoOverrideSettings` 全量调参字段、`BoardState` 基础布局）、接口契约（`IKataGoClient` 返回 `Expected<KataGoResult, EngineError>`、`target_coord`/`target_zone` 联合校验）、异常流优先级（`StopReason` 确定性裁决序、半途引擎错与 JSONL 坏行规则）及完整技术栈选型；精简 §5.1 WBS 并统一收口至根目录 [task.md](../task.md)。运行结果待实现验证。 |
+| **文档权责** | **第一阶段（Phase 1 MVP）架构、契约与验收唯一依据**；研发任务拆解、分工与排期唯一事实来源见 [task.md](../task.md)；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（Linux GCC $\ge 12$ / Clang $\ge 15$、Windows MSVC $\ge 19.34$ [VS 2022 v143 + `/utf-8` `/Zc:__cplusplus` `/permissive-`]、macOS Homebrew LLVM/GCC $\ge 12$，均须校验 `<stop_token>`/`std::jthread`） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
-| **设计目标** | 双人并行 4~5 周（20~24 个工作日，单人 24~29 个工作日，不含发布前 7×24h 稳定性压测）交付高可靠死活求解核心库与批处理 CLI；按题型分组的核心盲测集（380 题）准确率 $\ge 96\%$（全量 500 题 $\ge 95\%$）；提供供二期替换后端的 C++20 Concept |
+| **设计目标** | 交付高可靠死活求解核心库与批处理 CLI（详细排期与角色分工见 [task.md](../task.md)）；先在 macOS Apple Silicon 本地联调贯通，再于 Windows/Linux GPU 环境完成标定与盲测验收；核心盲测集（380 题）准确率 $\ge 96\%$（全量 500 题 $\ge 95\%$）；提供供二期替换后端的 C++20 Concept |
 
 ---
 
@@ -29,7 +29,7 @@
 ### 2.1 技术栈与引擎基线规范
 * **语言特性（C++20）**：
   * **C++20 Coroutines（`boost::asio::awaitable<T>` + `boost::asio::co_spawn`）**：直接使用成熟的 Asio 原生协程编排异步博弈树探测，避免 MVP 期自研 `Task<T>` 协程框架引入悬垂帧（UAF）与取消竞态风险。
-  * **`Concepts` & `std::span` & C++20 错误返回封装**：编译期约束 Solver 领域契约，使用轻量 C++20 兼容结果封装 `Expected<T, E>`（如 `tl::expected` 或内部轻量实现，不依赖 C++23 `std::expected`）表达构框失败等显式错误码。
+  * **`Concepts` & `std::span` & C++20 错误返回封装**：编译期约束 Solver 领域契约，统一锁定 vcpkg **`tl-expected`** 封装为别名 `tsumego::v1::Expected<T, E>`（对齐 C++23 `std::expected`，不依赖 C++23 标准库），用于表达构框失败、引擎异常等显式错误码。
   * **`std::jthread` & `std::stop_token` / `std::stop_callback`**：管理引擎守护线程生命周期，支持协作式短路取消，并在适配器内部自动桥接 KataGo `terminate` 指令。
   * **`<bit>` 标准库**：加速棋盘掩码运算（`std::popcount`, `std::countr_zero`）。
   * **Linux / Windows / macOS 三平台工具链兼容**：
@@ -40,6 +40,13 @@
   * **构建工具**：CMake ($\ge 3.25$) + Ninja + vcpkg（明确维护 `x64-windows`、`x64-linux`、`arm64-osx` 三类 triplet 锁定基线）。
   * **JSON 处理**：`simdjson`（每条读协程复用单实例 `simdjson::ondemand::parser` 与带 `SIMDJSON_PADDING` 的缓冲区）+ `nlohmann/json`（构造请求）。
   * **异步 I/O 与子进程管道**：`Boost.Asio` + **`Boost.Process v2`**（使用 `boost::process::v2::process` 搭配 `asio::readable_pipe` / `asio::writable_pipe`，避免 Boost 1.86+ 弃用的 `process::v1::async_pipe`）；**Windows 专项要求**：管道按二进制帧读写并兼容 `\r\n`（CRLF）行尾，子进程启动附加 `CREATE_NO_WINDOW` 避免弹窗，且通过 **Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）** 绑定 `katago.exe` 子进程树，防止主进程异常退出后残留孤儿进程占用显存。
+  * **基础支撑库与工具链锁定**：
+    * 错误返回：`tl-expected`（vcpkg）；
+    * 校验哈希：内置轻量单头文件 RFC 6234 SHA-256（如 `picosha2`），避免在 Windows 额外打包 OpenSSL DLL；
+    * CLI 参数解析：`CLI11`（vcpkg，纯头文件，原生支持子命令与 UTF-8）；
+    * 结构化日志：`spdlog`（vcpkg，强制仅写 `stderr` 或日志文件，严禁污染 `stdout` JSONL）；
+    * 单元测试：`GoogleTest`（vcpkg）；
+    * 验证后置静态战报（WP-6b `tools/report_viewer/`）：**Python 3.10+ 零第三方依赖标准库脚本**（跨三平台免编译，只读消费 `out_dir/`）。
 * **底层推理引擎、唯一权重与规则基线冻结**：
   * 锁定 [KataGo v1.18.2](https://github.com/lightvector/KataGo/releases/tag/v1.18.2) 的分析协议。v1.18.0 对日式地域计分的修复依赖网络训练，使用旧 b18 权重与中国数子规则的一期不计该收益。[上游修复说明](https://github.com/lightvector/KataGo/releases/tag/v1.18.0)
   * **协议边界说明**：由于上游 `focusMoves` 截至 `v1.18.2` 尚未合入正式发布（仅存在于未发布 `master` 分支 `efb7450b` 起），**Phase 1 严禁向 `v1.18.2` 二进制发送 `focusMoves` 字段**；启发式急所提权改由 C++ 控制器在统一预算内通过增量显式子查询（保留历史后追加 m）实现。
@@ -120,7 +127,7 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
      * 若输入为 `kAuto`：仅当目标块与攻守角色**唯一可判定**时自动解析为 `kLive` 或 `kKill` 并写入 `SolveReport::resolved_polarity`；**若目标块归属、对杀双目标或攻守角色存在歧义，严禁臆测，直接返回 `best_status = kUnknown, evidence_level = kUnresolved, stop_reason = StopReason::kAmbiguousGoal`**。
    * **达标门槛与“至少成劫”语义分离**：不再把“至少成劫”混作攻防极性，而是通过 `QueryObjectiveMode::kFindSatisfyingMove` 搭配明确的 `ProblemPolarity` 与显式解题方视角可接受状态集合 `acceptable_statuses`（位掩码）表达。例如“守方至少成劫”预设须显式列明 `kDefenderFavorableKo`、`kSeki`、`kDefenderUnfavorableKo` 各自是否属于达标集合，严禁依赖枚举底层数值做大小比较猜题意。
    * **生存语义（`SurvivalSemantics`）**：显式区分 `kKeepOriginalChain`（必须保住原受攻棋串）与 `kLiveInZone`（允许弃子后在 `target_zone` 内重活，默认用于倒脱靴与弃子做活）。
-   * 题目须能从原盘目标串或显式目标区唯一识别受攻对象。区域重活允许目标串延续、目标在区内重新落子成活或一手接回区外活棋。根盘已有而与目标无关的活块不充当证明见证；若同一区域可能指向多个无关对象，先返回 kAmbiguousGoal。记录目标原串坐标、区域掩码和实际见证块。保原串按原有棋子的身份追踪，提尽后倒扑落回原坐标仍属新串。
+   * 题目须能从原盘目标串或显式目标区唯一识别受攻对象。**联合校验规则**：`target_coord` 指向空点（无棋子），或同时传入 `target_coord` 与 `target_zone` 但 `target_coord` 所在棋串与 `target_zone` 不相交时，直接返回 `StopReason::kInvalidProblemConfig`（附 `ErrorDetail`）；仅传 `target_zone` 且区内包含多个互不相干对象导致守方不明时返回 `kAmbiguousGoal`。区域重活允许目标串延续、目标在区内重新落子成活或一手接回区外活棋。根盘已有而与目标无关的活块不充当证明见证。记录目标原串坐标、区域掩码和实际见证块。保原串按原有棋子的身份追踪，提尽后倒扑落回原坐标仍属新串。
 2. **历史起点三模式（`HistoryOrigin`，严格对齐 KataGo `v1.18.2` 协议能力）**：
    * `kSetupPosition`（纯摆子新起题，无前置劫禁）：从当前摆子盘面建立新的 PSK 历史起点，本地 `BoardState` 与 KataGo `initialStones`（`moves = []`）100% 一致，写入 `history_assumption = HistoryAssumption::kFreshSetup`。
    * `kGameHistory`（携带可重放前序历史 `history_base_board + pre_moves`）：执行两阶段重放核验——① **原盘历史核验**：本地先在原始 `history_base_board` 上按 `chinese-ogs` 规则重放 `pre_moves`，核对所得盘面、行棋方与禁着状态与 `initial_board` / `to_play` 一致（不一致 → `kUnresolved` + `StopReason::kInvalidHistory`）；通过即确立原始历史有效（`history_assumption = HistoryAssumption::kVerifiedHistory`）。② **加框探针盘重放核验**：在 F2 为每个实际探针盘加框后，**必须在每个探针盘的 `framed_history_base_board` 上再次完整重放 `pre_moves`**，核对所得题面（ROI 与原题棋子）、行棋方及相关劫禁/PSK 禁着与原盘一致后方可提交 KataGo；若原始历史有效但加框盘发生冲突（如历史曾落子后被提的点与人工墙重合），须**保留 `history_assumption = HistoryAssumption::kVerifiedHistory`**，返回 `StopReason::kFramingUnsupported` + `FramingError::kHistoryFrameConflict`。
@@ -142,7 +149,7 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
 
 1. **支持范围与不可构造错误契约（`FramingError`）**：
    * **Phase 1 支持范围**：角部、边部或局部中腹封闭/半开放死活题，要求 $S_{\text{ROI}} \le 64$（可配置上限）且外围剩余盘面足以容纳双层铁壁、背景平衡填充与满足价值下界的劫材模板。**跨全盘远端征子与超大开放中腹全局作战题不在 Phase 1 保证范围内**。
-   * 返回 `Expected<FramedProbeSet, FramingError>`，错误码涵盖：`kRoiTooLarge`、`kOpenLadderEscapeRisk`、`kKoBankInfeasible`、`kFrameInvariantFailed`、`kHistoryFrameConflict`。任一失败均向上返回 `StopReason::kFramingUnsupported`（归入 `kUnresolved`，保留已核验的 `history_assumption`）。
+   * 返回 `Expected<FramedProbeSet, FramingError>`，错误码涵盖：`kRoiTooLarge`、`kOpenLadderEscapeRisk`、`kKoBankInfeasible`、`kFrameInvariantFailed`、`kHistoryFrameConflict`。**执行边界**：构框前仅执行 F1 根盘终局检查（根盘已终局直接返回 `kRuleTerminated`）；若根盘未终局且构框失败，直接返回 `StopReason::kFramingUnsupported`（保留 `history_assumption`，不额外执行隐式 1-ply 全盘规则扫描，`all_candidates_evaluated = false`、`root_optimality_confirmed = false`）。
 2. **动态 ROI 计算与 `pass` 放行硬约束**：
    * 按最小包围盒外扩 `margin`（封闭方向 `2` 路；半开放方向 `3 ~ 4` 路）；`kGameHistory` 下尽量避开 `pre_moves` 涉及的历史落点。
    * 在每个方向沿目标相关块、相邻待定块及其外气扩展到棋盘边或原盘独立活边界。依赖均在边界内可核对时算封闭；有外气出口时按半开放方向扩展并复验。若追逃、连接或征子应手仍跨拟建边界，或无法排除上述影响，返回 kOpenLadderEscapeRisk。ROI 默认上限 64，随构框配置入 manifest。
@@ -188,6 +195,46 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
 #### 关键 C++20 接口契约定义
 ```cpp
 namespace tsumego::v1 {
+
+template <typename T, typename E>
+using Expected = tl::expected<T, E>; // 锁定 vcpkg tl-expected，零异常跨层传错
+
+enum class Color : uint8_t { kEmpty = 0, kBlack = 1, kWhite = 2 };
+
+struct Coord {
+    uint8_t row = 0; // 0..18，第 1 路起或从左上角 (0,0) 起，全仓统一固定映射至 SGF aa..ss
+    uint8_t col = 0;
+};
+
+struct MoveOrPass {
+    uint16_t index = 361; // 0..360 为 row * 19 + col；361 表示 pass；固定坐标序即 index 升序
+    constexpr bool is_pass() const noexcept { return index == 361; }
+    auto operator<=>(const MoveOrPass&) const = default;
+};
+
+struct ColoredMove {
+    Color color = Color::kBlack;
+    MoveOrPass move;
+};
+
+struct BitMask361 {
+    std::array<uint64_t, 6> words{}; // 覆盖 361 个交叉点（<bit> std::popcount / std::countr_zero）
+};
+
+struct BoardState {
+    uint8_t board_size = 19; // 默认且一期仅支持 19；非 19 触发 StopReason::kInvalidProblemConfig
+    BitMask361 black_stones;
+    BitMask361 white_stones;
+    std::optional<Coord> simple_ko_point;
+    uint64_t position_hash = 0; // 含黑白子与行棋/历史关键域，chinese-ogs PSK 由 BoardHistory 维护
+};
+
+struct ErrorDetail {
+    std::string field;                        // 触发问题的字段或阶段（如 "board_size" / "acceptable_statuses" / "rules"）
+    std::string reason;                       // 结构化可读错误说明
+    std::optional<std::string> query_id;      // 引擎报错时关联的 KataGo query_id
+    std::optional<std::string> actual_rules;  // KataGo 替换规则警告返回时的实际 rules 字符串
+};
 
 enum class ProblemPolarity : uint8_t {
     kAuto = 0, // 自动推断（目标块与攻守角色唯一可解时解析为 kLive/kKill，歧义则返回 kAmbiguousGoal）
@@ -261,8 +308,12 @@ enum class StopReason : uint8_t {
     kIncompleteHistory    = 7,  // 仅有劫点且无法确认结论独立于缺失的 PSK 前序历史
     kInvalidHistory       = 8,  // pre_moves 原盘重放所得盘面/行棋方/禁着与题面声明不一致
     kAmbiguousGoal        = 9,  // kAuto 无法唯一解析目标块、守方颜色或攻防极性
-    kInvalidProblemConfig = 10  // 非 19 路、非法盘面、显式极性矛盾或非法达标掩码；附字段及原因
+    kInvalidProblemConfig = 10  // 非 19 路、非法盘面、显式极性矛盾、非法目标或非法达标掩码；附 error_detail
 };
+// 并发多原因裁决优先级（高者优先）：
+// kInvalidProblemConfig > kInvalidHistory > kAmbiguousGoal > kIncompleteHistory >
+// kRuleTerminated > kCancelled > kFramingUnsupported > kEngineError >
+// kTimeout > kBudgetExhausted > kSearchConverged
 
 enum class FramingError : uint8_t {
     kRoiTooLarge          = 1,
@@ -302,7 +353,7 @@ struct TsumegoProblem {
     bool optimize_sente_and_score = true;       // 是否承诺在最高生死等级内继续完成先手与 ROI 目数优选
     HistoryOrigin history_origin = HistoryOrigin::kSetupPosition;
     std::optional<BoardState> history_base_board;
-    std::vector<MoveOrPass> pre_moves;
+    std::vector<ColoredMove> pre_moves;         // kGameHistory 必填带颜色前序着法序列（与 KataGo moves 协议对齐）
     std::optional<Coord> initial_ko_point;
     std::optional<Coord> target_coord;
     std::optional<BitMask361> target_zone;
@@ -333,6 +384,7 @@ struct SolveReport {
     bool status_goal_achieved = false;                // 是否存在原盘 kRuleProven 候选证明当前查询目标成立（达标模式证出非最高档时此项为 true，但 root_optimality_confirmed 仍可为 false）
     bool tiebreak_optimization_completed = false;     // 本次排序所需比较已完成；可含引擎估计
     std::optional<FramingError> framing_error;
+    std::optional<ErrorDetail> error_detail;          // 非空用于 kInvalidProblemConfig / kInvalidHistory / kEngineError 等结构化排障
     std::optional<bool> is_sente_solver;                     // 镜像主推荐着法 best_moves[0].is_sente_solver
     std::optional<double> roi_score_lead_solver;               // 镜像主推荐着法 best_moves[0].roi_score_lead_solver
     std::vector<MoveEvalSummary> best_moves;          // 包含原盘 kRuleProven 候选（免受访问门禁限制）及通过访问门禁且已定性的引擎估计候选
@@ -385,15 +437,19 @@ concept TsumegoSolverBackend = requires(
 
 struct KataGoOverrideSettings {
     double wide_root_noise = 0.08;
+    std::optional<double> root_policy_temperature;
+    std::optional<double> root_fpu_reduction_max;
+    std::optional<uint32_t> root_num_symmetries_to_sample;
 };
 
 struct KataGoQuery {
     std::string query_id;
     std::string rules = "chinese-ogs";          // 锁定 AREA + KO_POSITIONAL
     BoardState initial_framed_board;            // 固定初始死活框盘面（kGameHistory 时为通过加框重放核验的 framed_history_base_board）
-    std::vector<MoveOrPass> moves;              // 仅用于 kSetupPosition(展开路径) 或双重核验通过的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
-    Color initial_player;
-    float calibrated_komi;                      // 针对本探针盘独立计算，0.5 步长对齐，范围 [-400, +400]
+    std::vector<ColoredMove> moves;             // 仅用于 kSetupPosition(展开路径) 或双重核验通过的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
+    Color initial_player = Color::kBlack;
+    Color defender_color = Color::kBlack;       // 供适配器将 BLACK 视角归一化为防守方视角（杀棋题中与 initial_player 相反）
+    float calibrated_komi = 0.0f;               // 针对本探针盘独立计算，0.5 步长对齐，范围 [-400, +400]
     uint32_t max_visits = 800;
     bool include_ownership = true;
     bool include_moves_ownership = true;
@@ -406,7 +462,7 @@ struct KataGoQuery {
 struct MoveEvalInfo {
     MoveOrPass move;
     uint32_t visits = 0;
-    double winrate_defender = 0.0;              // Adapter 基于 BLACK 视角归一化为防守方视角
+    double winrate_defender = 0.0;              // Adapter 基于 BLACK 视角及 defender_color 归一化为防守方视角
     double score_lead_defender = 0.0;
     double policy_prior = 0.0;
     std::vector<MoveOrPass> pv;
@@ -419,12 +475,31 @@ struct KataGoResult {
     double root_score_lead_defender = 0.0;
     std::optional<std::array<float, 361>> root_ownership_defender; // 来自顶层 ownership；提前终止或缺失时为 nullopt
     std::vector<MoveEvalInfo> move_infos;
+    bool no_results = false;                    // KataGo 返回 noResults=true（含合法取消提前终止）
+    bool was_cancelled = false;                 // 本次查询由 std::stop_token 取消并以终包收尾
+};
+
+enum class EngineErrorCode : uint8_t {
+    kRulesOverridden          = 1, // KataGo 发出 rules 替换警告，作废本查询与该题引擎路径
+    kProcessCrashed           = 2, // 子进程异常退出或看门狗触发重启
+    kWriteFailed              = 3, // 管道写入失败
+    kReadFailed               = 4, // 管道读取或 JSON 解析失败
+    kCancelTimeout            = 5, // 发送 terminate 后 Draining 超时
+    kQueueBackpressureTimeout = 6, // 在途排队超时
+    kProtocolError            = 7  // 启动握手 / Manifest 校验 / 协议字段异常
+};
+
+struct EngineError {
+    EngineErrorCode code = EngineErrorCode::kProtocolError;
+    std::string message;
+    std::optional<std::string> query_id;
+    std::optional<std::string> actual_rules;
 };
 
 class IKataGoClient {
 public:
     virtual ~IKataGoClient() = default;
-    virtual boost::asio::awaitable<KataGoResult> async_analyze(
+    virtual boost::asio::awaitable<Expected<KataGoResult, EngineError>> async_analyze(
         const KataGoQuery& query, std::stop_token st) = 0;
 };
 
@@ -551,14 +626,14 @@ public:
      | **S8** | `kFindBestStatus` + `optimize = true`（规则 2 无证明路径） | 纯引擎估计（无规则证明）：A=`kEngineEstimated(净活, 后手, 0目)`，B=`kEngineEstimated(净活, 先手, +1目)`，全部查完（交换 A/B 回包顺序） | **`B`** | `kEngineEstimated` | `nullopt` | `false` | **`false`** | 补齐“求最佳等级 + 开启优选 + 无规则证明”组合：同候选集按四级字典序选出先手高目数 B，交换顺序结果不变；`all_candidates_evaluated == true` 但 `root_optimality_confirmed == false` |
      | **S9** | `kFindSatisfyingMove` + `optimize = true`（规则 2 无证明达标路径） | 纯引擎估计（无规则证明），`acceptable = {净活, 双活}`：A=`kEngineEstimated(双活, 先手, +1目)`（达标）、B=`kEngineEstimated(双活, 后手, 0目)`（达标）、C=`kEngineEstimated(守方有利劫, 先手, +3目)`（不达标），全部查完（交换回包顺序） | **`A`** | `kEngineEstimated` | `nullopt` | `false` | **`false`** | 补齐“达标查询 + 开启优选 + 无达标证明”组合：先按 `satisfies_target` 排除不达标 C，再在达标估计着 A/B 间按四级字典序选先手高目数 A，同候选集交换顺序结果不变 |
 3. **教学反驳树提炼与带证据级轨迹落盘（`TreeDistiller`）**：
-   * 原题 SGF 使用标准 B/W、AB/AW、PL、C，注解列出目标、证据和原盘可合法重放的引擎主变化及至多三条反驳。人工劫材与测试单官保存在独立探针轨迹中；不可映射时在原题分支最后合法节点截断并说明原因。
+   * 原题 SGF 使用标准 B/W、AB/AW、PL、C（WP-1 在 `SgfTree` 中同步预留 `SQ/LB/TR/MA` 读写支持，供 WP-6a 视觉标记零改动复用），注解列出目标、证据和原盘可合法重放的引擎主变化及至多三条反驳。人工劫材与测试单官保存在独立探针轨迹中；不可映射时在原题分支最后合法节点截断并说明原因。
    * `TrajectoryRecord`（JSONL）强制写入 `goal_proving_move`、单候选 `evidence_level`、根 `all_candidates_evaluated` 与 `root_optimality_confirmed`、`resolved_polarity`、`stop_reason`、`history_assumption`、`budget_stats` 与 `engine_manifest` 哈希，供 Phase 2 严格隔离训练标签。
 
 ---
 
 ### CLI、配置与轨迹交换格式（一期）
 
-批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果（输入同时兼容 LF `\n` 与 Windows CRLF `\r\n` 行尾，输出固定采用 UTF-8 + LF `\n`；Windows 下 `stdin`/`stdout` 使用二进制模式或显式剥离 `\r`，避免文本模式破坏跨平台管道）。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；省略可选参数时取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
+批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果（输入同时兼容 LF `\n` 与 Windows CRLF `\r\n` 行尾，输出固定采用 UTF-8 + LF `\n`；Windows 下 `stdin`/`stdout` 使用二进制模式或显式剥离 `\r`，避免文本模式破坏跨平台管道；遇到无法解析的非法 JSON 行时默认向 `stderr` 记录行号并以退出码 `2` 中止，防止静默漏题）。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；省略可选参数时取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
 
 输入示例：19 路左上角黑块围出 bb、db 两个独立单点眼，目标为 cb，黑行。
 
@@ -642,37 +717,21 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 * **问题描述**：异步全双工管道 JSON 拆包粘包、`terminate` 晚到残余包泄漏、跨线程 resume 协程竞态、以及取消派发与引擎实际停算延迟混淆。
 * **攻关方案**：
   1. 每客户端用单线程 executor 或 strand 串行管理请求表与 FIFO 写队列，同时最多一个 async_write。请求标识含进程代次，重启隔离旧回包。池大小、最大在途数与排队上限入 manifest，队满时背压，排队时间计入墙钟。
-  2. stop_callback 只投递取消。请求依次进入 Running、Cancelling、Draining、Closed，正常完成可从 Running 直接关闭。按原 (id, turnNumber) 的 isDuringSearch=false 收尾，包括 noResults=true；terminate 命令回显只记录收悉。每个请求仅完成一次，忽略已关闭请求的迟到包。写失败、子进程退出或取消超时，回收该代未完成请求并记录引擎错误。收到 rules 替换警告即作废该查询并排空回包，终止该题的引擎路径，以 kEngineError 附上实际规则与请求 ID；已独立取得的原盘规则见证仍保留。[v1.18.2 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md#terminate)
+  2. stop_callback 只投递取消。请求依次进入 Running、Cancelling、Draining、Closed，正常完成可从 Running 直接关闭。按原 (id, turnNumber) 的 isDuringSearch=false 收尾，包括 noResults=true；terminate 命令回显只记录收悉。每个请求仅完成一次，忽略已关闭请求的迟到包。写失败、子进程退出或取消超时，回收该代未完成请求并返回 `EngineError`。收到 rules 替换警告即作废该查询并排空回包，终止该题的引擎路径，丢弃受污染或不完整的引擎估计并将相关候选移入 `unresolved_moves`（未派发者留在 `unchecked_candidates`），仅保留独立取得的原盘 `kRuleProven` 候选；最终写入 `stop_reason = kEngineError` 与 `error_detail`（含 `actual_rules` 与 `query_id`）。[v1.18.2 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md#terminate)
   3. **Manifest 校验、Windows 进程托管与看门狗**：启动时校验冻结的 `b18c384nbt` 权重 SHA-256 与 KataGo `v1.18.2` 版本号，定期空闲发送 `clear_cache`，异常热重启；兼容 **Linux（TensorRT 10 / CUDA+cuDNN）、Windows（TensorRT 10 / CUDA+cuDNN，开发回退 OpenCL/Eigen）与 macOS（Metal / Eigen）** 三平台后端。**Windows 部署专项要求**：① 通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管 `katago.exe` 防止异常退出留下孤儿显存占用，并以 `CREATE_NO_WINDOW` 禁止子进程弹窗；② TensorRT 后端启动阶段须先完成 engine cache 预热后再放行线上/批处理计时流量，避免 Windows 首次编译 TRT 缓存触发 5 秒单题超时；③ 管道拆帧器兼容 `\r\n`（CRLF）。
 
 ---
 
-## 五、 任务分解（WBS）与验证准备规划
+## 五、 验证准备规划与任务分解引用
 
-### 5.1 研发任务分解表（WBS）与人力排期假设
-* **工期与人力核算说明（核心解题验证优先、人机交互后置）**：
-  * **核心求解与验证主线（WP-0 ~ WP-5，最高优先级）**：6 个核心工作包串行累计工作量为 **24 ~ 29 个工作日**；在依赖允许充分并行下，关键路径 `WP-1 -> WP-2 -> WP-4 -> WP-5` 为 **17 ~ 20 个工作日**。
-  * **核心计划工期 20 ~ 24 个工作日（约 4~5 周）基于 2 名工程师并行分工**：
-    * **工程师 A（核心算法主线）**：`WP-1 -> WP-2 -> WP-4`（棋盘状态机、拓扑与构框引擎、协程求解、双活结构校验与 `ISolveProgressSink` 只读接口预留）；
-    * **工程师 B（数据、引擎与评测线）**：并行负责 `WP-0`（题库与标注冻结）→ `WP-3`（KataGo `v1.18.2` 异步适配器与 `b18c384nbt` Manifest）→ `WP-5`（JSONL 评测 CLI、调参标定与 500 题盲测验收）；
-    * 若由 **1 名工程师单人串行**承担，核心计划工期按 **24 ~ 29 个工作日**安排。
-  * **验证后置的人机交互扩展（WP-6，不阻塞 WP-5 盲测验收，不计入上述 20~24 日核心工期）**：在 WP-5 盲测与核心验证达标后启动，分两段独立交付——**WP-6a**（单题/目录批量 CLI、终端进度与棋盘解答卡、标注 SGF、输出目录，约 **1.5 ~ 2 天**）与 **WP-6b**（独立离线静态 `report.html` 棋盘播放器，约 **2 ~ 3 天**）；可与 7×24h 稳定性压测窗口并行实施。
-  * **7×24 小时稳定性压测边界**：安排在 **WP-5 盲测验收通过之后的发布前稳定性门禁窗口（Release Hardening Soak，连续 7 个自然日）**执行，**不计入上述 20~24 个工作日核心开发工期内**。
+### 5.1 研发任务分解、角色分工与排期（唯一事实来源）
+为避免设计规范与执行计划双份维护产生歧义，第一阶段 MVP 全部工程子任务拆解（`M0` 骨架冻结、`WP-0 ~ WP-5` 核心解题与验证、`M-Soak` 7×24h 压测，以及验证后置的 `WP-6a/6b` 人机交互与静态战报）、双轨并行角色分工（角色 A 核心算法主线 / 角色 B 数据、引擎与评测线）、各子任务涉及文件、依赖 DAG 及可执行验收命令，均统一收口维护于根目录 **[task.md](../task.md)**。
 
-| 阶段 / 任务编号 | 模块名称 | 核心开发内容 | 前置依赖 | 建议分工 | 交付物与接口验收点 | 预估工期 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **WP-0** | **双拆分基准题库与数据飞轮 Schema** (`bench/datasets/`) | 按题型分组、同构去重建设**调参集（200 题）**与**冻结盲测集（500 题 = 380 核心 + 120 扩展）**，冻结每题分组理由/段位/出处、`accepted_first_moves`、极性、生存语义、历史起点与落盘 Schema | 无（与 WP-1 并行） | 工程师 B | 同构互斥的调参/盲测集、各段位题数分布表、评测口径冻结文档 | 4~5 天 |
-| **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、三类 `HistoryOrigin` 与 `pre_moves` 原盘重放核验、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | 工程师 A | `BoardState`、`SgfCodec` 及可重放历史/仅劫点未决用例 100% 通过 | 2~3 天 |
-| **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 目标块与 `kAuto` 极性解析（歧义返回 `kAmbiguousGoal`）、原盘 Benson 与 `kKeepOriginalChain` 静态判死、三项构框不变量（含加框盘重放）、**逐探针独立动态 Komi**、四步自检+参考态大劫材库、先手单官 | WP-1 | 工程师 A | 通过三项不变量与四步劫材自检；黑白互换贴目与非劫控制题无漂移；四类构框反例与“区内一手接回区外活棋”100% 达标 | 6~7 天 |
-| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 构建或核验 **Linux x64、Windows x64（CUDA+cuDNN 预编译或 TensorRT 源码构建）与 macOS Metal** 二进制，启动前完成第一步冻结：按平台分别记录冻结 `b18c384nbt` 权重完整文件名（如 `kata1-b18c384nbt-s9996604416-d4316597426`）、下载来源、`.bin.gz` SHA-256、可执行文件 SHA-256 与后端/运行时 DLL 精确版本至 `engine_manifest.json`；`Boost.Process v2` + `Asio` 守护池（含 Windows Job Object 托管、CRLF 兼容与 TRT cache 预热）、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + 冻结权重集成测试在目标平台通过双边限制/`pass`/贴目边界；Windows 主进程强制结束无孤儿 `katago.exe` 残留；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
-| **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、预留只读 `ISolveProgressSink` 阶段钩子、`QueryBudgetTracker`、逐 `(候选 × 必需探针)` 访问门禁与补查、原盘规则复验、共享 `CheckSekiStructure`、仅 `kRuleProven` 触发的严格证明短路、`root_optimality_confirmed` 标记、守方/解题方双视角展示与轨迹落盘 | WP-2, WP-3 | 工程师 A | 端到端贯通，L1 全部双活/低访问/严格短路/杀棋展示/最优性未确认及进度回调零干扰用例 100% 通过，交付下表两项边界用例与逐探针／分支轨迹 | 6~7 天 |
-| **WP-5** | **评测 CLI、阈值标定与盲测验收** (`service/` & `bench/`) | JSONL 批处理评测 CLI（兼容 LF/CRLF 输入与 UTF-8 路径）、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 两项专项对照结果及取值理由、冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、各目标生产平台延迟实测与难例数据集 | 3 天 |
-| **WP-6a** *(后置)* | **人机 CLI 与结构化输出层** (`service/`) | 验证通过后实施：`tsumego-cli solve/batch`（单题 `.sgf` 与目录递归批量、GTP/SGF 双坐标、原答案剥离、sidecar、Windows/POSIX 路径归一化、`--jobs`/`--resume` 校验与跨平台 `SIGINT`/`SetConsoleCtrlHandler` 优雅退出）、终端进度条与 ROI 棋盘卡片（支持 `--ascii`）、标准 SGF 图形标记（`SQ/LB/TR/MA`）及 `summary.csv`（可选 `--csv-bom`）/`run_meta.json` | WP-5 验收通过 | 工程师 B（或 A） | Linux/Windows/macOS 下单题/目录批量端到端可用，同一题库 `problem_id` 完全一致，`--resume` 清单不一致安全拒跑（退出码 2），标注 SGF 兼容 Sabaki/GoGui 且零人工子泄露 | 1.5~2 天 *(不计入核心工期)* |
-| **WP-6b** *(后置)* | **独立静态 HTML 交互战报** (`tools/report_viewer/`) | 只读消费 `out_dir/`（`summary.jsonl`/`traces.jsonl`/`sgf/`/`run_meta.json`）生成零后端离线单文件 `report.html`（批量筛选总览 + SVG 棋盘变化树打谱 + S1–S9 证据徽章 + 阶段/探针回放面板） | WP-6a | 独立可并行 | 浏览器离线打开无外网请求，准确渲染 S4 双字段、根盘已终局与未决题，与 C++ 核心零耦合 | 2~3 天 *(不计入核心工期)* |
+* **执行优先级与平台推进顺序**：核心求解与验证（`M0 + WP-0 ~ WP-5`）优先，人机交互（`WP-6a/6b`）预留接口并于验证通过后置实现；实机联调与验收顺序固定为 **先 macOS Apple Silicon（Metal/Eigen）本地联调贯通 → 再于 Windows x64 与 Linux x64 GPU 环境完成 200 题标定、500 题盲测与 7×24h 压测验收**。
 
-#### WP-4 与 WP-5 的两项专项验证
+### 5.2 WP-4 与 WP-5 的两项专项验证
 
-两项验证随一期开发进行。WP-2 构框和 WP-3 引擎适配接通后，工程师 A 主责 WP-4，工程师 B 提供真实探针回包和带人工标注的独立回归样例。WP-5 由 B 主责正式标定，A 复核错例与预算影响。WP-4 样例独立于 200 题调参集和 500 题盲测集。
+两项验证随一期开发进行。WP-2 构框和 WP-3 引擎适配接通后，角色 A 主责 WP-4，角色 B 提供真实探针回包和带人工标注的独立回归样例。WP-5 由 B 主责正式标定，A 复核错例与预算影响。WP-4 样例独立于 200 题调参集和 500 题盲测集。
 
 | 决定 | WP-4 实现及回归（A 主责） | WP-5 标定及冻结（B 主责，A 协同） |
 | --- | --- | --- |
@@ -681,7 +740,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 
 ---
 
-### 5.2 分级验证体系与统一验收口径（Verification Plan）
+### 5.3 分级验证体系与统一验收口径（Verification Plan）
 
 严格执行三级自动化测试门禁：
 

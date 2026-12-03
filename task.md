@@ -1,0 +1,627 @@
+# TsumegoCore-MVP 第一阶段研发任务分解清单（`task.md`）
+
+> **唯一来源声明**：本文件为 `TsumegoCore-MVP` 第一阶段（Phase 1 MVP）研发任务拆解、角色分工、前置依赖与可执行验收标准的唯一事实来源。系统架构、C++20 契约、定性分类、S1–S9 推荐规则及 L1/L2/L3 验收口径详见 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》（v1.12）](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md)；二期演进参考 [《围棋死活题精准求解方案》](./docs/围棋死活题精准求解方案by%20google%20carbon.md)。
+
+---
+
+## 一、 全局执行原则、技术栈锁定与平台推进顺序
+
+1. **执行优先级（核心验证优先、人机交互后置）**：
+   * **最高优先级主线（`M0` + `WP-0 ~ WP-5`）**：完成核心求解器、KataGo `v1.18.2` 适配、200 题调参标定、500 题盲测与 `ISolveProgressSink` 只读接口预留（双人并行预计 **20 ~ 24 工作日**）。
+   * **验证后置门禁与人机扩展（`M-Soak` + `WP-6a/WP-6b`）**：仅在 `WP-5` 盲测验收通过后启动（不计入核心 20 ~ 24 日工期），实现单题/目录批量交互 CLI、标注 SGF、结构化输出目录及零后端离线静态 `report.html`。
+2. **双轨并行角色分工模型**：
+   * **角色 A（核心算法主线）**：`WP-1 -> WP-2 -> WP-4`（棋盘状态机与 SGF、拓扑证明与边界可验证死活框、劫材库、协程求解控制器、双活结构校验与 S1–S9 排序）；
+   * **角色 B（数据、引擎、跨平台与评测线）**：`WP-0 -> WP-3 -> WP-5 -> WP-6a`（同构互斥数据集与 Schema、macOS/Windows/Linux KataGo `v1.18.2` 异步适配与 Job Object/CRLF/Manifest 冻结、JSONL 评测 CLI、调参盲测与人机 CLI）；
+   * **A + B 协同**：`M0`（契约头文件与构建基线冻结）、`WP-5` 错例复核与专项对照、`M-Soak` 7×24h 稳定性压测；
+   * **独立可并行**：`WP-6b`（纯 Python 标准库静态 HTML 战报，在 `WP-6a` 输出格式冻结后可独立开发）。
+3. **跨平台实机推进顺序**：
+   * **阶段 P1（本地开发联调基线）**：优先在 **macOS Apple Silicon**（Homebrew LLVM/GCC $\ge 12$ + KataGo `v1.18.2` Metal/Eigen + `b18c384nbt`）跑通编译、L1 单测与 WP-3 冒烟；
+   * **阶段 P2（生产 GPU 标定、盲测与压测）**：同步固化 **Windows x64**（MSVC 2022 v143 + `/utf-8` + Job Object + CUDA/cuDNN 或 TensorRT）与 **Linux x64**（GCC $\ge 12$ + TensorRT 10 / CUDA+cuDNN）构建产物与各自 `engine_manifest.json`，在目标生产环境分别独立运行 `WP-5` 标定/500 题盲测、`WP-6` 验证及 `7×24h` Soak（不直接把一平台实测值外推为另一平台结果）。
+4. **锁定基础依赖（vcpkg triplet: `arm64-osx` / `x64-windows` / `x64-linux`）**：
+   * `boost-asio`、`boost-process`（v2 API）、`simdjson`、`nlohmann-json`、`tl-expected`、`cli11`、`spdlog`（仅写 `stderr`/日志文件）、`gtest`；外加内置单头文件 RFC 6234 SHA-256（如 `third_party/picosha2.h`）与 Python 3.10+ 标准库（`tools/report_viewer/`）。
+
+---
+
+## 二、 全局里程碑与任务依赖图（DAG）
+
+```mermaid
+flowchart TD
+    T0_1["T0.1 CMake + vcpkg 三平台骨架 (A+B)"]
+    T0_2["T0.2 冻结领域契约头文件 & 引擎接口 (A+B)"]
+    T0_3["T0.3 数据集/轨迹/Manifest Schema 与脚本 (B)"]
+    T0_4["T0.4 同构互斥 200 调参集标注与冻结 (B)"]
+    T0_5["T0.5 同构互斥 500 盲测集标注与冻结 (B)"]
+
+    T1_1["T1.1 Coord/BoardState 与 chinese-ogs PSK (A)"]
+    T1_2["T1.2 三类 HistoryOrigin 原盘重放与 Zobrist (A)"]
+    T1_3["T1.3 零拷贝 SgfCodec (含 SQ/LB/TR/MA) (A)"]
+
+    T2_1["T2.1 拓扑识别、kAuto 极性与联合校验 (A)"]
+    T2_2["T2.2 原盘 Benson & 保原串判死 & 急所扫描 (A)"]
+    T2_3["T2.3 四步自检劫材模板库 & 先手测试单官 (A)"]
+    T2_4["T2.4 自适应铁壁框、三项不变量 & 逐盘贴目 (A)"]
+
+    T3_1["T3.1 三平台 v1.18.2 二进制构建/核验 & b18 冻结 (B)"]
+    T3_2["T3.2 KataGo v1.18.2 协议序列化 & simdjson 解析 (B)"]
+    T3_3["T3.3 Process v2 / Job Object / 状态机 / 看门狗 (B)"]
+    T3_4["T3.4 macOS 冒烟 -> Windows/Linux 实机集成验收 (B)"]
+
+    T4_1["T4.1 QueryBudgetTracker、全局 U 与优先级队列 (A)"]
+    T4_2["T4.2 三态探针调度、原盘复验免门禁 & 访问补查 (A)"]
+    T4_3["T4.3 Tier-2 有界子树验证 & 严格证明短路 (A)"]
+    T4_4["T4.4 共享 CheckSekiStructure 双活校验 & 判定矩阵 (A)"]
+    T4_5["T4.5 LexicographicRanker(S1-S9)、TreeDistiller & Sink (A)"]
+
+    T5_1["T5.1 JSONL 评测批处理 CLI & RunManifest 校验 (B)"]
+    T5_2["T5.2 WP-4/WP-5 两项专项对照 (A+B)"]
+    T5_3["T5.3 200 题调参阈值标定与 Manifest 第二步冻结 (B+A)"]
+    T5_4["T5.4 500 题冻结盲测 & L3 Windows/Linux 延迟门禁 (B+A)"]
+
+    T7_1["T7.1 7x24h 50,000 题稳定性 Soak 压测 (B+A)"]
+
+    T6_1["T6.1 WP-6a 单题 solve & 目录 batch + 中断续跑 (B)"]
+    T6_2["T6.2 WP-6a ISolveProgressSink 看板 & ROI 解答卡 (B)"]
+    T6_3["T6.3 WP-6a 标注 SGF、summary.csv & run_meta (B)"]
+    T6_4["T6.4 WP-6b 离线单文件交互战报 report.html (独立)"]
+
+    T0_1 --> T0_2
+    T0_2 --> T0_3
+    T0_3 --> T0_4
+    T0_3 --> T0_5
+    T0_2 --> T1_1
+    T1_1 --> T1_2
+    T1_1 --> T1_3
+    T1_1 --> T2_1
+    T1_2 --> T2_1
+    T2_1 --> T2_2
+    T1_2 --> T2_3
+    T2_2 --> T2_4
+    T2_3 --> T2_4
+    T0_2 --> T3_1
+    T0_2 --> T3_2
+    T1_2 --> T3_2
+    T3_1 --> T3_3
+    T3_2 --> T3_3
+    T3_3 --> T3_4
+    T2_2 --> T4_1
+    T2_4 --> T4_1
+    T3_2 --> T4_1
+    T4_1 --> T4_2
+    T3_3 --> T4_2
+    T4_2 --> T4_3
+    T4_3 --> T4_4
+    T1_3 --> T4_5
+    T4_4 --> T4_5
+    T0_3 --> T5_1
+    T4_5 --> T5_1
+    T0_4 --> T5_2
+    T3_4 --> T5_2
+    T5_1 --> T5_2
+    T5_2 --> T5_3
+    T0_5 --> T5_4
+    T5_3 --> T5_4
+    T5_4 --> T7_1
+    T5_4 --> T6_1
+    T6_1 --> T6_2
+    T6_1 --> T6_3
+    T6_3 --> T6_4
+```
+
+---
+
+## 三、 子任务详单与可执行验收标准
+
+### 阶段 M0：工程骨架与领域契约冻结（阶段 P1，约 1 天）
+
+#### `T0.1`：建立 CMake + vcpkg 跨平台工程骨架与静态/编译选项基线
+* **负责角色**：角色 A + 角色 B 协同 | **推进阶段**：P1（macOS 起步，同步固化 Windows/Linux 配置）
+* **前置依赖**：无
+* **涉及文件**：
+  * `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、`third_party/picosha2.h`
+  * `.gitignore`（忽略 `build/`、`out/`、`*.bin.gz`、`.DS_Store`）
+* **实现边界**：
+  * CMake $\ge 3.25$ + Ninja + C++20；强制校验 `<stop_token>` 与 `std::jthread` 可用性；
+  * Windows MSVC $\ge 19.34$ 强制附加 `/utf-8 /Zc:__cplusplus /permissive- /W4 /WX` 与 `NOMINMAX`/`WIN32_LEAN_AND_MEAN`；GCC/Clang 附加 `-Wall -Wextra -Werror`；
+  * `vcpkg.json` 锁定 `boost-asio`、`boost-process`、`simdjson`、`nlohmann-json`、`tl-expected`、`cli11`、`spdlog`、`gtest`。
+* **可执行验收标准**：
+  ```bash
+  cmake --preset macos-debug && cmake --build --preset macos-debug
+  # Windows CI / 本地校验：
+  # cmake --preset windows-release && cmake --build --preset windows-release
+  # Linux CI / 本地校验：
+  # cmake --preset linux-release && cmake --build --preset linux-release
+  ctest --preset macos-debug --output-on-failure
+  ```
+  * 判据：零警告零错误通过编译与占位单测。
+
+#### `T0.2`：冻结 `namespace tsumego::v1` 核心头文件与 C++20 Concept 契约
+* **负责角色**：角色 A + 角色 B 协同 | **推进阶段**：P1
+* **前置依赖**：`T0.1`
+* **涉及文件**：
+  * `include/tsumego/v1/types.hpp`（`Expected`、`Color`、`Coord`、`MoveOrPass`、`ColoredMove`、`BitMask361`、`BoardState`、`ErrorDetail`）
+  * `include/tsumego/v1/problem_report.hpp`（`ProblemPolarity`、`QueryObjectiveMode`、`ToStatusBit`、`kValidDefinedStatusMask`、`StopReason` 含裁决优先级注释、`FramingError`、`TsumegoProblem`、`MoveEvalSummary`、`SolveReport`、`SolveStage`、`SolveProgressEvent`、`ISolveProgressSink`、`TsumegoSolverBackend`）
+  * `include/tsumego/v1/engine_client.hpp`（`KataGoOverrideSettings`、`KataGoQuery`、`MoveEvalInfo`、`KataGoResult`、`EngineErrorCode`、`EngineError`、`IKataGoClient`）
+  * `include/tsumego/v1/solver_config.hpp`（`SolverConfig` 只读参数承载结构体）
+  * `tests/contract_concepts_test.cpp`
+* **实现边界**：严格对照设计说明书 [F4 C++20 接口契约](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L195-L506)，保证 `SolveReport` 不泄露任何 KataGo DTO，且 `TsumegoSolverBackend` 同时约束两参及三参 `async_solve`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "ContractConceptsTest" --output-on-failure
+  ```
+  * 判据：`static_assert(TsumegoSolverBackend<MockSolver>)`、`ToStatusBit`/`kValidDefinedStatusMask` 编译期 `constexpr` 断言、以及 `MoveOrPass` 规范序（`(0,0) < ... < (18,18) < pass(361)`）全部通过。
+
+---
+
+### 阶段 WP-0：双拆分基准题库与评测基础设施（角色 B，约 4~5 天，与 WP-1/WP-2 并行）
+
+#### `T0.3`：定义 `engine_manifest.json`、`TrajectoryRecord` JSON Schema 与同构去重/评测脚本
+* **负责角色**：角色 B | **推进阶段**：P1
+* **前置依赖**：`T0.2`
+* **涉及文件**：
+  * `bench/schemas/engine_manifest.schema.json`
+  * `bench/schemas/trajectory_record.schema.json`
+  * `bench/schemas/problem_jsonl.schema.json`
+  * `bench/scripts/check_isomorphism_disjoint.py`（8 阶 D4 旋转翻转 + 黑白互换规范化查重）
+  * `bench/scripts/score_benchmark.py`（L2 评分指标计算器：全量通过率、已定性精确率、未决率、单候选证据分布、`all_candidates_evaluated` 占比、`root_optimality_confirmed` 占比、根终局数、已证理论最高档数及分段位统计）
+* **实现边界**：强校验单候选缺失字段留 `null`+原因而不填 `0`；严格检测 D4/黑白反转同构交集（跨调参/盲测集出现任意同构题即报错退出非零）。
+* **可执行验收标准**：
+  ```bash
+  python3 -m unittest discover -s bench/scripts/tests -p "test_*.py"
+  python3 bench/scripts/check_isomorphism_disjoint.py --selftest
+  ```
+  * 判据：同构故意碰撞样本返回非 0 退出码；合法样本校验通过并输出精确分母统计。
+
+#### `T0.4`：建设并冻结 200 题调参集（含高难手筋召回子集）
+* **负责角色**：角色 B（角色 A 抽样复核棋理标签） | **推进阶段**：P1
+* **前置依赖**：`T0.3`
+* **涉及文件**：
+  * `bench/datasets/tune_200.jsonl`、`bench/datasets/tune_200_catalog.json`（每题来源、可使用范围、段位、分类理由、`accepted_first_moves`、守方 `LifeStatus`、关键应手、先手/目差标签）
+  * `bench/datasets/wp4_standalone_cases.jsonl`（独立于调参/盲测集的 WP-4 人工标注回归集）
+* **实现边界**：仅题源明确新起者标 `kSetupPosition`，严禁篡改 `kKoOnlyWithoutHistory` 为 `kSetupPosition`；争议题须记录两人独立解读裁决；仅含“劫活”的条目须交人工细分守方利弊后入库。
+* **可执行验收标准**：
+  ```bash
+  python3 bench/scripts/validate_dataset.py --input bench/datasets/tune_200.jsonl --expected-count 200 --schema bench/schemas/problem_jsonl.schema.json
+  ```
+  * 判据：总数精确为 200、无 `kUnknown` 答案、含明确高难手筋低先验子集。
+
+#### `T0.5`：建设并物理隔离冻结 500 题盲测集（380 核心 + 120 扩展）
+* **负责角色**：角色 B（角色 A 仅核验标注规则合法性，不参与针对具体题型的调参） | **推进阶段**：P1
+* **前置依赖**：`T0.3`
+* **涉及文件**：
+  * `bench/datasets/blind_500.jsonl`、`bench/datasets/blind_500_catalog.json`、`bench/datasets/SHA256SUMS`
+* **实现边界**：380 核心集严格划分“基础死活与杀棋 200 题（活杀各半，含倒脱靴）+ 劫争双活 100 题 + 先手目数优选 80 题”，120 扩展为高段盲点手筋；记录各段位实际题数。
+* **可执行验收标准**：
+  ```bash
+  python3 bench/scripts/validate_dataset.py --input bench/datasets/blind_500.jsonl --expected-count 500 --schema bench/schemas/problem_jsonl.schema.json
+  python3 bench/scripts/check_isomorphism_disjoint.py --tune bench/datasets/tune_200.jsonl --blind bench/datasets/blind_500.jsonl --extra bench/datasets/wp4_standalone_cases.jsonl
+  ```
+  * 判据：三份数据集 D4+黑白互换同构交集严格为 0；分组计数量与 200/100/80/120 完全吻合。
+
+---
+
+### 阶段 WP-1：基础棋盘状态机、`chinese-ogs` PSK 与 SGF 组件（角色 A，约 2~3 天）
+
+#### `T1.1`：实现 19×19 盘面状态机、`BitMask361` 气数引擎与 `chinese-ogs` 基本合法着
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T0.2`
+* **涉及文件**：
+  * `src/common/board_state.hpp`、`src/common/board_state.cpp`
+  * `src/common/zobrist.hpp`、`src/common/zobrist.cpp`
+  * `tests/common/board_state_test.cpp`
+* **实现边界**：19 路（非 19 路直接报错）、禁自杀（`multiStoneSuicideLegal = false`）、合法 `"pass"`、提子、直接打劫禁着点与精确 `<bit>` 位运算。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "BoardStateTest" --output-on-failure
+  ```
+  * 判据：提花/金鸡独立/多子禁自杀/盘边角边界、`legal_moves()` 与 `MoveOrPass` 规范序 100% 通过。
+
+#### `T1.2`：实现 `BoardHistory`、`chinese-ogs` 位置全局同形禁着（PSK）及三类 `HistoryOrigin`
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T1.1`
+* **涉及文件**：
+  * `src/common/board_history.hpp`、`src/common/board_history.cpp`
+  * `tests/common/history_origin_test.cpp`
+* **实现边界**：
+  * 遵循 KataGo `chinese-ogs` 语义：`KO_POSITIONAL`（检查历史出现过的棋盘位置集合，含空着/`pass` 规则细节，参考 KataGo `boardhistory.cpp`）；Zobrist 键包含盘面 + 行棋方 + 简单劫禁点 + PSK 位置集合哈希；
+  * 实现 `kSetupPosition`（`kFreshSetup`）、`kGameHistory`（在 `history_base_board` 重放 `ColoredMove pre_moves` 核验 `initial_board` / `to_play` / 禁着状态，不一致返回 `kInvalidHistory`）、`kKoOnlyWithoutHistory`（默认返 `kIncompleteHistory` + `kIncompleteKoOnly`）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "HistoryOriginTest" --output-on-failure
+  ```
+  * 判据：同终局盘面+不同 `pre_moves` 成对用例能精准区分 PSK 禁着与 Zobrist TT 键；错误 `pre_moves` 返回 `kInvalidHistory`；仅劫点缺历史返回 `kIncompleteHistory` + `kIncompleteKoOnly`。
+
+#### `T1.3`：实现零拷贝 `SgfCodec`（FF[4] 解析/导出，一步预留 `SQ/LB/TR/MA`）
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T1.1`
+* **涉及文件**：
+  * `src/common/sgf_codec.hpp`、`src/common/sgf_codec.cpp`
+  * `tests/common/sgf_codec_test.cpp`
+* **实现边界**：
+  * 支持 `SZ[19]`（非 19 路保留尺寸供 F1 拒收返回 `kInvalidProblemConfig`）、`AB/AW/PL/B/W/C`、多变化树及**预留 `SQ/LB/TR/MA` 图形标记属性读写**；
+  * 实现双字母坐标（`aa..ss`）与 GTP 人类坐标（`A19..T1`，跳过 `I`）双向无损互转，支持 `tt`/空串 `pass` 解析为 `MoveOrPass{361}`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "SgfCodecTest" --output-on-failure
+  ```
+  * 判据：覆盖非 19 路检测、转义字符 `\]`、分叉变化导出、坐标往返及 `SQ/LB/TR/MA` 序列化验证。
+
+---
+
+### 阶段 WP-2：拓扑分析、原盘证明与边界可验证死活框（角色 A，约 6~7 天）
+
+#### `T2.1`：实现连通块拓扑、目标识别（含联合校验）、`kAuto` 极性解析与生存语义追踪
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T1.1`, `T1.2`
+* **涉及文件**：
+  * `src/topology/topology_analyzer.hpp`、`src/topology/topology_analyzer.cpp`
+  * `tests/topology/polarity_and_target_test.cpp`
+* **实现边界**：
+  * `target_coord` 指向空点，或 `target_coord` 与 `target_zone` 同传但所在棋串不相交 → 返回 `StopReason::kInvalidProblemConfig` + `ErrorDetail`；
+  * `kAuto` 遇双目标对杀或目标不明时返回 `kAmbiguousGoal`（严禁臆测）；
+  * `kKeepOriginalChain` 严格追踪原棋串身份（提尽后倒扑落回原坐标算新串）；`kLiveInZone` 记录见证区域坐标集合（不把无关既存活块算作见证）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "PolarityAndTargetTest" --output-on-failure
+  ```
+  * 判据：覆盖双目标歧义、空点目标/互斥目标报错、同块 `kLive`/`kKill` 解析及倒扑新串识别。
+
+#### `T2.2`：实现原盘规则证明算子（Benson 净活、`kKeepOriginalChain` 静态判死、根盘终局）与 `FocusMoveScanner`
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T2.1`
+* **涉及文件**：
+  * `src/topology/benson.hpp`、`src/topology/benson.cpp`
+  * `src/topology/focus_scanner.hpp`、`src/topology/focus_scanner.cpp`
+  * `tests/topology/original_board_proof_test.cpp`
+* **实现边界**：
+  * **仅在未加框原盘（或原盘合法落子 `m` 后的未加框子盘）运行**：Benson 仅对受攻目标或区内关联见证块授予 `kRuleProven`；
+  * 静态 `ProvenDead`（`kRuleProven`）**仅对 `kKeepOriginalChain` 且原串全部被提空**启用；`kLiveInZone` **绝对禁用**静态 `ProvenDead`；
+  * 根盘已终局返回 `kRuleTerminated` + `best_moves=[]` + `goal_proving_move=nullopt`（严禁伪造 `pass`）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "OriginalBoardProofTest" --output-on-failure
+  ```
+  * 判据：必须通过 L1 [原盘规则证明与反例](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L757-L761) 全部反例（含“区内 1 空点紧邻区外两眼活棋”、“原有无关活块不作证”、“根盘两眼已活直接 `kRuleTerminated`”）。
+
+#### `T2.3`：实现四步自检三态劫材模板库（`KoThreatInjector`）与可选中性先手单官模块
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T1.2`
+* **涉及文件**：
+  * `src/framing/ko_threat_bank.hpp`、`src/framing/ko_threat_bank.cpp`
+  * `src/framing/sente_dame.hpp`、`src/framing/sente_dame.cpp`
+  * `tests/framing/ko_threat_bank_test.cpp`
+* **实现边界**：
+  * 模板显式登记 owner、发起点、忽略兑现点、应答方及应答点、参考定型点数、黑白对称变体；
+  * **四步可验证 + 静态白名单反抢占枚举**：对最终黑白 `allowMoves` 重放四步，并在尚未发起态枚举对方模板内可抢占点，破坏使用次数、方向或 $\text{ActualThreatSwing} > 2 \times S_{\text{ROI}}$ 下界者返回 `kKoBankInfeasible`；
+  * 先手单官未启用不占位，启用时必须同时加入 `allow_moves_black` 与 `allow_moves_white` 且外围差值贡献为 `0`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "KoThreatBankTest" --output-on-failure
+  ```
+  * 判据：200 题模板构建、黑/白互换对称校验、强行注入对方抢占点精确触发 `kKoBankInfeasible`。
+
+#### `T2.4`：实现动态 ROI 计算、自适应铁壁死活框、三项构框不变量与逐探针贴目配平（`TsumegoFramer`）
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T2.2`, `T2.3`
+* **涉及文件**：
+  * `src/framing/tsumego_framer.hpp`、`src/framing/tsumego_framer.cpp`
+  * `tests/framing/tsumego_framer_test.cpp`
+* **实现边界**：
+  * 动态边界外扩（封闭 2 路 / 半开放 3–4 路），逐方向核对逃跑/征子连接不跨界，跨界或大 ROI 分别返 `kOpenLadderEscapeRisk` / `kRoiTooLarge`；
+  * 构框三项自检不变量（铁壁 Benson 100% 净活、原题活跃块气数拓扑不变、**每个探针盘重放 `ColoredMove pre_moves`**，冲突保 `kVerifiedHistory` 并返 `kHistoryFrameConflict`）；
+  * 逐探针 $\mathcal{B}_{\text{strict}} / \mathcal{B}_{\text{lenient}} / \mathcal{B}_{\text{equal}}$ 独立配平贴目（0.5 步长、钳制 $[-400, +400]$，保留原始/取整/钳制值，贴目被钳制改变基线时停用探针定性）；
+  * `allowMoves` 必含 `ROI ∪ 该方模板点 ∪ (先手单官) ∪ {"pass"}`，全局固定 `allow_until_depth = 1000000000`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "TsumegoFramerTest" --output-on-failure
+  ```
+  * 判据：覆盖全部 5 类 `FramingError`、`history_base_board + pre_moves` 与墙重合反例、一对黑白互换劫材贴目严格反号、200 题边界不变量 100% 通过。
+
+---
+
+### 阶段 WP-3：KataGo `v1.18.2` 跨平台异步适配器（角色 B，约 3~4 天，阶段 P1 macOS 首跑 -> 阶段 P2 Windows/Linux GPU 核验）
+
+#### `T3.1`：构建并冻结三平台 KataGo `v1.18.2` 二进制与 `kata1-b18c384nbt` Manifest 第一步
+* **负责角色**：角色 B | **推进阶段**：P1（先完成 macOS Apple Silicon）→ P2（Windows x64 & Linux x64）
+* **前置依赖**：`T0.2`
+* **涉及文件**：
+  * `scripts/setup_katago_macos.sh`、`scripts/setup_katago_windows.ps1`、`scripts/setup_katago_linux.sh`
+  * `bench/manifests/engine_manifest.macos.json`、`bench/manifests/engine_manifest.windows.json`、`bench/manifests/engine_manifest.linux.json`
+  * `src/engine/manifest_loader.hpp`、`src/engine/manifest_loader.cpp`（用 `picosha2` 校验 `.bin.gz` 与 KataGo 二进制 SHA-256）
+* **实现边界**：
+  * 严禁将 `v1.18.1` TensorRT 预编译包登记成 `v1.18.2`；Windows CUDA+cuDNN 可直接使用官方 `v1.18.2` 预编译包，TensorRT 须从 `v1.18.2` tag 源码构建；
+  * 各平台独立 manifest 记录实际提交/来源、后端、运行时 DLL 版本与二进制/权重 SHA-256。
+* **可执行验收标准**：
+  ```bash
+  # 阶段 P1 (macOS):
+  ./scripts/setup_katago_macos.sh --verify-only
+  ctest --preset macos-debug -R "ManifestLoaderTest" --output-on-failure
+  # 阶段 P2 (Windows PowerShell):
+  # .\scripts\setup_katago_windows.ps1 -VerifyOnly
+  ```
+  * 判据：权重与引擎二进制 SHA-256 校验通过；版本不符或哈希篡改时启动拒跑并报 `EngineErrorCode::kProtocolError`。
+
+#### `T3.2`：实现 `v1.18.2` 协议序列化、`simdjson` 复用解析与防守方视角归一化
+* **负责角色**：角色 B | **推进阶段**：P1
+* **前置依赖**：`T0.2`, `T1.2`
+* **涉及文件**：
+  * `src/engine/protocol_codec.hpp`、`src/engine/protocol_codec.cpp`
+  * `tests/engine/protocol_codec_test.cpp`
+* **实现边界**：
+  * 序列化 `KataGoQuery` 为 KataGo JSON（**严禁输出 `focusMoves`**，`moves` 输出带颜色二元组 `["B","Q4"]`，`allowMoves` 最多黑白两条含 `"pass"`，`komi` 区间 `[-400, 400]`，`rules: "chinese-ogs"`）；
+  * `simdjson::ondemand::parser` 复用解析：`rootInfo.visits` 映射 `root_visits`、顶层 `ownership` 映射 `root_ownership_defender`（可缺失）、识别 `noResults=true` 与 `warnings`/`rules` 替换告警；
+  * 依据 `defender_color` 将 `BLACK` 视角胜率/目差/归属度张量正确翻转至**防守方视角**（`kWhite` 时取 `1 - wr`、`-lead`、`-ownership[i]`）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "ProtocolCodecTest" --output-on-failure
+  ```
+  * 判据：覆盖黑白守方视角翻转、补查回包空 `moveInfos` + 顶层 `root_visits`/`root_ownership_defender` 绑定、`noResults=true`、rules 替换 warning 拦截、CRLF 换行响应解析。
+
+#### `T3.3`：实现 `Boost.Process v2` + `Asio` 异步守护池、Windows Job Object 托管、两阶段取消与看门狗
+* **负责角色**：角色 B | **推进阶段**：P1 + P2（含 Windows 专项）
+* **前置依赖**：`T3.1`, `T3.2`
+* **涉及文件**：
+  * `src/engine/katago_client.hpp`、`src/engine/katago_client.cpp`
+  * `src/engine/win_job_guard.hpp`、`src/engine/win_job_guard.cpp`（Windows `#ifdef _WIN32` Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW`）
+  * `tests/engine/katago_client_mock_test.cpp`
+* **实现边界**：
+  * 单线程 strand 串行管理请求表 + FIFO 写队列；请求 ID 混入进程代次隔离重启旧包；
+  * 实现 `Running -> Cancelling -> Draining -> Closed` 状态机，`terminate` 命令回显仅记录收悉，必须等原 `(id, turnNumber)` `isDuringSearch=false`（含 `noResults=true`）才完成并仅完成一次；
+  * 双阶段延迟埋点（派发 `< 5ms`、停算确认 P95 `< 50ms`），故障重启不计入正常停算样本；支持 TRT 启动前 engine cache 预热。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "KataGoClientMockTest" --output-on-failure
+  ```
+  * 判据：模拟命令回显早于终包、子进程崩溃重启后旧包迟到、并发 1000 取消与队列背压，零协程挂死与 UAF；Windows 上验证强制终止主进程后无 `katago.exe` 残留。
+
+#### `T3.4`：真实 KataGo `v1.18.2` + 冻结权重二进制冒烟集成测试
+* **负责角色**：角色 B | **推进阶段**：P1（macOS Metal/Eigen 首测）→ P2（Windows CUDA/TRT & Linux TRT 复测）
+* **前置依赖**：`T3.3`
+* **涉及文件**：
+  * `tests/engine/katago_live_smoke_test.cpp`
+* **实现边界**：连接真实 `v1.18.2` 二进制与冻结 `b18c384nbt`，验证：双边 `allowMoves` + `"pass"` + 启用时中性单官点、`±400.0` 贴目边界、`chinese-ogs` 无 rules 替换警告、增量子查询补查 `root_visits`、以及主动取消 100 次回收。
+* **可执行验收标准**：
+  ```bash
+  TSUMEGO_LIVE_MANIFEST=bench/manifests/engine_manifest.macos.json ctest --preset macos-debug -R "KataGoLiveSmokeTest" --output-on-failure
+  # P2 Windows:
+  # $env:TSUMEGO_LIVE_MANIFEST="bench/manifests/engine_manifest.windows.json"; ctest --preset windows-release -R "KataGoLiveSmokeTest"
+  ```
+  * 判据：全部真实协议请求均成功回包且派发/停止延迟指标落入门禁基线内。
+
+---
+
+### 阶段 WP-4：协程求解控制器与后处理（角色 A，约 6~7 天）
+
+#### `T4.1`：实现 `QueryBudgetTracker`、全局合法根着 `U` 三组互斥不变量与优先级队列
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T2.2`, `T2.4`, `T3.2`
+* **涉及文件**：
+  * `src/solver/budget_tracker.hpp`、`src/solver/budget_tracker.cpp`
+  * `tests/solver/budget_tracker_test.cpp`
+* **实现边界**：
+  * 入口即基于未加框原盘+历史枚举完整 `U`（含合法 `pass`），初始全记 `unchecked`；
+  * 强制执行阶段额度 + `total_query_budget` 双重预占，已派发取消不退款；
+  * 强制校验证明：`best_moves ∪ unresolved_moves ∪ unchecked_candidates == U` 且两两互斥，人工劫材与单官绝不入 `U`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "BudgetTrackerTest" --output-on-failure
+  ```
+  * 判据：覆盖预算跨阶段借调阻断（`root+refill+tier2+fallback <= total`）、L1 [L786](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L786)“引擎漏报 B 和 `pass` 时必须留存 `unchecked_candidates`”。
+
+#### `T4.2`：实现三态并发探针编排、原盘独立复验免门禁与 `(候选 × 必需探针)` 补查门禁
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T4.1`, `T3.3`
+* **涉及文件**：
+  * `src/solver/probe_orchestrator.hpp`、`src/solver/probe_orchestrator.cpp`
+  * `tests/solver/probe_gate_test.cpp`
+* **实现边界**：
+  * 并发投递 `strict`/`lenient`，发生翻转且预算允许则追发 `equal`；
+  * 对已选中候选先做未加框原盘 1-ply F1 规则复验——通过直接授予 `kRuleProven`（**免除 visits 门禁**）；
+  * 未获证明者严格检查所有必需探针 `visits >= min_candidate_visits`（优先读根 `move_infos`，不足则发单步补查读取 `KataGoResult::root_visits` 与 `root_ownership_defender`），余额不足或补查提前中断仍未达标者强制进入 `unresolved_moves`；半途遇 `EngineError` 作废引擎估计，仅保留已得 `kRuleProven` 并置 `StopReason::kEngineError`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "ProbeGateTest" --output-on-failure
+  ```
+  * 判据：100% 通过 L1 [L759、L766–L768、L788](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L766-L768) 全部用例（1 visit 原盘证杀直通、缺第三探针/补查提前终止保持未决、中途 `kRulesOverridden` 丢弃污染估计）。
+
+#### `T4.3`：实现 Tier-2 预算受控显式子树验证、Zobrist TT 缓存与严格证明短路取消
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T4.2`
+* **涉及文件**：
+  * `src/solver/subtree_verifier.hpp`、`src/solver/subtree_verifier.cpp`
+  * `tests/solver/subtree_and_shortcircuit_test.cpp`
+* **实现边界**：
+  * 仅针对可能成首选且存在探针冲突/关键公气/抵抗待核验的候选展开（最多 `tier2_max_plies` 层），优先查 PV 首应、提目标/破眼/提劫应手；到限仍存在关键待查应手记未决；**深层规则见证绝不升级原盘根着为 `kRuleProven`**；
+  * 严格落实**唯一合法短路公式** `status_goal_achieved && (!optimize_sente_and_score || tiebreak_optimization_completed)`，OR 节点单手证败不取消兄弟；AND 节点仅作用于当前分支。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "SubtreeAndShortcircuitTest" --output-on-failure
+  ```
+  * 判据：覆盖深度 4 截断与深度 6 读到反驳、败着先返不取消胜着、`kEngineEstimated` 绝不触发成功短路、深层规则见证上限保持 `kEngineEstimated`。
+
+#### `T4.4`：实现共享 `CheckSekiStructure` 与多维定性判定矩阵（`StatusClassifier`）
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T4.3`
+* **涉及文件**：
+  * `src/solver/seki_checker.hpp`、`src/solver/seki_checker.cpp`
+  * `src/solver/status_classifier.hpp`、`src/solver/status_classifier.cpp`
+  * `tests/solver/seki_and_matrix_test.cpp`
+* **实现边界**：
+  * 公气中立仅作为初筛触发信号；触发后在**可无人工子还原至原盘并已通过 Tier-2 定型的 PV 终点**检查两眼与双方填气合法应手/倒扑，返回三值 `kNotSeki` / `kLikelySeki` / `kIndeterminate`；
+  * 目标均值严格按固定见证掩码求算术平均；两基础探针同活但差值 $\ge 0.1$ 先深化再冲突则未决；区间 `[0.60, 0.65)` 且无双活见证落灰区未决；打劫须验证合法单劫交换见证（仅有首提无损益或长生/多劫均返回未决）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "SekiAndMatrixTest" --output-on-failure
+  ```
+  * 判据：100% 通过 L1 [双活三项用例 L762–L765](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L762-L765) 及 [v1.9 反例 L789、L791](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L789-L791)。
+
+#### `T4.5`：实现 `LexicographicRanker`（完整 S1–S9 契约）、`TreeDistiller`、飞轮记录与 `KataGoFramedSolver`（含 `ISolveProgressSink`）
+* **负责角色**：角色 A | **推进阶段**：P1
+* **前置依赖**：`T1.3`, `T4.4`
+* **涉及文件**：
+  * `src/solver/ranker.hpp`、`src/solver/ranker.cpp`
+  * `src/solver/tree_distiller.hpp`、`src/solver/tree_distiller.cpp`
+  * `src/solver/katago_framed_solver.hpp`、`src/solver/katago_framed_solver.cpp`
+  * `tests/solver/ranker_s1_s9_test.cpp`
+  * `tests/solver/progress_sink_test.cpp`
+* **实现边界**：
+  * 严格实现 `StatusRank`（含 `kKill + kSekiOverKo`）、`goal_proving_move`、规则 1/2/3a/3b/3c、情况 A/B1/B2/C `root_optimality_confirmed` 真值表、固定坐标破平、`M` 区先验非人工点局部目差均值（保留严格/宽松单探针分到轨迹，同档目差整组缺值跳过规则）与 `StopReason` 确定性裁决优先级；
+  * 按要求预留 `ISolveProgressSink*`（在各阶段切换点触发只读事件，不暴露人工子且 `sink == nullptr` 与非空两路输出完全相同 `SolveReport`）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "(RankerS1S9Test|ProgressSinkTest)" --output-on-failure
+  ```
+  * 判据：**S1, S2a, S2b（短路+双返坐标破平）, S3, S4, S5a, S5b, S6, S7a, S7b, S8, S9 全部 12 组子场景**及回包交换顺序不变性、非法掩码、极性展示、WP-4 ROI 冲突样本、进度回调零干扰 100% 通过。
+
+---
+
+### 阶段 WP-5：JSONL 评测 CLI、调参标定与跨平台 500 题盲测（角色 B + 角色 A 协同，约 3 天）
+
+#### `T5.1`：实现核心 JSONL 批处理评测 CLI（兼容 LF/CRLF 与 `RunManifest`）
+* **负责角色**：角色 B | **推进阶段**：P1（macOS 验证）→ P2（Windows/Linux 验证）
+* **前置依赖**：`T0.3`, `T4.5`
+* **涉及文件**：
+  * `src/service/solver_service.hpp`、`src/service/solver_service.cpp`
+  * `src/service/eval_cli_main.cpp`
+  * `tests/service/eval_cli_test.cpp`
+* **实现边界**：
+  * 按行读取 UTF-8 JSON（兼容 CRLF `\r\n`），输出固定 UTF-8 + LF `\n` JSONL 摘要并可选输出 `traces.jsonl`；
+  * 遇不可解析非法 JSON 行，向 `stderr` 打印行号并以退出码 `2` 中止；调用/配置错退 `2`，引擎/IO 错退 `1`，完整完成退 `0`；验证 CLI 设计文档内 `corner-two-eyes` 示例用例。
+* **可执行验收标准**：
+  ```bash
+  ./build/macos-debug/src/service/tsumego-eval --manifest bench/manifests/engine_manifest.macos.json --out-traces /tmp/traces.jsonl < tests/fixtures/corner_two_eyes.jsonl
+  ctest --preset macos-debug -R "EvalCliTest" --output-on-failure
+  ```
+  * 判据：`corner-two-eyes` 精确输出 `best_status: kUnconditionalAlive, evidence_level: kRuleProven, best_moves: [], stop_reason: kRuleTerminated`；CRLF 与坏 JSON 行行为正确。
+
+#### `T5.2`：执行 WP-4 与 WP-5 两项专项验证并确定生产默认策略
+* **负责角色**：角色 B 主责数据与离线重算，角色 A 复核算法错例 | **推进阶段**：P1（固定回包逻辑验收）→ P2（200 题真实权重对照）
+* **前置依赖**：`T0.4`, `T3.4`, `T5.1`
+* **涉及文件**：
+  * `bench/reports/wp4_wp5_tier2_depth_ablation.md`
+  * `bench/reports/wp4_wp5_roi_score_tiebreak_study.md`
+* **实现边界**：
+  * ① 在相同硬件/权重/visits/总预算/墙钟下跑 `tier2_max_plies ∈ {2, 4, 6}`，统计误判、未决、查询用量、回退余额及端到端 P95；
+  * ② 在 200 题调参集比较“严格/宽松均值目差”与“次序冲突整组跳过目差”两种策略的首选命中数与反例，形成冻结决策。
+* **可执行验收标准**：
+  ```bash
+  python3 bench/scripts/analyze_roi_tiebreak.py --traces bench/out/tune_ablation_traces.jsonl --catalog bench/datasets/tune_200_catalog.json
+  ```
+  * 判据：两份专项决策报告产出明确依据，选定策略固化入 Manifest。
+
+#### `T5.3`：在 200 题调参集上完成阈值标定与 Manifest 第二步冻结（Windows & Linux GPU）
+* **负责角色**：角色 B + 角色 A | **推进阶段**：P2（Windows x64 & Linux x64 各自标定并冻结）
+* **前置依赖**：`T5.2`
+* **涉及文件**：
+  * `bench/manifests/engine_manifest.windows.json`（冻结完整阈值配置 + Manifest SHA-256）
+  * `bench/manifests/engine_manifest.linux.json`（冻结完整阈值配置 + Manifest SHA-256）
+* **实现边界**：基于冻结 `kata1-b18c384nbt-s9996604416-d4316597426` 标定 $\theta_{\text{alive}}$、$\theta_{\text{dame}}$、`min_candidate_visits`、$\alpha$、稳定性阈值及 `overrideSettings`，严禁接触 `blind_500.jsonl`。
+* **可执行验收标准**：
+  ```bash
+  python3 bench/scripts/freeze_manifest.py --verify bench/manifests/engine_manifest.windows.json
+  python3 bench/scripts/freeze_manifest.py --verify bench/manifests/engine_manifest.linux.json
+  ```
+  * 判据：所有冻结项非空、无劫控制题与黑白互换无漂移、`manifest_sha256` 写入并自校验通过。
+
+#### `T5.4`：执行 500 题盲测总考与 L3 性能验收（Windows x64 & Linux x64 各自实测）
+* **负责角色**：角色 B + 角色 A | **推进阶段**：P2
+* **前置依赖**：`T0.5`, `T5.3`
+* **涉及文件**：
+  * `bench/reports/blind_500_windows_report.md`、`bench/reports/blind_500_linux_report.md`
+  * `bench/datasets/phase2_hard_targets.jsonl`（失败/未决难例轨迹沉淀）
+* **实现边界**：在各自冻结 Manifest 下单次运行 `blind_500.jsonl`（TRT 后端先完成 engine cache 预热），按 L2/L3 门禁核算指标。
+* **可执行验收标准**：
+  ```bash
+  ./build/windows-release/tsumego-eval --manifest bench/manifests/engine_manifest.windows.json --out-traces bench/out/blind_windows_traces.jsonl < bench/datasets/blind_500.jsonl > bench/out/blind_windows_summary.jsonl
+  python3 bench/scripts/score_benchmark.py --summary bench/out/blind_windows_summary.jsonl --traces bench/out/blind_windows_traces.jsonl --catalog bench/datasets/blind_500_catalog.json --enforce-l2-gates
+  ```
+  * 判据（全部独立成立）：
+    * 基础死活 200 题 $\ge 98\%$（$\ge 196/200$）；劫争双活 100 题 $\ge 93\%$（$\ge 93/100$）；先手目数 80 题 $\ge 95\%$（$\ge 76/80$）；**380 核心总分 $\ge 365/380$（$\ge 96\%$）**；
+    * 高段扩展 120 题 $\ge 90\%$（$\ge 108/120$）；**500 题全量 $\ge 475/500$（$\ge 95\%$）**；
+    * 零错误 `kRuleProven` 缺陷；输出 SGF 100% 通过规则重放校验；常规题 P50 $< 0.6\text{s}$、P95 $< 2.2\text{s}$；取消派发 $< 5\text{ms}$、停止确认 P95 $< 50\text{ms}$。
+
+---
+
+### 阶段 M-Soak：发布前 7×24h 稳定性门禁（`WP-5` 通过后执行，不计入核心 20~24 日开发工期）
+
+#### `T7.1`：执行 50,000 题 7×24h 连续批处理稳定性压测（Windows & Linux 生产环境）
+* **负责角色**：角色 B + 角色 A 监控 | **推进阶段**：P2
+* **前置依赖**：`T5.4`
+* **涉及文件**：
+  * `scripts/run_soak_50k.py`、`bench/reports/soak_50k_report.md`
+* **实现边界**：循环求解 50,000 题（混入正常收敛、超时与程序取消样本），连续采集进程资源。
+* **可执行验收标准**：
+  ```bash
+  python3 scripts/run_soak_50k.py --manifest bench/manifests/engine_manifest.windows.json --total 50000 --report bench/reports/soak_50k_report.md
+  ```
+  * 判据：零崩溃、零死锁；主进程常驻内存（Linux 测 RSS、**Windows 测 Private Working Set**）增长 $< 10\text{MB}$；Windows 同步监测 **Handle Count** 无持续爬升，结束时 `Get-Process katago -ErrorAction SilentlyContinue` 为空（零孤儿进程）。
+
+---
+
+### 阶段 WP-6（验证后置扩展）：人机交互 CLI 与离线静态 HTML 战报（`WP-5` 验收通过后实施）
+
+#### `T6.1`：实现 `tsumego-cli solve/batch`（单题 `.sgf`、目录递归批量、`--resume` 与跨平台优雅中断）
+* **负责角色**：角色 B | **推进阶段**：P1 + P2（Windows/Linux/macOS 三平台校验）
+* **前置依赖**：`T5.4`
+* **涉及文件**：
+  * `src/service/problem_loader.hpp`、`src/service/problem_loader.cpp`（`.sgf` 读取、`--strip-variations`/`--with-history`、`stem.meta.json` sidecar 优先级、GTP/SGF 坐标解析、目录归一化相对路径 `problem_id`）
+  * `src/service/tsumego_cli_main.cpp`（`CLI11` 子命令：`solve`、`batch`、兼容管道 `--stdin`）
+  * `src/service/ctrl_handler.hpp`、`src/service/ctrl_handler.cpp`（Linux/macOS `SIGINT/SIGTERM` + Windows `SetConsoleCtrlHandler` / SCM `SERVICE_CONTROL_STOP`）
+  * `tests/service/cli_human_batch_test.cpp`
+* **实现边界**：严格执行 `CLI 参数 > sidecar > SGF 属性 > TsumegoProblem 默认`；`--resume` 校验 `out_dir/run_meta.json` `manifest_sha256` 一致（不一致退出 `2`）；中断等待当前已完结题刷盘、排空回收 KataGo 后退出 `130`。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "CliHumanBatchTest" --output-on-failure
+  ```
+  * 判据：覆盖 GTP `C18` ≡ `cb`、Windows/POSIX 中文子目录归一化 `problem_id` 完全一致、`--resume` 错清单拒跑退出 `2`、跨平台中断退出 `130` 无孤儿进程。
+
+#### `T6.2`：接入 `ISolveProgressSink` 终端看板与 ROI ASCII/Unicode 解答卡输出
+* **负责角色**：角色 B | **推进阶段**：P1 + P2
+* **前置依赖**：`T6.1`
+* **涉及文件**：
+  * `src/service/terminal_presenter.hpp`、`src/service/terminal_presenter.cpp`（`stderr` 单题阶段刷新/批量 ETA 进度条、`stdout` ROI+2 路棋盘卡片、Windows `CP_UTF8`/VT 启用与 `--ascii` 自动退化）
+  * `tests/service/terminal_presenter_test.cpp`
+* **实现边界**：管道模式（非 TTY）绝不向 `stdout` 输出控制字符或进度条；卡片清晰并列主推荐 vs `goal_proving_move`（S4 不混淆）。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "TerminalPresenterTest" --output-on-failure
+  ./build/macos-debug/src/service/tsumego-cli solve tests/fixtures/s4_demo.sgf --ascii --format text
+  ```
+  * 判据：准确渲染 ASCII/Unicode 棋盘、`goal_proving_move` 独立展示且管道 `stdout` 保持纯净 JSONL。
+
+#### `T6.3`：完善 WP-6a 标准 SGF 视觉标记（`SQ/LB/TR/MA`）与批量目录导出（`summary.csv` / `run_meta.json`）
+* **负责角色**：角色 B | **推进阶段**：P1 + P2
+* **前置依赖**：`T6.1`
+* **涉及文件**：
+  * `src/service/batch_exporter.hpp`、`src/service/batch_exporter.cpp`
+  * `tests/service/batch_exporter_test.cpp`
+* **实现边界**：生成 `run_meta.json`、`summary.jsonl`、`summary.csv`（默认 UTF-8 无 BOM，支持 `--csv-bom`）、`traces.jsonl` 及 `sgf/<problem_id>.sgf`（Windows 规避非法文件名字符）；SGF `kRuleTerminated` 空推荐仅标 `SQ` 与根注释，零人工子泄漏。
+* **可执行验收标准**：
+  ```bash
+  ctest --preset macos-debug -R "BatchExporterTest" --output-on-failure
+  ```
+  * 判据：用 `SgfCodec` 往返解析所有导出 `.sgf`，验证着法全合法且无人工劫材/测试单官点；CSV `--csv-bom` 前 3 字节为 `EF BB BF`。
+
+#### `T6.4`：WP-6b 实现独立零后端静态交互 HTML 战报生成器（`tools/report_viewer/`）
+* **负责角色**：独立可并行（Python 3.10+） | **推进阶段**：P1 / P2 通用
+* **前置依赖**：`T6.3`
+* **涉及文件**：
+  * `tools/report_viewer/generate_report.py`、`tools/report_viewer/template.html`
+  * `tools/report_viewer/tests/test_generate_report.py`
+* **实现边界**：仅使用 Python 标准库，严格只读消费 `out_dir/` 生成零外网 CDN 依赖的单文件 `report.html`；内置批量过滤面板、SVG 交互打谱棋盘（正解/Top-3 反驳切换 + S1–S9 证据徽章 + `goal_proving_move` 独立标注）及基于 `TrajectoryRecord` 的阶段/三探针对比视图。
+* **可执行验收标准**：
+  ```bash
+  python3 -m unittest discover -s tools/report_viewer/tests -p "test_*.py"
+  python3 tools/report_viewer/generate_report.py --in-dir tests/fixtures/sample_out_dir --out tests/fixtures/sample_out_dir/report.html
+  ```
+  * 判据：生成单文件 `report.html` 不含外部 `http://`/`https://` 脚本或样式依赖；单测断言 S4、根盘已终局与未决题渲染字段全部准确。
+
+---
+
+## 四、 跨平台总门禁快速核对表
+
+| 检查项 | macOS Apple Silicon (P1) | Windows x64 (P2 生产/开发) | Linux x64 (P2 生产/开发) |
+| :--- | :--- | :--- | :--- |
+| 编译器 & Triplet | LLVM/GCC $\ge 12$ / `arm64-osx` | MSVC 2022 v143 (`/utf-8`) / `x64-windows` | GCC $\ge 12$ 或 Clang $\ge 15$ / `x64-linux` |
+| KataGo `v1.18.2` 后端 | Metal / Eigen | CUDA+cuDNN $\ge 9.8$ 预编译或 TRT 10 构建（开发退 OpenCL/Eigen） | TensorRT 10 / CUDA+cuDNN $\ge 9.8$ |
+| 进程与 I/O 专项 | `SIGINT/SIGTERM` + LF 管道 | Job Object (`KILL_ON_JOB_CLOSE`) + `CREATE_NO_WINDOW` + CRLF + `SetConsoleCtrlHandler` + `CP_UTF8` | `SIGINT/SIGTERM` + LF 管道 |
+| Manifest 与 Soak 口径 | `engine_manifest.macos.json` / L1 + 冒烟 | `engine_manifest.windows.json` / 标定 + 500 盲测 + **Private Working Set / Handle Count** + 零孤儿 `katago.exe` | `engine_manifest.linux.json` / 标定 + 500 盲测 + **RSS** |
