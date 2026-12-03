@@ -1,6 +1,6 @@
 # TsumegoCore-MVP 第一阶段研发任务分解清单（`task.md`）
 
-> **唯一来源声明**：本文件为 `TsumegoCore-MVP` 第一阶段（Phase 1 MVP）研发任务拆解、角色分工、前置依赖与可执行验收标准的唯一事实来源。系统架构、C++20 契约、定性分类、S1–S9 推荐规则及 L1/L2/L3 验收口径详见 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》（v1.12）](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md)；二期演进参考 [《围棋死活题精准求解方案》](./docs/围棋死活题精准求解方案by%20google%20carbon.md)。
+> **唯一来源声明**：本文件为 `TsumegoCore-MVP` 第一阶段（Phase 1 MVP）研发任务拆解、角色分工、前置依赖与可执行验收标准的唯一事实来源。系统架构、C++20 契约、定性分类、S1–S9 推荐规则及 L1/L2/L3 验收口径详见 [《围棋死活题智能求解系统（第一阶段 MVP）软件设计说明书》（v1.13）](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md)；二期演进参考 [《围棋死活题精准求解方案》](./docs/围棋死活题精准求解方案by%20google%20carbon.md)。
 
 ---
 
@@ -31,6 +31,7 @@ flowchart TD
     T0_3["T0.3 数据集/轨迹/Manifest Schema 与脚本 (B)"]
     T0_4["T0.4 同构互斥 200 调参集标注与冻结 (B)"]
     T0_5["T0.5 同构互斥 500 盲测集标注与冻结 (B)"]
+    T0_6["T0.6 三集合跨集同构去重 & SHA256SUMS 冻结门禁 (B)"]
 
     T1_1["T1.1 Coord/BoardState 与 chinese-ogs PSK (A)"]
     T1_2["T1.2 三类 HistoryOrigin 原盘重放与 Zobrist (A)"]
@@ -55,19 +56,22 @@ flowchart TD
     T5_1["T5.1 JSONL 评测批处理 CLI & RunManifest 校验 (B)"]
     T5_2["T5.2 WP-4/WP-5 两项专项对照 (A+B)"]
     T5_3["T5.3 200 题调参阈值标定与 Manifest 第二步冻结 (B+A)"]
-    T5_4["T5.4 500 题冻结盲测 & L3 Windows/Linux 延迟门禁 (B+A)"]
+    T5_4["T5.4 500 题冻结盲测 & L2/L3 Windows/Linux 门禁 (B+A)"]
+    T5_5["T5.5 Windows Release 打包 & 无开发工具链目标机验收 (B)"]
 
-    T7_1["T7.1 7x24h 50,000 题稳定性 Soak 压测 (B+A)"]
+    T7_1["T7.1 双平台 7x24h & 50,000 题双重门禁 Soak 压测 (B+A)"]
 
-    T6_1["T6.1 WP-6a 单题 solve & 目录 batch + 中断续跑 (B)"]
+    T6_1["T6.1 WP-6a 单题/批量、SGF三轴导入 & 原子续跑 (B)"]
     T6_2["T6.2 WP-6a ISolveProgressSink 看板 & ROI 解答卡 (B)"]
-    T6_3["T6.3 WP-6a 标注 SGF、summary.csv & run_meta (B)"]
+    T6_3["T6.3 WP-6a 标注 SGF、summary.csv & 产物恢复完整性 (B)"]
     T6_4["T6.4 WP-6b 离线单文件交互战报 report.html (独立)"]
 
     T0_1 --> T0_2
     T0_2 --> T0_3
     T0_3 --> T0_4
     T0_3 --> T0_5
+    T0_4 --> T0_6
+    T0_5 --> T0_6
     T0_2 --> T1_1
     T1_1 --> T1_2
     T1_1 --> T1_3
@@ -97,10 +101,13 @@ flowchart TD
     T0_4 --> T5_2
     T3_4 --> T5_2
     T5_1 --> T5_2
+    T0_6 --> T5_3
     T5_2 --> T5_3
-    T0_5 --> T5_4
+    T0_6 --> T5_4
     T5_3 --> T5_4
+    T5_4 --> T5_5
     T5_4 --> T7_1
+    T5_5 --> T7_1
     T5_4 --> T6_1
     T6_1 --> T6_2
     T6_1 --> T6_3
@@ -143,12 +150,12 @@ flowchart TD
   * `include/tsumego/v1/engine_client.hpp`（`KataGoOverrideSettings`、`KataGoQuery`、`MoveEvalInfo`、`KataGoResult`、`EngineErrorCode`、`EngineError`、`IKataGoClient`）
   * `include/tsumego/v1/solver_config.hpp`（`SolverConfig` 只读参数承载结构体）
   * `tests/contract_concepts_test.cpp`
-* **实现边界**：严格对照设计说明书 [F4 C++20 接口契约](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L195-L506)，保证 `SolveReport` 不泄露任何 KataGo DTO，且 `TsumegoSolverBackend` 同时约束两参及三参 `async_solve`。
+* **实现边界**：严格对照设计说明书 [F4 C++20 接口契约](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L195-L514)，保证 `SolveReport` 不泄露任何 KataGo DTO，且 `TsumegoSolverBackend` 同时约束两参及三参 `async_solve`；在 `problem_report.hpp` 中显式固化 `ISolveProgressSink` 生命周期契约（调用方负责在含 `Cancelling`/`Draining` 在内的整个 `async_solve` 协程期间保持 `*sink` 存活、返回后保证零回调、`SolveProgressEvent` 按值复制及取消前派发终态 `SolveStage::kCompleted`）。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "ContractConceptsTest" --output-on-failure
   ```
-  * 判据：`static_assert(TsumegoSolverBackend<MockSolver>)`、`ToStatusBit`/`kValidDefinedStatusMask` 编译期 `constexpr` 断言、以及 `MoveOrPass` 规范序（`(0,0) < ... < (18,18) < pass(361)`）全部通过。
+  * 判据：`static_assert(TsumegoSolverBackend<MockSolver>)`、`static_assert(std::is_copy_constructible_v<SolveProgressEvent>)`、`ToStatusBit`/`kValidDefinedStatusMask` 编译期 `constexpr` 断言、以及 `MoveOrPass` 规范序（`(0,0) < ... < (18,18) < pass(361)`）全部通过。
 
 ---
 
@@ -162,14 +169,16 @@ flowchart TD
   * `bench/schemas/trajectory_record.schema.json`
   * `bench/schemas/problem_jsonl.schema.json`
   * `bench/scripts/check_isomorphism_disjoint.py`（8 阶 D4 旋转翻转 + 黑白互换规范化查重）
-  * `bench/scripts/score_benchmark.py`（L2 评分指标计算器：全量通过率、已定性精确率、未决率、单候选证据分布、`all_candidates_evaluated` 占比、`root_optimality_confirmed` 占比、根终局数、已证理论最高档数及分段位统计）
-* **实现边界**：强校验单候选缺失字段留 `null`+原因而不填 `0`；严格检测 D4/黑白反转同构交集（跨调参/盲测集出现任意同构题即报错退出非零）。
+  * `bench/scripts/run_eval_batch.py`（跨平台二进制文件流驱动器：通过 `subprocess` 直接读写 `tsumego-eval` 的 `stdin`/`stdout` 并写 `summary.jsonl`/`traces.jsonl`，兼容 Windows PowerShell 与 Linux Bash，零 `<` 重定向依赖）
+  * `bench/scripts/score_benchmark.py`（L2 + L3 双门禁评分器：全量通过率、已定性精确率、未决率、单候选证据分布、`all_candidates_evaluated` 占比、`root_optimality_confirmed` 占比、根终局数、已证理论最高档数、分段位统计，以及 L3 P50/P95、取消派发/停止确认延迟校核；同时支持 `--enforce-l2-gates`、`--enforce-l3-gates` 与 `--selftest-gates`）
+* **实现边界**：强校验单候选缺失字段留 `null`+原因而不填 `0`；严格检测 D4/黑白反转同构交集（集内与跨集出现任意同构题即报错退出非零）；`score_benchmark.py` 任一开启的门禁不达标必须返回非 0 退出码。
 * **可执行验收标准**：
   ```bash
   python3 -m unittest discover -s bench/scripts/tests -p "test_*.py"
   python3 bench/scripts/check_isomorphism_disjoint.py --selftest
+  python3 bench/scripts/score_benchmark.py --selftest-gates
   ```
-  * 判据：同构故意碰撞样本返回非 0 退出码；合法样本校验通过并输出精确分母统计。
+  * 判据：同构故意碰撞样本返回非 0 退出码；`--selftest-gates` 验证“L2 达标但 L3 延迟超限”明确返回非 0 退出码。
 
 #### `T0.4`：建设并冻结 200 题调参集（含高难手筋召回子集）
 * **负责角色**：角色 B（角色 A 抽样复核棋理标签） | **推进阶段**：P1
@@ -177,25 +186,39 @@ flowchart TD
 * **涉及文件**：
   * `bench/datasets/tune_200.jsonl`、`bench/datasets/tune_200_catalog.json`（每题来源、可使用范围、段位、分类理由、`accepted_first_moves`、守方 `LifeStatus`、关键应手、先手/目差标签）
   * `bench/datasets/wp4_standalone_cases.jsonl`（独立于调参/盲测集的 WP-4 人工标注回归集）
-* **实现边界**：仅题源明确新起者标 `kSetupPosition`，严禁篡改 `kKoOnlyWithoutHistory` 为 `kSetupPosition`；争议题须记录两人独立解读裁决；仅含“劫活”的条目须交人工细分守方利弊后入库。
+* **实现边界**：仅题源明确新起者标 `kSetupPosition`，严禁篡改 `kKoOnlyWithoutHistory` 为 `kSetupPosition`；争议题须记录两人独立解读裁决；仅含“劫活”的条目须交人工细分守方利弊后入库；仅校验本任务交付文件集内同构无重复（不读取 `T0.5` 文件，确保与 `T0.5` 真并行）。
 * **可执行验收标准**：
   ```bash
-  python3 bench/scripts/validate_dataset.py --input bench/datasets/tune_200.jsonl --expected-count 200 --schema bench/schemas/problem_jsonl.schema.json
+  python3 bench/scripts/validate_dataset.py --input bench/datasets/tune_200.jsonl --expected-count 200 --schema bench/schemas/problem_jsonl.schema.json --check-intra-dedup
+  python3 bench/scripts/validate_dataset.py --input bench/datasets/wp4_standalone_cases.jsonl --schema bench/schemas/problem_jsonl.schema.json --check-intra-dedup
   ```
-  * 判据：总数精确为 200、无 `kUnknown` 答案、含明确高难手筋低先验子集。
+  * 判据：调参集总数精确为 200、无 `kUnknown` 答案、含明确高难手筋低先验子集，且两个交付文件集内 D4+黑白互换同构重复为 0。
 
-#### `T0.5`：建设并物理隔离冻结 500 题盲测集（380 核心 + 120 扩展）
+#### `T0.5`：建设并隔离 500 题盲测集（380 核心 + 120 扩展，与 `T0.4` 并行建设）
 * **负责角色**：角色 B（角色 A 仅核验标注规则合法性，不参与针对具体题型的调参） | **推进阶段**：P1
 * **前置依赖**：`T0.3`
 * **涉及文件**：
-  * `bench/datasets/blind_500.jsonl`、`bench/datasets/blind_500_catalog.json`、`bench/datasets/SHA256SUMS`
-* **实现边界**：380 核心集严格划分“基础死活与杀棋 200 题（活杀各半，含倒脱靴）+ 劫争双活 100 题 + 先手目数优选 80 题”，120 扩展为高段盲点手筋；记录各段位实际题数。
+  * `bench/datasets/blind_500.jsonl`、`bench/datasets/blind_500_catalog.json`
+* **实现边界**：380 核心集严格划分“基础死活与杀棋 200 题（活杀各半，含倒脱靴）+ 劫争双活 100 题 + 先手目数优选 80 题”，120 扩展为高段盲点手筋；记录各段位实际题数；本任务仅做本集 Schema 与集内去重（不依赖 `T0.4` 产出，跨三集全局去重与 `SHA256SUMS` 冻结由下游汇聚门禁 `T0.6` 执行）。
 * **可执行验收标准**：
   ```bash
-  python3 bench/scripts/validate_dataset.py --input bench/datasets/blind_500.jsonl --expected-count 500 --schema bench/schemas/problem_jsonl.schema.json
-  python3 bench/scripts/check_isomorphism_disjoint.py --tune bench/datasets/tune_200.jsonl --blind bench/datasets/blind_500.jsonl --extra bench/datasets/wp4_standalone_cases.jsonl
+  python3 bench/scripts/validate_dataset.py --input bench/datasets/blind_500.jsonl --expected-count 500 --schema bench/schemas/problem_jsonl.schema.json --check-intra-dedup --check-split 200,100,80,120
   ```
-  * 判据：三份数据集 D4+黑白互换同构交集严格为 0；分组计数量与 200/100/80/120 完全吻合。
+  * 判据：分组数量与 200/100/80/120 完全吻合，且集内 D4+黑白互换同构重复为 0。
+
+#### `T0.6`：三集合跨集同构去重检查与数据集 `SHA256SUMS` 冻结门禁
+* **负责角色**：角色 B | **推进阶段**：P1
+* **前置依赖**：`T0.4`, `T0.5`
+* **涉及文件**：
+  * `bench/datasets/SHA256SUMS`、`bench/reports/dataset_disjoint_audit.json`
+* **实现边界**：待 `T0.4` 与 `T0.5` 均完成后，统一校验 `tune_200.jsonl`、`blind_500.jsonl` 与 `wp4_standalone_cases.jsonl` 三者两两之间的 8 阶 D4 + 黑白互换同构交集严格为 `0`，并通过后再写入冻结哈希清单 `SHA256SUMS`；任一同构碰撞即拦截冻结并返回非 0。
+* **可执行验收标准**：
+  ```bash
+  python3 bench/scripts/check_isomorphism_disjoint.py --tune bench/datasets/tune_200.jsonl --blind bench/datasets/blind_500.jsonl --extra bench/datasets/wp4_standalone_cases.jsonl --report bench/reports/dataset_disjoint_audit.json
+  sha256sum bench/datasets/tune_200.jsonl bench/datasets/blind_500.jsonl bench/datasets/wp4_standalone_cases.jsonl > bench/datasets/SHA256SUMS
+  sha256sum -c bench/datasets/SHA256SUMS
+  ```
+  * 判据：三份数据集 D4+黑白互换同构跨集交集严格为 0，且 `SHA256SUMS` 自校验 100% 通过。
 
 ---
 
@@ -280,7 +303,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "OriginalBoardProofTest" --output-on-failure
   ```
-  * 判据：必须通过 L1 [原盘规则证明与反例](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L757-L761) 全部反例（含“区内 1 空点紧邻区外两眼活棋”、“原有无关活块不作证”、“根盘两眼已活直接 `kRuleTerminated`”）。
+  * 判据：必须通过 L1 [原盘规则证明与反例](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L776-L780) 全部反例（含“区内 1 空点紧邻区外两眼活棋”、“原有无关活块不作证”、“根盘两眼已活直接 `kRuleTerminated`”）。
 
 #### `T2.3`：实现四步自检三态劫材模板库（`KoThreatInjector`）与可选中性先手单官模块
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -405,7 +428,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "BudgetTrackerTest" --output-on-failure
   ```
-  * 判据：覆盖预算跨阶段借调阻断（`root+refill+tier2+fallback <= total`）、L1 [L786](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L786)“引擎漏报 B 和 `pass` 时必须留存 `unchecked_candidates`”。
+  * 判据：覆盖预算跨阶段借调阻断（`root+refill+tier2+fallback <= total`）、L1 [L805](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L805)“引擎漏报 B 和 `pass` 时必须留存 `unchecked_candidates`”。
 
 #### `T4.2`：实现三态并发探针编排、原盘独立复验免门禁与 `(候选 × 必需探针)` 补查门禁
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -421,7 +444,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "ProbeGateTest" --output-on-failure
   ```
-  * 判据：100% 通过 L1 [L759、L766–L768、L788](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L766-L768) 全部用例（1 visit 原盘证杀直通、缺第三探针/补查提前终止保持未决、中途 `kRulesOverridden` 丢弃污染估计）。
+  * 判据：100% 通过 L1 [L778、L785–L787、L807](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L785-L787) 全部用例（1 visit 原盘证杀直通、缺第三探针/补查提前终止保持未决、中途 `kRulesOverridden` 丢弃污染估计）。
 
 #### `T4.3`：实现 Tier-2 预算受控显式子树验证、Zobrist TT 缓存与严格证明短路取消
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -452,7 +475,7 @@ flowchart TD
   ```bash
   ctest --preset macos-debug -R "SekiAndMatrixTest" --output-on-failure
   ```
-  * 判据：100% 通过 L1 [双活三项用例 L762–L765](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L762-L765) 及 [v1.9 反例 L789、L791](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L789-L791)。
+  * 判据：100% 通过 L1 [双活三项用例 L781–L784](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L781-L784) 及 [v1.9 反例 L808、L810](./docs/围棋死活题智能求解系统（第一阶段%20MVP）软件设计说明书.md#L808-L810)。
 
 #### `T4.5`：实现 `LexicographicRanker`（完整 S1–S9 契约）、`TreeDistiller`、飞轮记录与 `KataGoFramedSolver`（含 `ISolveProgressSink`）
 * **负责角色**：角色 A | **推进阶段**：P1
@@ -465,12 +488,12 @@ flowchart TD
   * `tests/solver/progress_sink_test.cpp`
 * **实现边界**：
   * 严格实现 `StatusRank`（含 `kKill + kSekiOverKo`）、`goal_proving_move`、规则 1/2/3a/3b/3c、情况 A/B1/B2/C `root_optimality_confirmed` 真值表、固定坐标破平、`M` 区先验非人工点局部目差均值（保留严格/宽松单探针分到轨迹，同档目差整组缺值跳过规则）与 `StopReason` 确定性裁决优先级；
-  * 按要求预留 `ISolveProgressSink*`（在各阶段切换点触发只读事件，不暴露人工子且 `sink == nullptr` 与非空两路输出完全相同 `SolveReport`）。
+  * 按要求预留 `ISolveProgressSink*`（在各阶段切换点触发只读事件，不暴露人工子且 `sink == nullptr` 与非空两路输出完全相同 `SolveReport`）；取消排空结束在 `co_return SolveReport` 前派发终态 `SolveStage::kCompleted`，返回后保证零进一步回调。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "(RankerS1S9Test|ProgressSinkTest)" --output-on-failure
   ```
-  * 判据：**S1, S2a, S2b（短路+双返坐标破平）, S3, S4, S5a, S5b, S6, S7a, S7b, S8, S9 全部 12 组子场景**及回包交换顺序不变性、非法掩码、极性展示、WP-4 ROI 冲突样本、进度回调零干扰 100% 通过。
+  * 判据：**S1, S2a, S2b（短路+双返坐标破平）, S3, S4, S5a, S5b, S6, S7a, S7b, S8, S9 全部 12 组子场景**及回包交换顺序不变性、非法掩码、极性展示、WP-4 ROI 冲突样本全部通过；`ProgressSinkTest` 在确定性模拟时钟与固定回包下验证 `sink == nullptr` 与非空 `SolveReport` 等价、strand 外慢消费者（带 latest-wins 合并）不阻塞求解且终态 `kCompleted` 必达、取消排空时派发终态事件且 `async_solve` 返回后零回调（允许立即析构 `sink`）。
 
 ---
 
@@ -510,7 +533,7 @@ flowchart TD
 
 #### `T5.3`：在 200 题调参集上完成阈值标定与 Manifest 第二步冻结（Windows & Linux GPU）
 * **负责角色**：角色 B + 角色 A | **推进阶段**：P2（Windows x64 & Linux x64 各自标定并冻结）
-* **前置依赖**：`T5.2`
+* **前置依赖**：`T0.6`, `T5.2`
 * **涉及文件**：
   * `bench/manifests/engine_manifest.windows.json`（冻结完整阈值配置 + Manifest SHA-256）
   * `bench/manifests/engine_manifest.linux.json`（冻结完整阈值配置 + Manifest SHA-256）
@@ -522,84 +545,125 @@ flowchart TD
   ```
   * 判据：所有冻结项非空、无劫控制题与黑白互换无漂移、`manifest_sha256` 写入并自校验通过。
 
-#### `T5.4`：执行 500 题盲测总考与 L3 性能验收（Windows x64 & Linux x64 各自实测）
+#### `T5.4`：执行 500 题盲测总考与 L2/L3 联合门禁验收（Windows x64 & Linux x64 各自实测）
 * **负责角色**：角色 B + 角色 A | **推进阶段**：P2
-* **前置依赖**：`T0.5`, `T5.3`
+* **前置依赖**：`T0.6`, `T5.3`
 * **涉及文件**：
-  * `bench/reports/blind_500_windows_report.md`、`bench/reports/blind_500_linux_report.md`
+  * `bench/reports/blind_500_windows_<backend>_<manifest8>.md`、`bench/reports/blind_500_windows_<backend>_<manifest8>.json`
+  * `bench/reports/blind_500_linux_<backend>_<manifest8>.md`、`bench/reports/blind_500_linux_<backend>_<manifest8>.json`
   * `bench/datasets/phase2_hard_targets.jsonl`（失败/未决难例轨迹沉淀）
-* **实现边界**：在各自冻结 Manifest 下单次运行 `blind_500.jsonl`（TRT 后端先完成 engine cache 预热），按 L2/L3 门禁核算指标。
+* **实现边界**：在各自冻结 Manifest 下单次运行 `blind_500.jsonl`（TRT 后端先完成 engine cache 预热）；统一通过 `bench/scripts/run_eval_batch.py` 使用二进制文件流驱动 `tsumego-eval`（**Windows PowerShell 严禁使用 Bash `<` 输入重定向**）；按 OS、实际后端及 Manifest 前 8 位哈希区分留档报告，并同时强制 L2 准确率门禁与 L3 延迟门禁。
 * **可执行验收标准**：
+  ```powershell
+  # Windows PowerShell（严格无 `<` 重定向，使用二进制流脚本并按 OS/后端/Manifest 哈希留档）：
+  python bench/scripts/run_eval_batch.py --eval-bin .\build\windows-release\tsumego-eval.exe --manifest bench/manifests/engine_manifest.windows.json --input bench/datasets/blind_500.jsonl --out-summary bench/out/blind_windows_summary.jsonl --out-traces bench/out/blind_windows_traces.jsonl --out-meta bench/out/blind_windows_metrics.json
+  python bench/scripts/score_benchmark.py --os windows --manifest bench/manifests/engine_manifest.windows.json --summary bench/out/blind_windows_summary.jsonl --traces bench/out/blind_windows_traces.jsonl --metrics bench/out/blind_windows_metrics.json --catalog bench/datasets/blind_500_catalog.json --report-dir bench/reports --enforce-l2-gates --enforce-l3-gates
+  ```
   ```bash
-  ./build/windows-release/tsumego-eval --manifest bench/manifests/engine_manifest.windows.json --out-traces bench/out/blind_windows_traces.jsonl < bench/datasets/blind_500.jsonl > bench/out/blind_windows_summary.jsonl
-  python3 bench/scripts/score_benchmark.py --summary bench/out/blind_windows_summary.jsonl --traces bench/out/blind_windows_traces.jsonl --catalog bench/datasets/blind_500_catalog.json --enforce-l2-gates
+  # Linux Bash（独立实测 + 负向门禁自测）：
+  python3 bench/scripts/run_eval_batch.py --eval-bin ./build/linux-release/tsumego-eval --manifest bench/manifests/engine_manifest.linux.json --input bench/datasets/blind_500.jsonl --out-summary bench/out/blind_linux_summary.jsonl --out-traces bench/out/blind_linux_traces.jsonl --out-meta bench/out/blind_linux_metrics.json
+  python3 bench/scripts/score_benchmark.py --os linux --manifest bench/manifests/engine_manifest.linux.json --summary bench/out/blind_linux_summary.jsonl --traces bench/out/blind_linux_traces.jsonl --metrics bench/out/blind_linux_metrics.json --catalog bench/datasets/blind_500_catalog.json --report-dir bench/reports --enforce-l2-gates --enforce-l3-gates
+  python3 bench/scripts/score_benchmark.py --selftest-gates
   ```
   * 判据（全部独立成立）：
     * 基础死活 200 题 $\ge 98\%$（$\ge 196/200$）；劫争双活 100 题 $\ge 93\%$（$\ge 93/100$）；先手目数 80 题 $\ge 95\%$（$\ge 76/80$）；**380 核心总分 $\ge 365/380$（$\ge 96\%$）**；
     * 高段扩展 120 题 $\ge 90\%$（$\ge 108/120$）；**500 题全量 $\ge 475/500$（$\ge 95\%$）**；
-    * 零错误 `kRuleProven` 缺陷；输出 SGF 100% 通过规则重放校验；常规题 P50 $< 0.6\text{s}$、P95 $< 2.2\text{s}$；取消派发 $< 5\text{ms}$、停止确认 P95 $< 50\text{ms}$。
+    * 零错误 `kRuleProven` 缺陷；输出 SGF 100% 通过规则重放校验；常规题 P50 $< 0.6\text{s}$、P95 $< 2.2\text{s}$；取消派发 $< 5\text{ms}$、停止确认 P95 $< 50\text{ms}$；`--selftest-gates` 验证 L2 达标但 L3 超限必返回非 0 退出码。
+
+#### `T5.5`：Windows x64 Release 发布包构建与无开发工具链目标机部署验收
+* **负责角色**：角色 B | **推进阶段**：P2（Windows 首次生产验收前必过）
+* **前置依赖**：`T5.4`
+* **涉及文件**：
+  * `scripts/package_windows_release.ps1`、`scripts/smoke_windows_release.ps1`
+  * `dist/release_manifest.windows.json`（随包交付清单，记录选定后端、随包 DLL 及版本、先决系统运行库要求与全量 SHA-256）
+  * `tests/fixtures/smoke_known_answers.jsonl`、`bench/reports/windows_release_deploy_<backend>_<manifest8>.md`
+* **实现边界**：
+  * 明确选定生产后端（官方 `v1.18.2` CUDA+cuDNN $\ge 9.8$ 或自建 `v1.18.2` TensorRT 10），随发布压缩包交付 `tsumego-eval.exe`、`katago.exe`、随包依赖 DLL（不含本地开发机硬编码路径）、`engine_manifest.windows.json`、冻结 `kata1-b18c384nbt` 权重、`smoke_windows_release.ps1` 与 `release_manifest.windows.json`；
+  * 明确列出目标机系统先决条件（NVIDIA 驱动版本/CUDA 运行时、VC++ Redistributable）；并在**无 Visual Studio / MSVC / CMake / vcpkg 等任何开发工具链**的纯净 Windows x64 目标机（仅具备约定驱动与运行库）解压至**含中文与空格路径**（例如 `C:\部署 验收\Tsumego Core\`）运行。
+* **可执行验收标准**：
+  ```powershell
+  # 1) 构建机打包：
+  .\scripts\package_windows_release.ps1 -BuildDir .\build\windows-release -Manifest .\bench\manifests\engine_manifest.windows.json -OutZip .\dist\tsumego-win64-release.zip
+  # 2) 无开发工具链目标机（已装约定驱动/VC++运行库）解压至含中文空格目录后执行：
+  Expand-Archive .\tsumego-win64-release.zip -DestinationPath "C:\部署 验收\Tsumego Core" -Force
+  & "C:\部署 验收\Tsumego Core\scripts\smoke_windows_release.ps1" -PackageRoot "C:\部署 验收\Tsumego Core" -ReportOut "bench\reports\windows_release_deploy_report.md"
+  ```
+  * 判据：全量文件 SHA-256 自校验通过；零缺 DLL 报错；`smoke_known_answers.jsonl` 在含中文与空格目录下 100% 匹配预期答案与 `kRuleProven`/`kRuleTerminated` 字段；强杀主进程演练后本次启动的 `katago.exe` 子进程/Job 成员零残留。
 
 ---
 
 ### 阶段 M-Soak：发布前 7×24h 稳定性门禁（`WP-5` 通过后执行，不计入核心 20~24 日开发工期）
 
-#### `T7.1`：执行 50,000 题 7×24h 连续批处理稳定性压测（Windows & Linux 生产环境）
+#### `T7.1`：执行双平台 50,000 题 & 7×24h 双重门禁稳定性压测（Windows & Linux 生产环境独立实测）
 * **负责角色**：角色 B + 角色 A 监控 | **推进阶段**：P2
-* **前置依赖**：`T5.4`
+* **前置依赖**：`T5.4`, `T5.5`
 * **涉及文件**：
-  * `scripts/run_soak_50k.py`、`bench/reports/soak_50k_report.md`
-* **实现边界**：循环求解 50,000 题（混入正常收敛、超时与程序取消样本），连续采集进程资源。
+  * `scripts/run_soak_50k.py`
+  * `bench/reports/soak_50k_windows_<backend>_<manifest8>.json`、`bench/reports/soak_50k_windows_<backend>_<manifest8>.md`
+  * `bench/reports/soak_50k_linux_<backend>_<manifest8>.json`、`bench/reports/soak_50k_linux_<backend>_<manifest8>.md`
+* **实现边界**：
+  * Windows x64 与 Linux x64 分别独立启动，循环求解（混入正常收敛、超时与程序取消样本），**同时校验“连续运行时长 $\ge 168$ 小时（7×24h）”与“完成题数 $\ge 50{,}000$ 题”双重门禁**，缺一即判定未通过并退出非 0；
+  * 报告严格记录：观测起止 UTC 时间戳、连续实测时长、已完成题数、内存基线/峰值/终值及净增长（Linux 测 RSS、Windows 测 Private Working Set，增长须 $< 10\text{MB}$）、Windows **Handle Count** 趋势，以及**本压测进程派生的 `katago` 子进程 PID 与 Job Object 成员清单**（退出核验仅针对所派生子进程与 Job 成员，不靠全局扫描进程名误判）。
 * **可执行验收标准**：
-  ```bash
-  python3 scripts/run_soak_50k.py --manifest bench/manifests/engine_manifest.windows.json --total 50000 --report bench/reports/soak_50k_report.md
+  ```powershell
+  # Windows PowerShell 独立压测：
+  python scripts/run_soak_50k.py --os windows --manifest bench/manifests/engine_manifest.windows.json --eval-bin .\build\windows-release\tsumego-eval.exe --min-problems 50000 --min-duration-hours 168 --report-dir bench/reports
   ```
-  * 判据：零崩溃、零死锁；主进程常驻内存（Linux 测 RSS、**Windows 测 Private Working Set**）增长 $< 10\text{MB}$；Windows 同步监测 **Handle Count** 无持续爬升，结束时 `Get-Process katago -ErrorAction SilentlyContinue` 为空（零孤儿进程）。
+  ```bash
+  # Linux Bash 独立压测 + 双重门禁负向自测：
+  python3 scripts/run_soak_50k.py --os linux --manifest bench/manifests/engine_manifest.linux.json --eval-bin ./build/linux-release/tsumego-eval --min-problems 50000 --min-duration-hours 168 --report-dir bench/reports
+  python3 scripts/run_soak_50k.py --selftest-gates
+  ```
+  * 判据：Windows 与 Linux 均独立达成“实测时长 $\ge 168\text{h}$ 且完成 $\ge 50{,}000$ 题”、零崩溃死锁、内存增长 $< 10\text{MB}$、Windows Handle Count 无持续爬升且本次派生子进程全部干净退出；`--selftest-gates` 验证“完成 50,000 题但实测仅 1 小时（$< 168\text{h}$）”明确返回非 0 退出码。
 
 ---
 
 ### 阶段 WP-6（验证后置扩展）：人机交互 CLI 与离线静态 HTML 战报（`WP-5` 验收通过后实施）
 
-#### `T6.1`：实现 `tsumego-cli solve/batch`（单题 `.sgf`、目录递归批量、`--resume` 与跨平台优雅中断）
+#### `T6.1`：实现 `tsumego-cli solve/batch`（SGF 三轴正交导入、目录批量、最小原子续跑与优雅中断）
 * **负责角色**：角色 B | **推进阶段**：P1 + P2（Windows/Linux/macOS 三平台校验）
 * **前置依赖**：`T5.4`
 * **涉及文件**：
-  * `src/service/problem_loader.hpp`、`src/service/problem_loader.cpp`（`.sgf` 读取、`--strip-variations`/`--with-history`、`stem.meta.json` sidecar 优先级、GTP/SGF 坐标解析、目录归一化相对路径 `problem_id`）
-  * `src/service/tsumego_cli_main.cpp`（`CLI11` 子命令：`solve`、`batch`、兼容管道 `--stdin`）
+  * `src/service/problem_loader.hpp`、`src/service/problem_loader.cpp`（`.sgf` 解析、三轴正交 `--at-node` / `--history-origin auto|setup|game|ko-only` / `--strip-answers` 与来源歧义诊断、`stem.meta.json` sidecar 优先级、`input_sha256` 规范序列化计算、GTP/SGF 坐标解析、目录归一化相对路径 `problem_id`）
+  * `src/service/checkpoint_store.hpp`、`src/service/checkpoint_store.cpp`（`run_meta.json`、`summary.jsonl` 含 `input_sha256`、`traces.jsonl`、`checkpoint.jsonl` 原子提交账本、残缺尾行截断与未提交孤儿压缩恢复）
+  * `src/service/tsumego_cli_main.cpp`（`CLI11` 子命令：`solve`、`batch`、兼容管道 `--stdin`、`--resume`、`--recompute-changed`、`--strict-input`）
   * `src/service/ctrl_handler.hpp`、`src/service/ctrl_handler.cpp`（Linux/macOS `SIGINT/SIGTERM` + Windows `SetConsoleCtrlHandler` / SCM `SERVICE_CONTROL_STOP`）
   * `tests/service/cli_human_batch_test.cpp`
-* **实现边界**：严格执行 `CLI 参数 > sidecar > SGF 属性 > TsumegoProblem 默认`；`--resume` 校验 `out_dir/run_meta.json` `manifest_sha256` 一致（不一致退出 `2`）；中断等待当前已完结题刷盘、排空回收 KataGo 后退出 `130`。
+* **实现边界**：
+  * 严格执行 `CLI 参数 > sidecar > SGF 属性 > TsumegoProblem 默认`，来源歧义严禁静默丢弃历史；
+  * 实现核心批量最小落盘与恢复闭环（不依赖 `T6.3` 即可独立运行与验收 `--resume`）：写入 `summary.jsonl`/`traces.jsonl` 后最后刷盘 `checkpoint.jsonl`；`--resume` 校验 `run_meta.json` `manifest_sha256`、逐题核对 `input_sha256`（同名换题或仅改目标默认退出 `2`，传 `--recompute-changed` 时重算并去重压缩）、截断残缺尾行并重算未完成 `checkpoint.jsonl` 提交的孤儿题；中断等待当前已完结题刷盘、排空回收 KataGo 后退出 `130`。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "CliHumanBatchTest" --output-on-failure
   ```
-  * 判据：覆盖 GTP `C18` ≡ `cb`、Windows/POSIX 中文子目录归一化 `problem_id` 完全一致、`--resume` 错清单拒跑退出 `2`、跨平台中断退出 `130` 无孤儿进程。
+  * 判据：覆盖 ① 同终局异历史、主线同含前序手与答案、明确新起、`ko-only` 保守退回及来源歧义诊断拒收；② GTP `C18` ≡ `cb`、Windows/POSIX 中文子目录归一化 `problem_id` 一致；③ `--resume` 错 `manifest_sha256` 退 `2`、同名换题/仅改目标拒跑退 `2` 及 `--recompute-changed` 仅保留 1 条有效结果、写完 `summary.jsonl` 未写 `checkpoint.jsonl` 强停与残缺尾行恢复；④ 跨平台中断退出 `130` 无孤儿进程。
 
-#### `T6.2`：接入 `ISolveProgressSink` 终端看板与 ROI ASCII/Unicode 解答卡输出
+#### `T6.2`：接入 `ISolveProgressSink` strand 外终端看板与 ROI ASCII/Unicode 解答卡输出
 * **负责角色**：角色 B | **推进阶段**：P1 + P2
 * **前置依赖**：`T6.1`
 * **涉及文件**：
-  * `src/service/terminal_presenter.hpp`、`src/service/terminal_presenter.cpp`（`stderr` 单题阶段刷新/批量 ETA 进度条、`stdout` ROI+2 路棋盘卡片、Windows `CP_UTF8`/VT 启用与 `--ascii` 自动退化）
+  * `src/service/terminal_presenter.hpp`、`src/service/terminal_presenter.cpp`（strand 外按值复制事件 + 最新覆盖单槽位 latest-wins 合并、`stderr` 单题阶段刷新/批量 ETA 进度条、`stdout` ROI+2 路棋盘卡片、Windows `CP_UTF8`/VT 启用与 `--ascii` 自动退化）
   * `tests/service/terminal_presenter_test.cpp`
-* **实现边界**：管道模式（非 TTY）绝不向 `stdout` 输出控制字符或进度条；卡片清晰并列主推荐 vs `goal_proving_move`（S4 不混淆）。
+* **实现边界**：终端/TTY 写入严禁在求解 Asio strand 执行（慢终端下允许合并中间帧但终态 `SolveStage::kCompleted` 必达）；管道模式（非 TTY）绝不向 `stdout` 输出控制字符或进度条；卡片清晰并列主推荐 vs `goal_proving_move`（S4 不混淆）。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "TerminalPresenterTest" --output-on-failure
-  ./build/macos-debug/src/service/tsumego-cli solve tests/fixtures/s4_demo.sgf --ascii --format text
+  ./build/macos-debug/src/service/tsumego-cli solve tests/fixtures/s4_demo.sgf --history-origin setup --ascii --format text
   ```
-  * 判据：准确渲染 ASCII/Unicode 棋盘、`goal_proving_move` 独立展示且管道 `stdout` 保持纯净 JSONL。
+  * 判据：准确渲染 ASCII/Unicode 棋盘、`goal_proving_move` 独立展示、慢 `stderr` 消费不阻塞求解且终态进度必达、管道 `stdout` 保持纯净 JSONL。
 
-#### `T6.3`：完善 WP-6a 标准 SGF 视觉标记（`SQ/LB/TR/MA`）与批量目录导出（`summary.csv` / `run_meta.json`）
+#### `T6.3`：扩展 WP-6a 标准 SGF 视觉标记（`SQ/LB/TR/MA`）、`summary.csv` 与恢复后产物完整性验收
 * **负责角色**：角色 B | **推进阶段**：P1 + P2
 * **前置依赖**：`T6.1`
 * **涉及文件**：
   * `src/service/batch_exporter.hpp`、`src/service/batch_exporter.cpp`
   * `tests/service/batch_exporter_test.cpp`
-* **实现边界**：生成 `run_meta.json`、`summary.jsonl`、`summary.csv`（默认 UTF-8 无 BOM，支持 `--csv-bom`）、`traces.jsonl` 及 `sgf/<problem_id>.sgf`（Windows 规避非法文件名字符）；SGF `kRuleTerminated` 空推荐仅标 `SQ` 与根注释，零人工子泄漏。
+* **实现边界**：在 `T6.1` 最小续跑骨架上扩展人类可读导出——先经 `.tmp` 原子写入并 rename `sgf/<problem_id>.sgf`（含 `SQ/LB/TR/MA`，Windows 规避非法文件名字符；`kRuleTerminated` 空推荐仅标 `SQ` 与根注释，零人工子泄漏），并将该 `.sgf` 登记进 `T6.1` `checkpoint.jsonl` 的 `required_artifacts` 后再提交完成；另生成 `summary.csv`（默认 UTF-8 无 BOM，支持 `--csv-bom`）。
 * **可执行验收标准**：
   ```bash
   ctest --preset macos-debug -R "BatchExporterTest" --output-on-failure
   ```
-  * 判据：用 `SgfCodec` 往返解析所有导出 `.sgf`，验证着法全合法且无人工劫材/测试单官点；CSV `--csv-bom` 前 3 字节为 `EF BB BF`。
+  * 判据：用 `SgfCodec` 往返解析所有导出 `.sgf` 验证合法无人工子；CSV `--csv-bom` 前 3 字节为 `EF BB BF`；验证“写完 `summary.jsonl`/`traces.jsonl` 但未写完 `.sgf` 与 `checkpoint.jsonl` 时强停（及删除已提交 `.sgf`）”，`--resume` 必须正确重算补齐必需产物且所有 `summary.jsonl`/`summary.csv`/`traces.jsonl`/`checkpoint.jsonl` 中每题严格仅保留 1 条有效记录。
 
 #### `T6.4`：WP-6b 实现独立零后端静态交互 HTML 战报生成器（`tools/report_viewer/`）
 * **负责角色**：独立可并行（Python 3.10+） | **推进阶段**：P1 / P2 通用
@@ -623,5 +687,5 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 编译器 & Triplet | LLVM/GCC $\ge 12$ / `arm64-osx` | MSVC 2022 v143 (`/utf-8`) / `x64-windows` | GCC $\ge 12$ 或 Clang $\ge 15$ / `x64-linux` |
 | KataGo `v1.18.2` 后端 | Metal / Eigen | CUDA+cuDNN $\ge 9.8$ 预编译或 TRT 10 构建（开发退 OpenCL/Eigen） | TensorRT 10 / CUDA+cuDNN $\ge 9.8$ |
-| 进程与 I/O 专项 | `SIGINT/SIGTERM` + LF 管道 | Job Object (`KILL_ON_JOB_CLOSE`) + `CREATE_NO_WINDOW` + CRLF + `SetConsoleCtrlHandler` + `CP_UTF8` | `SIGINT/SIGTERM` + LF 管道 |
-| Manifest 与 Soak 口径 | `engine_manifest.macos.json` / L1 + 冒烟 | `engine_manifest.windows.json` / 标定 + 500 盲测 + **Private Working Set / Handle Count** + 零孤儿 `katago.exe` | `engine_manifest.linux.json` / 标定 + 500 盲测 + **RSS** |
+| 进程与 I/O 专项 | `SIGINT/SIGTERM` + LF 管道 | Job Object (`KILL_ON_JOB_CLOSE`) + `CREATE_NO_WINDOW` + CRLF + `SetConsoleCtrlHandler` + `CP_UTF8` + PowerShell 无 `<` 二进制流脚本 | `SIGINT/SIGTERM` + LF 管道 |
+| Manifest、部署与 Soak 口径 | `engine_manifest.macos.json` / L1 + 冒烟 | `engine_manifest.windows.json` / 标定 + 500 盲测（L2+L3） + **无开发工具链中文空格路径包冒烟 (`T5.5`)** + **168h & 50,000 题双门禁** + **Private Working Set / Handle Count** + 派生子进程零残留 | `engine_manifest.linux.json` / 标定 + 500 盲测（L2+L3） + **168h & 50,000 题双门禁** + **RSS** + 派生子进程零残留 |
