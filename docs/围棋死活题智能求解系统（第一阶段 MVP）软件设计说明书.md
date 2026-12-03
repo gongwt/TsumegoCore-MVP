@@ -1,9 +1,9 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | v1.10 设计评审修订稿（2026-12-02）。继承 v1.9 求解与验收契约，明确“核心解题验证优先、人机交互预留接口后置实现”路线：预留只读进度回调契约 `ISolveProgressSink`，并补充验证后置的单题/目录批量 CLI、标注 SGF、结构化输出目录及独立静态 `report.html` 展示规划（WP-6）。运行结果待实现验证。 |
+| **文档版本** | v1.11 设计评审修订稿（2026-12-02）。在 v1.10 基础上补齐 **Windows x64 开发与生产部署**全链路规范：覆盖 MSVC 2022/UTF-8 工具链、KataGo `v1.18.2` Windows GPU 后端与运行时 Manifest、`Boost.Process v2` 管道/Job Object 防孤儿进程、跨平台 CRLF/路径/优雅中断（`SetConsoleCtrlHandler`）及 Windows 稳定性监测指标（Private Working Set / Handle Count）。运行结果待实现验证。 |
 | **文档权责** | **第一阶段（Phase 1 MVP）唯一工程实施依据**；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
-| **开发语言与标准** | **C++20**（GCC $\ge 12$ / Clang $\ge 15$ / MSVC $\ge 19.34$；macOS 本地开发须校验 `<stop_token>`/`std::jthread` 工具链支持） |
+| **开发语言与标准** | **C++20**（Linux GCC $\ge 12$ / Clang $\ge 15$、Windows MSVC $\ge 19.34$ [VS 2022 v143 + `/utf-8` `/Zc:__cplusplus` `/permissive-`]、macOS Homebrew LLVM/GCC $\ge 12$，均须校验 `<stop_token>`/`std::jthread`） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
 | **设计目标** | 双人并行 4~5 周（20~24 个工作日，单人 24~29 个工作日，不含发布前 7×24h 稳定性压测）交付高可靠死活求解核心库与批处理 CLI；按题型分组的核心盲测集（380 题）准确率 $\ge 96\%$（全量 500 题 $\ge 95\%$）；提供供二期替换后端的 C++20 Concept |
 
@@ -32,18 +32,21 @@
   * **`Concepts` & `std::span` & C++20 错误返回封装**：编译期约束 Solver 领域契约，使用轻量 C++20 兼容结果封装 `Expected<T, E>`（如 `tl::expected` 或内部轻量实现，不依赖 C++23 `std::expected`）表达构框失败等显式错误码。
   * **`std::jthread` & `std::stop_token` / `std::stop_callback`**：管理引擎守护线程生命周期，支持协作式短路取消，并在适配器内部自动桥接 KataGo `terminate` 指令。
   * **`<bit>` 标准库**：加速棋盘掩码运算（`std::popcount`, `std::countr_zero`）。
-  * **macOS 与 Linux 工具链兼容**：Apple Silicon macOS 本地开发若默认 Apple Clang 对 `std::jthread`/`std::stop_token` 支持不完整，需在 CMake 中强制检出或切换 Homebrew LLVM/GCC $\ge 12$。
+  * **Linux / Windows / macOS 三平台工具链兼容**：
+    * **Windows x64（开发与生产部署）**：Visual Studio 2022（`MSVC >= 19.34` / Toolset `v143`），CMake 强制注入 `/utf-8`（统一源码与执行字符集为 UTF-8）、`/Zc:__cplusplus`、`/permissive-`、`NOMINMAX` 与 `WIN32_LEAN_AND_MEAN`；文件 I/O 统一经 `std::filesystem::path`（UTF-8 / Wide API 转换或应用程序 UTF-8 Manifest ActiveCodePage），确保含中文路径与题名在非 UTF-8 系统代码页下不乱码、不失配；
+    * **Linux x64（开发与生产部署）**：GCC $\ge 12$ 或 Clang $\ge 15$；
+    * **macOS Apple Silicon（本地开发）**：若默认 Apple Clang 对 `std::jthread`/`std::stop_token` 支持不完整，需在 CMake 中强制检出或切换 Homebrew LLVM/GCC $\ge 12$。
 * **核心依赖组件**：
-  * **构建工具**：CMake ($\ge 3.25$) + Ninja + vcpkg。
+  * **构建工具**：CMake ($\ge 3.25$) + Ninja + vcpkg（明确维护 `x64-windows`、`x64-linux`、`arm64-osx` 三类 triplet 锁定基线）。
   * **JSON 处理**：`simdjson`（每条读协程复用单实例 `simdjson::ondemand::parser` 与带 `SIMDJSON_PADDING` 的缓冲区）+ `nlohmann/json`（构造请求）。
-  * **异步 I/O 与子进程管道**：`Boost.Asio` + **`Boost.Process v2`**（使用 `boost::process::v2::process` 搭配 `asio::readable_pipe` / `asio::writable_pipe`，避免 Boost 1.86+ 弃用的 `process::v1::async_pipe`）。
+  * **异步 I/O 与子进程管道**：`Boost.Asio` + **`Boost.Process v2`**（使用 `boost::process::v2::process` 搭配 `asio::readable_pipe` / `asio::writable_pipe`，避免 Boost 1.86+ 弃用的 `process::v1::async_pipe`）；**Windows 专项要求**：管道按二进制帧读写并兼容 `\r\n`（CRLF）行尾，子进程启动附加 `CREATE_NO_WINDOW` 避免弹窗，且通过 **Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）** 绑定 `katago.exe` 子进程树，防止主进程异常退出后残留孤儿进程占用显存。
 * **底层推理引擎、唯一权重与规则基线冻结**：
   * 锁定 [KataGo v1.18.2](https://github.com/lightvector/KataGo/releases/tag/v1.18.2) 的分析协议。v1.18.0 对日式地域计分的修复依赖网络训练，使用旧 b18 权重与中国数子规则的一期不计该收益。[上游修复说明](https://github.com/lightvector/KataGo/releases/tag/v1.18.0)
   * **协议边界说明**：由于上游 `focusMoves` 截至 `v1.18.2` 尚未合入正式发布（仅存在于未发布 `master` 分支 `efb7450b` 起），**Phase 1 严禁向 `v1.18.2` 二进制发送 `focusMoves` 字段**；启发式急所提权改由 C++ 控制器在统一预算内通过增量显式子查询（保留历史后追加 m）实现。
   * **唯一权重与配置 Manifest 两步冻结**：
     * **一期唯一验收权重选型**：锁定 **`b18c384nbt` 卷积网络**（延续既有 RTX 4070 / TensorRT FP16 延迟目标所基于的模型家族，使归属度阈值、准确率与端到端延迟统一对齐至同一套配置）；
-    * **第一步（WP-3 前冻结具体权重文件与后端）**：推荐选用官方训练库（[KataGo 官方权重清单](https://katagotraining.org/networks/)）中的 **`kata1-b18c384nbt-s9996604416-d4316597426`**；在 `engine_manifest.json` 中显式记录**完整文件名、下载来源、实际 `.bin.gz` 文件的 SHA-256 校验和，以及 TensorRT 具体版本**；Linux 生产验收（`KataGo v1.18.2` + **TensorRT 10** FP16，备选 CUDA + cuDNN $\ge 9.8$）与 macOS Apple Silicon 本地联调（`KataGo v1.18.2` + **Metal**，回退 Eigen）共用同一份冻结权重与分析配置；
-    * Linux TensorRT 与 macOS Metal 计划从同一 v1.18.2 标签构建，WP-3 记录实际源码提交、构建选项、依赖版本与二进制 SHA-256。v1.18.2 的 TensorRT 预编译包指引指向 v1.18.1，后者不能登记成 v1.18.2。Linux CUDA+cuDNN 备选单独登记与测量。
+    * **第一步（WP-3 前冻结具体权重文件与多平台后端）**：推荐选用官方训练库（[KataGo 官方权重清单](https://katagotraining.org/networks/)）中的 **`kata1-b18c384nbt-s9996604416-d4316597426`**；在各目标平台的独立 `engine_manifest.json` 中显式记录**完整文件名、下载来源、实际 `.bin.gz` 文件的 SHA-256 校验和，以及对应后端精确版本（TensorRT / CUDA+cuDNN / Metal / OpenCL 与 Windows 随附运行时 DLL 版本）**；**Linux x64 与 Windows x64 生产部署**（`KataGo v1.18.2` + **TensorRT 10** FP16，或官方 `v1.18.2` **CUDA + cuDNN $\ge 9.8$**；Windows 无 N 卡开发机可回退 OpenCL/Eigen）与 **macOS Apple Silicon 本地联调**（`KataGo v1.18.2` + **Metal**，回退 Eigen）共用同一份冻结权重与分析配置；
+    * Linux TensorRT、Windows TensorRT 与 macOS Metal（及 Windows OpenCL/Eigen）均计划从同一 `v1.18.2` 标签源码构建；`v1.18.2` 官方发布直接提供 **Linux x64 与 Windows x64 的 CUDA + cuDNN $\ge 9.8$ 预编译包**（如 `katago-v1.18.2-cuda12.8-cudnn9.8.0-windows-x64.zip`），但 `v1.18.2` 的 TensorRT 预编译指引指向 `v1.18.1`，后者**绝不得**登记为 `v1.18.2`。WP-3 按平台分别记录实际源码提交或预编译包来源、构建选项、运行时依赖版本与可执行文件（ELF / `.exe`）SHA-256，并在各自生产平台独立实测性能（不把 Linux 实测值直接外推为 Windows 值）。
     * **第二步（500 题盲测前冻结判定阈值）**：文中 `0.65 / 0.60 / 0.35` 等归属度阈值与候选最低访问数（`min_candidate_visits`）仅作为**初始值**，须在 200 题调参集上基于已冻结的 `b18c384nbt` 权重完成校准，并将最终阈值参数与权重 SHA-256 写入同一份 `engine_manifest.json` 后，方可用于 500 题盲测及延迟验收；
     * **后续同条件对照说明（[上游 b10 每访问棋力说明](https://github.com/lightvector/KataGo/releases/tag/v1.17.1)）**：`b10c384` Transformer 留作后续同条件对照实验（不把“TensorRT 10.16 以上才划算”设为硬门槛——按 KataGo `v1.18.2` 发布说明，TensorRT 在传统卷积网络上可能更快，而 Transformer 在部分 GPU 上使用 CUDA + cuDNN 更快；未来是否切换权重须在相同题集与墙钟预算下，以首手与定性联合准确率、未决率及 P95 延迟实测结果为准）；
     * **规则与视角强约束**：`reportAnalysisWinratesAs = BLACK`，全链路规则统一锁定 **`rules: "chinese-ogs"`**（中国数子 `SCORING_AREA` + 位置全局同形禁着 `KO_POSITIONAL` + `TAX_NONE` + `multiStoneSuicideLegal = false`），彻底消除 KataGo `"chinese"`（实为 `KO_SIMPLE`）与本地 Superko 状态机的合法着分歧。
@@ -555,7 +558,7 @@ public:
 
 ### CLI、配置与轨迹交换格式（一期）
 
-批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；省略可选参数时取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
+批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果（输入同时兼容 LF `\n` 与 Windows CRLF `\r\n` 行尾，输出固定采用 UTF-8 + LF `\n`；Windows 下 `stdin`/`stdout` 使用二进制模式或显式剥离 `\r`，避免文本模式破坏跨平台管道）。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；省略可选参数时取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
 
 输入示例：19 路左上角黑块围出 bb、db 两个独立单点眼，目标为 cb，黑行。
 
@@ -571,7 +574,7 @@ public:
 
 | 格式 | 必填字段与冻结时点 |
 | --- | --- |
-| engine_manifest.json · WP-3 | schema_version（整数），engine（标签、源码提交、来源或构建选项、二进制 SHA-256），model（完整文件名、来源、文件 SHA-256），platform（OS、硬件、后端及精确版本、精度、编译器与 Boost 版本），analysis_config（规则、BLACK 视角、并行度、最大在途、队列上限）。每种平台对应实际产物。 |
+| engine_manifest.json · WP-3 | schema_version（整数），engine（标签、源码提交或预编译包来源、构建选项、可执行文件 ELF/`.exe` SHA-256），model（完整文件名、来源、文件 SHA-256），platform（OS 与架构 [Linux/Windows/macOS]、硬件、GPU 驱动/后端及精确版本、精度、编译器 [GCC/Clang/MSVC]、Boost 及 Windows 随附 CUDA/cuDNN/TensorRT/MSVC 运行时 DLL 版本），analysis_config（规则、BLACK 视角、并行度、最大在途、队列上限、TensorRT engine cache 路径）。每种平台对应实际产物。 |
 | engine_manifest.json · 盲测前 | 冻结模板与配置版本、ROI 上限与边界、先手单官开关、α、稳定性与定性阈值、min_candidate_visits、max_visits、untilDepth、噪声和拓宽参数、tier2_max_plies、ROI 目差聚合方法及探针排序冲突策略、各阶段及总查询预算和墙钟。计算完整清单的 SHA-256。 |
 | TrajectoryRecord · 每题一条 JSONL | schema_version、problem_id、manifest_sha256、目标区／目标串、极性、语义、模式和可接受集合，报告中各枚举与布尔字段，合法根着枚举是否完成、全集大小、候选及未查原因。完整候选记录包含原盘坐标、状态、证据及规则见证或探针 ID、各探针 visits、先手／局部目差（可空）、PV。每手另存 `roi_score_strict_solver`、`roi_score_lenient_solver`（数值或 null，单位为目，使用 F5 同一掩码与解题方视角，均为取平均前的单探针值）。缺值保留原因，不以零填补。 |
 | 轨迹中的诊断信息 | 每笔查询的阶段、历史路径、探针及其参考态、实际贴目、耗时、完成或取消原因；劫争附首提方、先找劫材方、缓气额外手数（可空）及交换损益。Tier-2 每条结束的分支记录 `reached_plies`（非负整数，从候选子盘计 0，每追加一手加 1）与 `branch_stop_reason`（定型、反驳、达到深度、查询额度耗尽、墙钟超时、取消或引擎错误，按实际触发事件记录）。整题另存各阶段用量、stop_reason、构框错误（可空）和可重放 SGF。历史缺失时记录实际假设。 |
@@ -591,22 +594,22 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      * **可选 sidecar 与参数优先级**：支持同目录同名 `<stem>.meta.json` 补充 `target_zone`/`acceptable_statuses`/`survival_semantics` 等结构化字段；生效优先级固定为 **`CLI 显式参数 > sidecar 元数据 > SGF 内属性 > TsumegoProblem 默认值`**（显式输入与棋盘规则/尺寸冲突时仍按 `kInvalidProblemConfig` 返回）。
      * **歧义交互引导**：单题触发 `kAmbiguousGoal` 时，终端输出带 `A–T / 1–19` 坐标的局部棋盘与候选连通块列表，提示用户追加 `--target <coord>` 重跑。
    * **目录批量模式（`tsumego-cli batch <dir-or-file>`）**：
-     * 支持指定单文件 `.jsonl`、多题合集 `.sgf` 或题库目录（`[--recursive] [--glob "*.sgf"] [--jobs N] [--resume] [--out-dir ./out]`）；目录模式按规范 POSIX 相对路径字典序确定性扫描，以去扩展名的相对路径作为默认 `problem_id`（多题合集 `.sgf` 追加 `#001` 序号防冲突）。
+     * 支持指定单文件 `.jsonl`、多题合集 `.sgf` 或题库目录（`[--recursive] [--glob "*.sgf"] [--jobs N] [--resume] [--out-dir ./out]`）；目录模式在 Linux/Windows/macOS 上**统一将相对路径分隔符归一化为正斜杠 `/`**（`lexically_normal().generic_string()`）并按 UTF-8 字节字典序确定性扫描，以去扩展名的归一化相对路径作为默认 `problem_id`（多题合集 `.sgf` 追加 `#001` 序号防冲突），保证跨平台 `problem_id` 与 `--resume` 完全一致；Windows 导出 `sgf/` 时同步规避非法文件名字符（`<>:"|?*`）与保留设备名。
      * **引擎池复用、容错与断点续跑**：整批共享同一 KataGo 守护池，通过 `--jobs` 与 `engine_manifest.json` 的 `max_in_flight` 控流；单题失败（构框不支持、历史不完整、非法盘面等）记录对应 `stop_reason` 并继续下一题；启用 `--resume` 时先校验 `out_dir/run_meta.json` 的 `manifest_sha256` 与当前配置一致（不一致则拒绝混跑并退出 `2`），再跳过 `summary.jsonl` 中已有 `problem_id` 续跑并逐条刷盘。
-     * **优雅中断与退出码**：捕获 `SIGINT/SIGTERM` 后调用 `std::stop_source::request_stop()`，等待已完成题落盘并按难点 4 排空回收 KataGo 子进程后以退出码 `130` 退出；其余退出码与上文完全一致（`0` 整批完成、`2` 调用/配置/续跑清单错误、`1` 引擎或 I/O 故障）。
+     * **跨平台优雅中断与退出码**：Linux/macOS 捕获 `SIGINT/SIGTERM`、**Windows 注册 `SetConsoleCtrlHandler`（覆盖 `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT`，配合 `asio::signal_set`；作为 Windows 服务部署时同步桥接 SCM `SERVICE_CONTROL_STOP`）**，统一调用 `std::stop_source::request_stop()`，等待已完成题落盘并按难点 4 排空回收 KataGo 子进程后以退出码 `130` 退出；其余退出码与上文完全一致（`0` 整批完成、`2` 调用/配置/续跑清单错误、`1` 引擎或 I/O 故障）。
 2. **解题过程实时展示（WP-4 预留 `ISolveProgressSink`，WP-6a 接入终端看板）**：
    * 求解器在各阶段切换点通过可选 `ISolveProgressSink::on_progress` 抛出只读 `SolveProgressEvent`；`stdout` 为管道/重定向时保持纯净 JSONL，所有实时进度一律输出至 `stderr`：
      * **单题终端视图**：实时刷新当前阶段（原盘规则→构框→三探针→补查→Tier-2→回退）、已用查询 `used/total`、耗时与暂定领跑手（显式区分 `[规则已证明]` / `[引擎估计]`）；
      * **批量终端进度条**：实时显示完成比、速率（题/秒）、预计剩余时间（ETA）及三类证据计数（`规则已证 / 引擎估计 / 未决`）。
 3. **解题结果多形态展示（WP-6a 终端 + 标注 SGF + 结构化目录；WP-6b 独立静态 HTML）**：
-   * **终端人类可读解答卡（`--format text|json`，单题 TTY 默认 `text`）**：裁剪渲染 ROI+2 路 ASCII/Unicode 棋盘（标出目标块与 `1/2/3` 推荐位），分列主推荐着法（GTP 坐标 + 解题方视角标签 + 先手/目差 + 证据徽章）、`goal_proving_move`（直观区分 S4 中“推荐高目数 B、证明归属 A”）、`root_optimality_confirmed` 状态说明、主变化着序及预算耗时。
+   * **终端人类可读解答卡（`--format text|json`，单题 TTY 默认 `text`）**：裁剪渲染 ROI+2 路 ASCII/Unicode 棋盘（Windows 控制台自动尝试开启 `CP_UTF8` 与 Virtual Terminal Processing，旧控制台或指定 `--ascii` 时自动退化为纯 ASCII 棋盘，标出目标块与 `1/2/3` 推荐位），分列主推荐着法（GTP 坐标 + 解题方视角标签 + 先手/目差 + 证据徽章）、`goal_proving_move`（直观区分 S4 中“推荐高目数 B、证明归属 A”）、`root_optimality_confirmed` 状态说明、主变化着序及预算耗时。
    * **标准 SGF 视觉标记规范（兼容 Sabaki / Lizzie / GoGui）**：在既有 FF[4] SGF（`AB/AW/PL/B/W/C`）基础上补充标准图形属性：`SQ` 标原目标块/目标区、`LB[A:1][B:2]` 标候选排名、`TR` 标 `goal_proving_move`、`MA` 标 Top-3 诱错败着；根盘已终局（`kRuleTerminated` 且 `best_moves` 为空）仅标 `SQ` 与根注释，不生成分支或伪造 `pass`；人工劫材与先手测试单官仍严格隔离在独立探针轨迹中。
    * **标准化批量输出目录（WP-6a）**：
      ```text
      out_dir/
      ├── run_meta.json          # manifest_sha256、CLI 参数、起止时间与汇总计数（兼作 --resume 校验基准）
      ├── summary.jsonl          # 机器可读全量摘要（与上文 v1.9 JSONL 格式 100% 一致）
-     ├── summary.csv            # UTF-8 表格汇总（题号、极性、状态、证据级、首手与证明着 GTP 坐标、最优标志、耗时、stop_reason）
+     ├── summary.csv            # UTF-8 表格汇总（默认无 BOM，可选 `--csv-bom` 兼容 Windows Excel 直接双击打开）
      ├── traces.jsonl           # 完整 TrajectoryRecord 诊断轨迹
      ├── sgf/<problem_id>.sgf   # 每题独立带标注教学变化图（保留目录层级）
      └── report.html            # （WP-6b 可选生成）离线单文件交互式棋盘战报
@@ -640,7 +643,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 * **攻关方案**：
   1. 每客户端用单线程 executor 或 strand 串行管理请求表与 FIFO 写队列，同时最多一个 async_write。请求标识含进程代次，重启隔离旧回包。池大小、最大在途数与排队上限入 manifest，队满时背压，排队时间计入墙钟。
   2. stop_callback 只投递取消。请求依次进入 Running、Cancelling、Draining、Closed，正常完成可从 Running 直接关闭。按原 (id, turnNumber) 的 isDuringSearch=false 收尾，包括 noResults=true；terminate 命令回显只记录收悉。每个请求仅完成一次，忽略已关闭请求的迟到包。写失败、子进程退出或取消超时，回收该代未完成请求并记录引擎错误。收到 rules 替换警告即作废该查询并排空回包，终止该题的引擎路径，以 kEngineError 附上实际规则与请求 ID；已独立取得的原盘规则见证仍保留。[v1.18.2 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md#terminate)
-  3. **Manifest 校验与看门狗**：启动时校验冻结的 `b18c384nbt` 权重 SHA-256 与 KataGo `v1.18.2` 版本号，定期空闲发送 `clear_cache`，异常热重启；兼容 **Linux TensorRT 10** 与 **macOS Metal** 双后端。
+  3. **Manifest 校验、Windows 进程托管与看门狗**：启动时校验冻结的 `b18c384nbt` 权重 SHA-256 与 KataGo `v1.18.2` 版本号，定期空闲发送 `clear_cache`，异常热重启；兼容 **Linux（TensorRT 10 / CUDA+cuDNN）、Windows（TensorRT 10 / CUDA+cuDNN，开发回退 OpenCL/Eigen）与 macOS（Metal / Eigen）** 三平台后端。**Windows 部署专项要求**：① 通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管 `katago.exe` 防止异常退出留下孤儿显存占用，并以 `CREATE_NO_WINDOW` 禁止子进程弹窗；② TensorRT 后端启动阶段须先完成 engine cache 预热后再放行线上/批处理计时流量，避免 Windows 首次编译 TRT 缓存触发 5 秒单题超时；③ 管道拆帧器兼容 `\r\n`（CRLF）。
 
 ---
 
@@ -661,10 +664,10 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 | **WP-0** | **双拆分基准题库与数据飞轮 Schema** (`bench/datasets/`) | 按题型分组、同构去重建设**调参集（200 题）**与**冻结盲测集（500 题 = 380 核心 + 120 扩展）**，冻结每题分组理由/段位/出处、`accepted_first_moves`、极性、生存语义、历史起点与落盘 Schema | 无（与 WP-1 并行） | 工程师 B | 同构互斥的调参/盲测集、各段位题数分布表、评测口径冻结文档 | 4~5 天 |
 | **WP-1** | **基础棋盘与 SGF 组件** (`common/`) | `chinese-ogs`（`AREA + KO_POSITIONAL`）$19\times 19$ 盘面状态机、三类 `HistoryOrigin` 与 `pre_moves` 原盘重放核验、带历史键的 Zobrist 哈希、零拷贝 SGF 解析与导出 | 无 | 工程师 A | `BoardState`、`SgfCodec` 及可重放历史/仅劫点未决用例 100% 通过 | 2~3 天 |
 | **WP-2** | **拓扑分析与边界可验证死活框** (`topology/` & `framing/`) | 目标块与 `kAuto` 极性解析（歧义返回 `kAmbiguousGoal`）、原盘 Benson 与 `kKeepOriginalChain` 静态判死、三项构框不变量（含加框盘重放）、**逐探针独立动态 Komi**、四步自检+参考态大劫材库、先手单官 | WP-1 | 工程师 A | 通过三项不变量与四步劫材自检；黑白互换贴目与非劫控制题无漂移；四类构框反例与“区内一手接回区外活棋”100% 达标 | 6~7 天 |
-| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 构建并冒烟验证 Linux TensorRT 与 macOS Metal 二进制，启动前完成第一步冻结：记录具体 `b18c384nbt` 权重完整文件名（如 `kata1-b18c384nbt-s9996604416-d4316597426`）、下载来源、`.bin.gz` SHA-256 与 TensorRT 精确版本至 `engine_manifest.json`；`Boost.Process v2` + `Asio` 守护池、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + 冻结权重集成测试通过双边限制/`pass`/贴目边界；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
+| **WP-3** | **KataGo `v1.18.2` 异步管道适配器** (`engine/`) | 构建或核验 **Linux x64、Windows x64（CUDA+cuDNN 预编译或 TensorRT 源码构建）与 macOS Metal** 二进制，启动前完成第一步冻结：按平台分别记录冻结 `b18c384nbt` 权重完整文件名（如 `kata1-b18c384nbt-s9996604416-d4316597426`）、下载来源、`.bin.gz` SHA-256、可执行文件 SHA-256 与后端/运行时 DLL 精确版本至 `engine_manifest.json`；`Boost.Process v2` + `Asio` 守护池（含 Windows Job Object 托管、CRLF 兼容与 TRT cache 预热）、`v1.18.2` 协议序列化、`simdjson` 复用、`BLACK` 视角归一化、`stop_callback` 取消回收与双阶段延迟埋点 | WP-1 | 工程师 B | 真实 `v1.18.2` + 冻结权重集成测试在目标平台通过双边限制/`pass`/贴目边界；Windows 主进程强制结束无孤儿 `katago.exe` 残留；1000 并发零泄漏，派发 `< 5ms`、停算确认 P95 `< 50ms` | 3~4 天 |
 | **WP-4** | **协程求解控制与后处理** (`solver/`) | `TsumegoSolverBackend` 契约、预留只读 `ISolveProgressSink` 阶段钩子、`QueryBudgetTracker`、逐 `(候选 × 必需探针)` 访问门禁与补查、原盘规则复验、共享 `CheckSekiStructure`、仅 `kRuleProven` 触发的严格证明短路、`root_optimality_confirmed` 标记、守方/解题方双视角展示与轨迹落盘 | WP-2, WP-3 | 工程师 A | 端到端贯通，L1 全部双活/低访问/严格短路/杀棋展示/最优性未确认及进度回调零干扰用例 100% 通过，交付下表两项边界用例与逐探针／分支轨迹 | 6~7 天 |
-| **WP-5** | **评测 CLI、阈值标定与盲测验收** (`service/` & `bench/`) | JSONL 批处理评测 CLI、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 两项专项对照结果及取值理由、冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、延迟实测与难例数据集 | 3 天 |
-| **WP-6a** *(后置)* | **人机 CLI 与结构化输出层** (`service/`) | 验证通过后实施：`tsumego-cli solve/batch`（单题 `.sgf` 与目录递归批量、GTP/SGF 双坐标、原答案剥离、sidecar、`--jobs`/`--resume` 校验与 `SIGINT` 优雅退出）、终端进度条与 ROI 棋盘卡片、标准 SGF 图形标记（`SQ/LB/TR/MA`）及 `summary.csv`/`run_meta.json` | WP-5 验收通过 | 工程师 B（或 A） | 单题/目录批量端到端可用，`--resume` 清单不一致安全拒跑（退出码 2），标注 SGF 兼容 Sabaki/GoGui 且零人工子泄露 | 1.5~2 天 *(不计入核心工期)* |
+| **WP-5** | **评测 CLI、阈值标定与盲测验收** (`service/` & `bench/`) | JSONL 批处理评测 CLI（兼容 LF/CRLF 输入与 UTF-8 路径）、仅在 **200 题调参集**上基于 `b18c384nbt` 标定归属度阈值与 `min_candidate_visits` 并冻结进 Manifest；在 **500 题盲测集**上单次运行输出总通过率、分段位统计与难例靶标 | WP-0, WP-4 | 工程师 B（A 协同） | 两项专项对照结果及取值理由、冻结 `engine_manifest.json`、500 题盲测报告（含分段位分布）、各目标生产平台延迟实测与难例数据集 | 3 天 |
+| **WP-6a** *(后置)* | **人机 CLI 与结构化输出层** (`service/`) | 验证通过后实施：`tsumego-cli solve/batch`（单题 `.sgf` 与目录递归批量、GTP/SGF 双坐标、原答案剥离、sidecar、Windows/POSIX 路径归一化、`--jobs`/`--resume` 校验与跨平台 `SIGINT`/`SetConsoleCtrlHandler` 优雅退出）、终端进度条与 ROI 棋盘卡片（支持 `--ascii`）、标准 SGF 图形标记（`SQ/LB/TR/MA`）及 `summary.csv`（可选 `--csv-bom`）/`run_meta.json` | WP-5 验收通过 | 工程师 B（或 A） | Linux/Windows/macOS 下单题/目录批量端到端可用，同一题库 `problem_id` 完全一致，`--resume` 清单不一致安全拒跑（退出码 2），标注 SGF 兼容 Sabaki/GoGui 且零人工子泄露 | 1.5~2 天 *(不计入核心工期)* |
 | **WP-6b** *(后置)* | **独立静态 HTML 交互战报** (`tools/report_viewer/`) | 只读消费 `out_dir/`（`summary.jsonl`/`traces.jsonl`/`sgf/`/`run_meta.json`）生成零后端离线单文件 `report.html`（批量筛选总览 + SVG 棋盘变化树打谱 + S1–S9 证据徽章 + 阶段/探针回放面板） | WP-6a | 独立可并行 | 浏览器离线打开无外网请求，准确渲染 S4 双字段、根盘已终局与未决题，与 C++ 核心零耦合 | 2~3 天 *(不计入核心工期)* |
 
 #### WP-4 与 WP-5 的两项专项验证
@@ -731,7 +734,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      | 命令回显先于原查询终包，或子进程重启后旧包迟到 | 回显不释放在途槽。原查询最终响应到达后只回收一次；进程故障单独记录，不能算作正常停算延迟样本。 |
      | WP-4 预留 `ISolveProgressSink` 零干扰回归 | 固定回包下对比 `sink = nullptr` 与非空 `sink`，两者的 `SolveReport` 字段完全一致；事件阶段单调有序、不暴露探针人工着法、不抬升证据等级。 |
    * **WP-6 人机交互与静态战报后置验收（WP-5 盲测通过后执行，不阻塞核心门禁）**：
-     1. **单题 `.sgf` 与目录批量 CLI**：验证 `--strip-variations` 剥离自带答案、GTP 坐标 `C18` 与 SGF 坐标 `cb` 等价、多子目录递归确定性 `problem_id`、单题异常不中断整批、`--resume` 遇到不同 `manifest_sha256` 拒跑并退出 `2`、`SIGINT` 刷盘并干净终止 KataGo 后退出 `130`；
+     1. **单题 `.sgf` 与目录批量 CLI**：验证 `--strip-variations` 剥离自带答案、GTP 坐标 `C18` 与 SGF 坐标 `cb` 等价、Windows/Linux 多子目录递归（含中文路径与 CRLF 输入）产出完全一致的归一化 `problem_id`、单题异常不中断整批、`--resume` 遇到不同 `manifest_sha256` 拒跑并退出 `2`、Linux/macOS `SIGINT` 与 Windows `CTRL_C_EVENT` 均刷盘并干净终止 KataGo 后退出 `130`；
      2. **SGF 图形标记与静态 `report.html`**：验证 `SQ/LB/TR/MA` 标记合法且不含人工劫材或测试单官（根盘终局仅 `SQ` 无分支）；验证 `report.html` 离线打开可完整交互打谱并正确区分 S4 主推荐/已证着与未决项。
 
 2. **L2 黄金基准题库盲测验收（按题型主分组、按段位附统计，同构去重严格隔离）**：
@@ -747,9 +750,8 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      * **核心集总门槛**：三组各自达线且核心集总体 **$\ge 365/380$（$96.05\% \ge 96\%$）**。
    * **高段盲点手筋扩展集（120 题）**：单列考核 **$\ge 90\%$**（$\ge 108/120$）；同时对**全量 500 题盲测集设定总底线 $\ge 475/500$（$\ge 95.0\%$）**；失败难题连同单候选/根证据级与完整轨迹沉淀至 Phase 2 攻坚靶标集。
 3. **L3 性能、预算与稳定性验收门禁（SLA Gates）**：
-   * **生产延迟待实测目标**（Linux + RTX 4070 + KataGo `v1.18.2` + 冻结 `b18c384nbt` + TensorRT 10 FP16 + 冻结标定配置）：常规题目标 P50 **$< 0.6\text{s}$**，P95 **$< 2.2\text{s}$**（以冻结 Manifest 下 WP-5 实测报告验收）；
+   * **生产延迟待实测目标**（**Linux x64 / Windows x64** + RTX 4070 + KataGo `v1.18.2` + 冻结 `b18c384nbt` + TensorRT 10 FP16 或官方 `v1.18.2` CUDA + cuDNN $\ge 9.8$ + 冻结标定配置；**各生产部署平台与后端分别登记独立 Manifest 并独立出实测报告**）：常规题目标 P50 **$< 0.6\text{s}$**，P95 **$< 2.2\text{s}$**（TRT 后端须完成 engine cache 预热后计入延迟样本）；
    * **取消延迟拆解指标**：取消派发延迟（`request_stop` 至写入 `stdin`）**$< 5\text{ms}$**；引擎停止确认延迟（发 `terminate` 至收到原查询的最后一个目标 turnNumber 的最终回包）**P95 $< 50\text{ms}$**；
-   * RTX 4070 上记录实际 visits、根探针数、补查比例、排队时间与端到端分位数。两次满额 800 visits 若在 0.6 秒内完成，仅根探针阶段合计即需约 2,667 visits/s；此为预算换算。5 秒单题超时上限与 P95 分列。1000 并发按同时提交测量，同时披露引擎进程数、实际在途、队列峰值与背压耗时。
-
-   * **本地开发基线**（macOS Apple Silicon + KataGo `v1.18.2` + 同一冻结 `b18c384nbt` Metal 后端）：功能、规则与定性输出与生产一致；
-   * **发布前稳定性门禁（Post-WP-5 Release Hardening Soak，不计入 20~24 日开发工期）**：7×24 小时连续批处理求解 50,000 题，C++ 主进程 RSS 内存增长 $< 10\text{MB}$，零崩溃、零死锁与取消句柄泄漏。
+   * RTX 4070 上按实际部署 OS（Linux / Windows）分别记录实际 visits、根探针数、补查比例、排队时间与端到端分位数。两次满额 800 visits 若在 0.6 秒内完成，仅根探针阶段合计即需约 2,667 visits/s；此为预算换算。5 秒单题超时上限与 P95 分列。1000 并发按同时提交测量，同时披露引擎进程数、实际在途、队列峰值与背压耗时。
+   * **本地开发基线**：**Windows x64**（MSVC 2022 + KataGo `v1.18.2` CUDA/TensorRT/OpenCL/Eigen）与 **macOS Apple Silicon**（KataGo `v1.18.2` Metal/Eigen）均共用同一冻结 `b18c384nbt` 权重与规则配置，功能、规则与定性输出与生产一致；
+   * **发布前稳定性门禁（Post-WP-5 Release Hardening Soak，不计入 20~24 日开发工期，按实际生产 OS 执行）**：7×24 小时连续批处理求解 50,000 题，C++ 主进程常驻内存（Linux/macOS 测 RSS，**Windows 测 Private Working Set**）增长 $< 10\text{MB}$，零崩溃、零死锁与零管道/取消句柄泄漏（**Windows 同步监测进程 Handle Count 无持续爬升、且无孤儿 `katago.exe` 进程残留**）。
