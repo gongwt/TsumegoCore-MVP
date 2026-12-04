@@ -116,3 +116,28 @@ target_link_libraries(contract_concepts_test PRIVATE
 include(GoogleTest)
 gtest_discover_tests(toolchain_smoke_test)
 gtest_discover_tests(contract_concepts_test)
+
+# T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
+add_library(tsumego_engine_manifest STATIC
+    src/engine/canonical_json.cpp
+    src/engine/manifest_loader.cpp
+)
+target_include_directories(tsumego_engine_manifest PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_engine_manifest PUBLIC
+    tsumego_v1
+    nlohmann_json::nlohmann_json
+)
+
+add_executable(manifest_loader_test
+    tests/engine/manifest_loader_test.cpp
+)
+target_compile_definitions(manifest_loader_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(manifest_loader_test PRIVATE
+    tsumego_engine_manifest
+    GTest::gtest_main
+)
+gtest_discover_tests(manifest_loader_test)
