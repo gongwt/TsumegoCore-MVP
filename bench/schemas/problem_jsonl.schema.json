@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/problem_jsonl.schema.json",
+  "title": "TsumegoCore JSONL 题目输入（每行一个 JSON 对象）",
+  "description": "tsumego-eval / tsumego-cli 的题目交换格式。坐标一律使用 SGF 双字母 aa..ss（列字母在前），pass 编码为 \"pass\"；枚举使用 F4 枚举名。省略的可选字段取 TsumegoProblem 默认值，预算按 SolverConfig::default_budget 逐字段覆盖。校验子集见 bench/scripts/jsonschema_lite.py。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["problem_id", "sgf", "history_origin"],
+  "properties": {
+    "problem_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/#-]*$",
+      "description": "题集内唯一 ID；输出行以相同 problem_id 回带结果。"
+    },
+    "sgf": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000,
+      "description": "19 路平面题面：单个节点，仅含 FF/GM/SZ/PL/AB/AW/AE(/C) 属性，不得含 B/W 着法节点或子节点。PL[B|W] 必填（行棋方）。非 19 路由求解器返回 kInvalidProblemConfig。"
+    },
+    "history_origin": {
+      "enum": ["kSetupPosition", "kGameHistory", "kKoOnlyWithoutHistory"],
+      "description": "历史起点三模式。仅题源明确新起者方可标 kSetupPosition；严禁为提高通过率把 kKoOnlyWithoutHistory 改标为 kSetupPosition。"
+    },
+    "history_base_board": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000,
+      "description": "仅 kGameHistory：可重放前序历史的基础盘（与 sgf 同构的平面 SGF，PL 必填）。省略表示空盘黑先。"
+    },
+    "pre_moves": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 400,
+      "items": {
+        "type": "array",
+        "prefixItems": [
+          { "enum": ["B", "W"] },
+          { "type": "string", "pattern": "^([a-s]{2}|pass)$" }
+        ],
+        "items": false,
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "description": "仅 kGameHistory：带颜色的前序着法序列，与 KataGo moves 协议同形（[\"B\",\"pd\"]）。"
+    },
+    "initial_ko_point": { "$ref": "#/$defs/coord", "description": "仅 kKoOnlyWithoutHistory：仅知的简单劫禁点。" },
+    "target_coord": { "$ref": "#/$defs/coord", "description": "受攻目标所在坐标（须为棋子点）。与 target_zone 同传时所在棋串须与区域相交。" },
+    "target_zone": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 361,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/coord" },
+      "description": "目标区坐标集合（区域重活 kLiveInZone 的见证区）。"
+    },
+    "polarity": { "enum": ["kAuto", "kLive", "kKill"], "description": "攻防极性，省略为 kAuto（歧义时返回 kAmbiguousGoal）。" },
+    "objective_mode": { "enum": ["kFindBestStatus", "kFindSatisfyingMove"], "description": "求解目标模式，省略为 kFindBestStatus。" },
+    "acceptable_statuses": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/defined_life_status" },
+      "description": "仅 kFindSatisfyingMove：显式可接受守方状态集合（等价于 kValidDefinedStatusMask 内的位掩码），不得含 kUnknown。"
+    },
+    "survival_semantics": { "enum": ["kLiveInZone", "kKeepOriginalChain"], "description": "生存语义，省略为 kLiveInZone。" },
+    "preference_order": { "enum": ["kFavorableKoOverSeki", "kSekiOverKo"], "description": "守方状态偏好序，省略为 kFavorableKoOverSeki。" },
+    "optimize_sente_and_score": { "type": "boolean", "description": "是否在最高生死等级内继续完成先手与 ROI 目数优选，省略为 true。" },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "逐字段覆盖生效预算；未写字段继承冻结的 default_budget。total_query_budget 的硬上限为 64（高段档）。",
+      "properties": {
+        "total_query_budget": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "max_focus_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_tier2_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_fallback_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "min_candidate_visits": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "tier2_max_plies": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
+      }
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "仅独立回归集（wp4_standalone_cases.jsonl）使用：本条用途说明。调参集与盲测集的输入不得携带标注字段。"
+    },
+    "expected": { "$ref": "#/$defs/regression_expected" }
+  },
+  "allOf": [
+    {
+      "$comment": "kGameHistory 必须携带可重放 pre_moves；其他来源禁止 pre_moves 与基础盘",
+      "if": { "properties": { "history_origin": { "const": "kGameHistory" } }, "required": ["history_origin"] },
+      "then": { "required": ["pre_moves"] },
+      "else": { "not": { "anyOf": [ { "required": ["pre_moves"] }, { "required": ["history_base_board"] } ], "errorMessage": "pre_moves / history_base_board are only allowed with history_origin=kGameHistory" } }
+    },
+    {
+      "$comment": "仅 kKoOnlyWithoutHistory 携带 initial_ko_point",
+      "if": { "properties": { "history_origin": { "const": "kKoOnlyWithoutHistory" } }, "required": ["history_origin"] },
+      "then": { "required": ["initial_ko_point"] },
+      "else": { "not": { "required": ["initial_ko_point"], "errorMessage": "initial_ko_point is only allowed with history_origin=kKoOnlyWithoutHistory" } }
+    },
+    {
+      "$comment": "acceptable_statuses 仅在达标模式下出现且必填",
+      "if": { "properties": { "objective_mode": { "const": "kFindSatisfyingMove" } }, "required": ["objective_mode"] },
+      "then": { "required": ["acceptable_statuses"] },
+      "else": { "not": { "required": ["acceptable_statuses"], "errorMessage": "acceptable_statuses is only allowed with objective_mode=kFindSatisfyingMove" } }
+    },
+    {
+      "$comment": "回归标注 purpose 与 expected 必须成对出现",
+      "if": { "anyOf": [ { "required": ["purpose"] }, { "required": ["expected"] } ] },
+      "then": { "required": ["purpose", "expected"] }
+    }
+  ],
+  "$defs": {
+    "coord": { "type": "string", "pattern": "^[a-s]{2}$" },
+    "move": { "type": "string", "pattern": "^([a-s]{2}|pass)$" },
+    "defined_life_status": {
+      "enum": ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead"]
+    },
+    "regression_expected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["framing_supported"],
+      "properties": {
+        "framing_supported": { "type": "boolean", "description": "true = 支持范围内的构框正例；false = 预标注的反例。" },
+        "framing_error": {
+          "enum": [null, "kRoiTooLarge", "kOpenLadderEscapeRisk", "kKoBankInfeasible", "kFrameInvariantFailed", "kHistoryFrameConflict"],
+          "description": "反例必须给出预标注的 FramingError；正例为 null。"
+        },
+        "invariant": {
+          "enum": [null, "walls_benson_alive", "active_chain_topology_unchanged", "history_replay"],
+          "description": "反例预期失败的不变量：铁壁 Benson 净活 / 原题活跃块气数拓扑不变 / 加框历史重放。"
+        },
+        "check": {
+          "enum": ["support_scope", "ko_bank_four_step", "framing_invariants", "komi_calibration", "history_frame_conflict"],
+          "description": "该样例服务的验收点。"
+        },
+        "expected_best_status": { "$ref": "#/$defs/defined_life_status" },
+        "expected_stop_reason": {
+          "enum": ["kRuleTerminated", "kSearchConverged", "kBudgetExhausted", "kTimeout", "kCancelled", "kFramingUnsupported", "kEngineError", "kIncompleteHistory", "kInvalidHistory", "kAmbiguousGoal", "kInvalidProblemConfig"]
+        },
+        "accepted_first_moves": {
+          "type": "array", "minItems": 1, "maxItems": 361, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/coord" }
+        },
+        "notes": { "type": "string", "maxLength": 2048 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "framing_supported": { "const": false } }, "required": ["framing_supported"] },
+          "then": { "required": ["framing_error"] }
+        }
+      ]
+    }
+  }
+}

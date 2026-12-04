@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/benchmark_catalog.schema.json",
+  "title": "TsumegoCore 评分 catalog（金标标签，仅供评分器与标定复核使用）",
+  "description": "每个数据集一份 catalog：登记每题来源与可使用范围、段位、分组、分类理由、可接受首手及各手对应的守方 LifeStatus、关键应手、先手/目差标签。盲测输入（blind_500.jsonl）只含解题所需字段，评分标签只进本 catalog。坐标为 SGF 双字母。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "dataset", "dataset_version", "usage_scope", "problems"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "dataset": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "数据集名，如 tune_200 / blind_500。" },
+    "dataset_version": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "description": "冻结版本标识；与 SHA256SUMS 一同绑定到审计记录与盲测报告。" },
+    "usage_scope": { "type": "string", "minLength": 1, "maxLength": 512, "description": "可使用范围：如“仅 WP-5 调参”或“仅冻结盲测评分”。" },
+    "input_file": { "type": "string", "maxLength": 128, "description": "对应的题目输入文件名（仅作对照提示）。" },
+    "label_vocabulary_note": { "type": "string", "maxLength": 2048, "description": "标签词表说明：净活/双活/净死直接映射；劫须标明守方利弊；仅有“劫活”而无法细分的条目须交复核。" },
+    "problems": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "coord": { "type": "string", "pattern": "^[a-s]{2}$" },
+    "colored_move": {
+      "type": "array",
+      "prefixItems": [ { "enum": ["B", "W"] }, { "type": "string", "pattern": "^([a-s]{2}|pass)$" } ],
+      "items": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "defined_life_status": {
+      "enum": ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead"]
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["problem_id", "group", "rank", "source", "classification_reason", "accepted_first_moves", "history_origin_review"],
+      "properties": {
+        "problem_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._/#-]*$" },
+        "group": {
+          "enum": ["basic_life_kill", "ko_seki", "sente_score", "advanced", "hard_tesuji", "other"],
+          "description": "题型主分组。盲测集只允许前四组（200/100/80/120）；调参集另可用 hard_tesuji 标注高难手筋召回子集。"
+        },
+        "rank": { "type": "string", "pattern": "^(20k|10k|[1-9]k|[1-9]d|10d|pro)$", "description": "段位标签（级位 k / 段位 d / pro）。" },
+        "tags": { "type": "array", "uniqueItems": true, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 128, "description": "题源名称（书名/题库名/生成器）。" },
+            "id": { "type": "string", "maxLength": 128, "description": "题源内的原始编号。" },
+            "url": { "type": "string", "maxLength": 2048 },
+            "license": { "type": "string", "maxLength": 512, "description": "许可/版权说明。" },
+            "usage_scope": { "type": "string", "maxLength": 512, "description": "可使用范围（如仅限内部评测）。" }
+          }
+        },
+        "classification_reason": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "分组与段位的裁定理由。" },
+        "history_origin_review": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "history_origin 标注依据：仅题源明确新起才标 kSetupPosition 的核对记录。" },
+        "accepted_first_moves": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 361,
+          "items": { "$ref": "#/$defs/accepted_move" },
+          "description": "可接受首手（可多解）及各手对应的守方 LifeStatus；无 kUnknown 答案。"
+        },
+        "original_answer": { "type": "string", "maxLength": 2048, "description": "题源原始答案（文字/坐标序列）。" },
+        "dispute": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["reviewers", "ruling"],
+          "properties": {
+            "reviewers": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "两人独立解读的复核人。" },
+            "ruling": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "争议题的裁决结论。" }
+          }
+        },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "accepted_move": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["move", "defender_status"],
+      "properties": {
+        "move": { "$ref": "#/$defs/coord", "description": "可接受首手坐标（解题方落子）。" },
+        "defender_status": { "$ref": "#/$defs/defined_life_status", "description": "该首手后守方 LifeStatus（评分时须与 best_status 同时命中）。" },
+        "key_responses": {
+          "type": "array",
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/colored_move" },
+          "description": "金标关键应手（带颜色的后续主线，含对手最强抵抗）。"
+        },
+        "sente": { "type": ["boolean", "null"], "description": "先手标签：解题方定型后能否先脱先；不适用为 null。" },
+        "score_order": { "type": ["integer", "null"], "description": "同一已定性等级内的局部目差次序（越大越优）；不适用为 null。" },
+        "roi_score_lead_solver": { "type": ["number", "null"], "description": "标注的解题方视角 ROI 局部目差（目）；未标注为 null。" }
+      }
+    }
+  }
+}

@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/engine_manifest.schema.json",
+  "title": "TsumegoCore engine_manifest.json（每平台/每后端一份，位置无关的身份清单）",
+  "description": "两步冻结：freeze_stage=engine（T3.1，WP-3 前：引擎、权重、平台运行库、分析配置）→ freeze_stage=pre_blind（T5.3，盲测前：追加完整 solver_config）。清单只记录身份（文件名 + SHA-256 + 版本事实），不记录绝对路径：二进制资产按 --engine-root / TSUMEGO_ENGINE_ROOT 约定目录解析，文本配置相对清单所在目录解析。manifest_sha256 = 去掉本字段后按 canonical JSON（键按码点排序、无多余空白、ensure_ascii=False；整数原样；浮点取最短往返数字并展开为普通小数且必带小数部分，如 2.0、0.35、0.00001，不使用指数记法）序列化的 UTF-8 的 SHA-256；由 bench/scripts/manifest_tool.py 写入，C++ 加载器独立复算。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "freeze_stage", "created_utc", "created_by", "engine", "model", "platform", "analysis_config", "manifest_sha256"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "freeze_stage": { "enum": ["engine", "pre_blind"], "description": "engine：第一步（T3.1）；pre_blind：第二步（T5.3），必须携带完整 solver_config。" },
+    "created_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$" },
+    "created_by": { "type": "string", "minLength": 1, "maxLength": 128, "description": "生成者，如 setup_katago_windows.ps1。" },
+    "notes": { "type": "string", "maxLength": 4096 },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "backend", "executable_file", "executable_sha256", "source"],
+      "properties": {
+        "name": { "const": "KataGo" },
+        "version": { "const": "1.18.2", "description": "锁定的分析协议基线；加载器拒绝任何其他版本并报 kProtocolError。" },
+        "backend": { "enum": ["cuda-cudnn", "tensorrt", "opencl-eigen", "metal", "eigen"] },
+        "executable_file": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "description": "引擎可执行文件名（katago.exe / katago），位于 <engine-root>/engine/ 下。" },
+        "executable_sha256": { "$ref": "#/$defs/sha256" },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["release_asset", "source_build"] },
+            "url": { "type": "string", "maxLength": 2048, "description": "release_asset：官方发布资产 URL，必须位于 .../releases/download/v<version>/ 下且资产名含 -v<version>-。" },
+            "archive_sha256": { "$ref": "#/$defs/nullable_sha256", "description": "release_asset：下载归档的 SHA-256。" },
+            "git_commit": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$", "description": "source_build：实际构建的完整提交。" },
+            "git_tag": { "type": ["string", "null"], "maxLength": 64, "description": "source_build：须等于 v<version>。" },
+            "build_options": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 256 } }
+          }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "file", "source", "sha256", "bytes"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^kata1-[a-z0-9]+-[a-z][0-9]+-[a-z0-9]+$", "description": "一期唯一验收权重：kata1-b18c384nbt-s9996604416-d4316597426（校验器按常量核对）。" },
+        "file": { "type": "string", "maxLength": 128, "description": "完整文件名（<name>.bin.gz），位于 <engine-root>/model/ 下。" },
+        "source": { "type": "string", "maxLength": 2048, "description": "下载来源 URL。" },
+        "sha256": { "$ref": "#/$defs/sha256", "description": "实际 .bin.gz 文件的 SHA-256；启动时校验，不符则拒跑。" },
+        "bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "hardware", "gpu", "gpu_driver", "backend_version", "precision", "compiler", "boost_version", "vcpkg_triplet", "runtime_dlls"],
+      "properties": {
+        "os": { "enum": ["windows", "linux", "macos"] },
+        "os_version": { "type": "string", "maxLength": 128 },
+        "arch": { "enum": ["x64", "arm64"] },
+        "hostname": { "type": "string", "maxLength": 128 },
+        "hardware": { "type": "string", "minLength": 1, "maxLength": 256, "description": "CPU/整机型号。" },
+        "gpu": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "gpu_driver": { "type": "string", "maxLength": 64 },
+        "backend_version": { "type": "string", "minLength": 1, "maxLength": 128, "description": "后端精确版本，如 CUDA 12.8 / cuDNN 9.8.0.87 / TensorRT 10.x / Metal。" },
+        "precision": { "enum": ["fp32", "fp16", "auto", "int8"], "description": "实际启用的推理精度（与 analysis_config.precision_param 对应）。" },
+        "compiler": { "type": "string", "minLength": 1, "maxLength": 128, "description": "构建 tsumego-eval 的编译器，如 MSVC 19.44.35207 (v143) / GCC 12 / Clang 15。" },
+        "boost_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "vcpkg_triplet": { "enum": ["x64-windows", "x64-linux", "arm64-osx"] },
+        "runtime_dlls": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/runtime_dll" },
+          "description": "Windows 随附运行时 DLL（cuDNN / cuBLAS / NVRTC / MSVC 运行库等）的名称、版本与 SHA-256；安装工具逐个复核，加载器仅在 kFull 档逐个复核（默认 kCore 档复核引擎二进制、权重与分析配置：picosha2 逐字节哈希，运行时库合计约 1.8 GB）。"
+        },
+        "system_prerequisites": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+      }
+    },
+    "analysis_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file", "sha256", "rules", "report_analysis_winrates_as", "ignore_pre_root_history", "ignore_all_history",
+        "max_analysis_threads", "num_search_threads_per_analysis_thread", "nn_max_batch_size",
+        "engine_process_count", "max_in_flight", "max_queue", "trt_engine_cache_dir", "precision_param", "startup_overrides"
+      ],
+      "properties": {
+        "file": { "type": "string", "pattern": "^[A-Za-z0-9_./-]+$", "description": "最终加载的 KataGo analysis 配置文件，相对清单所在目录（与清单同目录，如 analysis.windows.cfg），使同一清单在仓库与发布包中字节一致。" },
+        "sha256": { "$ref": "#/$defs/sha256", "description": "配置文件 SHA-256；启动时校验。" },
+        "rules": { "const": "chinese-ogs", "description": "全链路规则：数子 + 位置全局同形禁着 + 禁自杀。" },
+        "report_analysis_winrates_as": { "const": "BLACK", "description": "锁定 BLACK 视角；适配器按 defender_color 归一化。" },
+        "ignore_pre_root_history": { "const": false, "description": "完整历史设置：必须为 false。" },
+        "ignore_all_history": { "const": false },
+        "max_analysis_threads": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "并行度：须等于配置文件 numAnalysisThreads。" },
+        "num_search_threads_per_analysis_thread": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "nn_max_batch_size": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "engine_process_count": { "type": "integer", "minimum": 1, "maximum": 64, "description": "守护池大小（katago 进程数）。" },
+        "max_in_flight": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "客户端最大在途查询数。" },
+        "max_queue": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "客户端排队上限，队满背压，排队时间计入墙钟。" },
+        "trt_engine_cache_dir": { "type": ["string", "null"], "maxLength": 1024, "description": "TensorRT engine cache 路径；非 TRT 后端为 null，TRT 后端必填（预热后再放行计时流量）。" },
+        "precision_param": { "enum": ["auto", "true", "false"], "description": "配置文件中 cudaUseFP16 的生效值；platform.precision 与之对应。" },
+        "startup_overrides": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": { "type": "number" },
+          "description": "启动覆盖项：配置文件 overrideSettings 的实际内容，须与解析结果逐项相等（无则为空对象）。每查询覆盖项（wideRootNoise 等）在 solver_config.override_settings。"
+        }
+      }
+    },
+    "solver_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "theta_unconditional_alive", "theta_unconditional_dead", "theta_ko_alive", "theta_ko_dead", "theta_dame_neutral",
+        "probe_stability_max_diff", "suboptimal_score_gap", "ko_swing_alpha",
+        "closed_roi_margin", "semi_open_roi_margin_min", "semi_open_roi_margin_max",
+        "max_roi_area", "komi_alpha", "sente_dame_enabled", "roi_tiebreak_conflict_policy",
+        "max_visits", "allow_until_depth", "override_settings", "default_budget", "budget_presets",
+        "ko_threat_template_set_version"
+      ],
+      "description": "冻结求解与构框配置。max_roi_area 与 komi_alpha 是构框配置（由构框配置加载器承接）；ko_swing_alpha 对应 SolverConfig::ko_swing_alpha；sente_dame_enabled 对应 enable_neutral_sente_dame_test；max_visits 对应 default_max_visits。",
+      "properties": {
+        "theta_unconditional_alive": { "type": "number", "minimum": 0.001, "maximum": 1 },
+        "theta_unconditional_dead": { "type": "number", "minimum": -1, "maximum": -0.001 },
+        "theta_ko_alive": { "type": "number", "minimum": 0.001, "maximum": 1 },
+        "theta_ko_dead": { "type": "number", "minimum": -1, "maximum": -0.001 },
+        "theta_dame_neutral": { "type": "number", "minimum": 0.001, "maximum": 1 },
+        "probe_stability_max_diff": { "type": "number", "minimum": 0, "maximum": 1 },
+        "suboptimal_score_gap": { "type": "number", "minimum": 0, "maximum": 1000 },
+        "ko_swing_alpha": { "type": "number", "minimum": 1, "maximum": 100 },
+        "closed_roi_margin": { "type": "integer", "minimum": 0, "maximum": 18 },
+        "semi_open_roi_margin_min": { "type": "integer", "minimum": 0, "maximum": 18 },
+        "semi_open_roi_margin_max": { "type": "integer", "minimum": 0, "maximum": 18 },
+        "max_roi_area": { "type": "integer", "minimum": 4, "maximum": 361 },
+        "komi_alpha": { "type": "number", "minimum": 0, "maximum": 1 },
+        "sente_dame_enabled": { "type": "boolean" },
+        "roi_tiebreak_conflict_policy": { "enum": ["kUseMean", "kSkipScoreKeyOnConflict"] },
+        "max_visits": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "allow_until_depth": { "const": 1000000000, "description": "allowMoves.untilDepth 全局固定值（v1.18.2 协议上限）。" },
+        "override_settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wideRootNoise", "rootPolicyTemperature", "rootFpuReductionMax", "rootNumSymmetriesToSample"],
+          "properties": {
+            "wideRootNoise": { "type": "number", "minimum": 0, "maximum": 1 },
+            "rootPolicyTemperature": { "type": ["number", "null"], "minimum": 0.01, "maximum": 100 },
+            "rootFpuReductionMax": { "type": ["number", "null"], "minimum": 0, "maximum": 2 },
+            "rootNumSymmetriesToSample": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 }
+          }
+        },
+        "default_budget": { "$ref": "#/$defs/budget" },
+        "budget_presets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["regular_total_query_budget", "advanced_total_query_budget"],
+          "properties": {
+            "regular_total_query_budget": { "type": "integer", "const": 32 },
+            "advanced_total_query_budget": { "type": "integer", "const": 64, "description": "高段档总额 64 为硬上限。" }
+          }
+        },
+        "ko_threat_template_set_version": { "type": "string", "minLength": 1, "maxLength": 128, "description": "冻结的劫材模板集版本（F3）。" }
+      }
+    },
+    "manifest_sha256": { "$ref": "#/$defs/sha256", "description": "自哈希：去掉本字段后的 canonical JSON 的 SHA-256。" }
+  },
+  "allOf": [
+    {
+      "$comment": "盲测前冻结必须携带完整 solver_config",
+      "if": { "properties": { "freeze_stage": { "const": "pre_blind" } }, "required": ["freeze_stage"] },
+      "then": { "required": ["solver_config"] }
+    },
+    {
+      "$comment": "Windows 必须登记运行时 DLL",
+      "if": { "properties": { "platform": { "required": ["os"], "properties": { "os": { "const": "windows" } } } }, "required": ["platform"] },
+      "then": { "properties": { "platform": { "properties": { "runtime_dlls": { "minItems": 1 } } } } }
+    },
+    {
+      "$comment": "TensorRT 后端必须登记 engine cache 路径",
+      "if": { "properties": { "engine": { "required": ["backend"], "properties": { "backend": { "const": "tensorrt" } } } }, "required": ["engine"] },
+      "then": { "properties": { "analysis_config": { "properties": { "trt_engine_cache_dir": { "type": "string" } } } } }
+    }
+  ],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "nullable_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "runtime_dll": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256", "bytes", "origin"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$" },
+        "version": { "type": ["string", "null"], "maxLength": 64 },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "origin": { "type": "string", "minLength": 1, "maxLength": 128, "description": "来源归档/包名。" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_query_budget", "max_focus_queries", "max_tier2_queries", "max_fallback_queries", "min_candidate_visits", "tier2_max_plies", "timeout_ms"],
+      "properties": {
+        "total_query_budget": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "max_focus_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_tier2_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_fallback_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "min_candidate_visits": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "tier2_max_plies": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
+      }
+    }
+  }
+}

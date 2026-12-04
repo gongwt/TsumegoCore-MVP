@@ -1,0 +1,298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/trajectory_record.schema.json",
+  "title": "TsumegoCore TrajectoryRecord（traces.jsonl，每题一条，UTF-8 + LF）",
+  "description": "由导出器把题目、SolveReport 与控制器诊断组装成的一条可复核记录，供 Phase 2 严格隔离训练标签与离线重算。取值来源遵循设计说明书“轨迹导出字段与数据来源”。缺值保留 null 并写明原因，严禁以 0 填补。跨字段语义断言（预算合计、候选分区、身份哈希、历史前缀等）见 bench/scripts/bench_common.py 的 verify_trajectory_record。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "problem_id", "input_sha256", "manifest_sha256", "effective_budget",
+    "target_coord", "target_zone", "target_zone_reason", "target_chains", "target_chains_reason",
+    "entered_move_selection", "resolved_polarity", "survival_semantics", "preference_order", "objective_mode", "acceptable_statuses",
+    "best_status", "evidence_level", "goal_proving_move", "status_goal_achieved", "tiebreak_optimization_completed",
+    "all_candidates_evaluated", "root_optimality_confirmed", "stop_reason", "history_assumption", "framing_error",
+    "is_sente_solver", "roi_score_lead_solver", "root_candidates_enumerated", "legal_root_candidate_count",
+    "budget_stats", "best_moves", "unresolved_moves", "unchecked_candidates",
+    "seki_check_result", "seki_check_reason", "ko_diagnostic", "tier2_branches", "query_diagnostics",
+    "error_detail", "solution_sgf"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "problem_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "input_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "规范化有效输入的 SHA-256（覆盖题面、历史、目标、模式与生效预算）；规范化文本规则见 bench_common.canonical_input_text。"
+    },
+    "manifest_sha256": { "$ref": "#/$defs/sha256", "description": "已加载清单的自哈希（engine_manifest.json 去掉本字段后的规范化 JSON 的 SHA-256）。" },
+    "effective_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "最终 TsumegoProblem::budget（冻结默认值逐字段被题目显式字段覆盖后）。",
+      "required": ["total_query_budget", "max_focus_queries", "max_tier2_queries", "max_fallback_queries", "min_candidate_visits", "tier2_max_plies", "timeout_ms"],
+      "properties": {
+        "total_query_budget": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "max_focus_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_tier2_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_fallback_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "min_candidate_visits": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "tier2_max_plies": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
+      }
+    },
+    "target_coord": { "type": ["string", "null"], "pattern": "^[a-s]{2}$" },
+    "target_zone": { "type": ["array", "null"], "minItems": 1, "maxItems": 361, "uniqueItems": true, "items": { "$ref": "#/$defs/coord" }, "description": "F1 解析后的区掩码坐标；尚无目标时为 null 并在 target_zone_reason 写明。" },
+    "target_zone_reason": { "type": ["string", "null"], "maxLength": 256, "description": "target_zone 为 null 时的原因；非 null 时为 null。" },
+    "target_chains": { "type": ["array", "null"], "minItems": 1, "maxItems": 361, "uniqueItems": true, "items": { "$ref": "#/$defs/coord" }, "description": "F1 解析后的目标原串坐标；尚无目标时为 null 并在 target_chains_reason 写明。" },
+    "target_chains_reason": { "type": ["string", "null"], "maxLength": 256 },
+    "entered_move_selection": { "type": "boolean", "description": "控制器首次进入原盘合法根着枚举时置 true；此前返回的题为 false。" },
+    "resolved_polarity": { "type": ["string", "null"], "enum": [null, "kLive", "kKill"] },
+    "survival_semantics": { "enum": ["kLiveInZone", "kKeepOriginalChain"] },
+    "preference_order": { "enum": ["kFavorableKoOverSeki", "kSekiOverKo"], "description": "本题的守方状态偏好序（StatusRank 输入之一），供离线重算排序。" },
+    "objective_mode": { "enum": ["kFindBestStatus", "kFindSatisfyingMove"] },
+    "acceptable_statuses": {
+      "type": "array", "maxItems": 5, "uniqueItems": true,
+      "items": { "$ref": "#/$defs/defined_life_status" },
+      "description": "达标模式的显式可接受集合；kFindBestStatus 下为空数组。"
+    },
+    "best_status": { "$ref": "#/$defs/life_status", "description": "镜像主推荐 best_moves[0]；根盘已证时为根盘状态；无推荐为 kUnknown。" },
+    "evidence_level": { "$ref": "#/$defs/evidence_level" },
+    "goal_proving_move": { "type": ["string", "null"], "pattern": "^([a-s]{2}|pass)$", "description": "当且仅当 status_goal_achieved 为 true 时非空，且恒等于 best_moves[0].move。" },
+    "status_goal_achieved": { "type": "boolean" },
+    "tiebreak_optimization_completed": { "type": "boolean" },
+    "all_candidates_evaluated": { "type": "boolean", "description": "U 已完整建立且非空、已定性集合等于 U、未决与未查均为空时为 true。" },
+    "root_optimality_confirmed": { "type": "boolean" },
+    "stop_reason": { "$ref": "#/$defs/stop_reason" },
+    "history_assumption": { "enum": ["kFreshSetup", "kVerifiedHistory", "kIncompleteKoOnly"], "description": "实际采用的历史假设；历史缺失时如实记录。" },
+    "framing_error": { "type": ["string", "null"], "enum": [null, "kRoiTooLarge", "kOpenLadderEscapeRisk", "kKoBankInfeasible", "kFrameInvariantFailed", "kHistoryFrameConflict"] },
+    "is_sente_solver": { "type": ["boolean", "null"], "description": "镜像主推荐；无推荐或不可核查时 null。" },
+    "roi_score_lead_solver": { "type": ["number", "null"], "description": "镜像主推荐的解题方视角 ROI 局部目数（目）。" },
+    "root_candidates_enumerated": { "type": "boolean", "description": "合法根着全集 U 是否完成枚举。" },
+    "legal_root_candidate_count": { "type": "integer", "minimum": 0, "maximum": 362, "description": "全集大小 |U|（含合法 pass）；未枚举时为 0。" },
+    "budget_stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_probe_queries", "focus_and_refill_queries", "tier2_queries", "fallback_queries", "total_wall_ms"],
+      "properties": {
+        "root_probe_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "focus_and_refill_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "tier2_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "fallback_queries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "total_wall_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "best_moves": {
+      "type": "array", "maxItems": 362,
+      "items": { "$ref": "#/$defs/candidate" },
+      "description": "已定性候选，按 F5 排序（best_moves[0] 为主推荐）。每手 status 非 kUnknown 且 evidence_level 非 kUnresolved。"
+    },
+    "unresolved_moves": {
+      "type": "array", "maxItems": 362,
+      "items": { "$ref": "#/$defs/candidate" },
+      "description": "已尝试但无结论的候选（status 为 kUnknown 且 evidence_level 为 kUnresolved），严禁参与排序。"
+    },
+    "unchecked_candidates": {
+      "type": "array", "maxItems": 362,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["move", "reason"],
+        "properties": {
+          "move": { "$ref": "#/$defs/move" },
+          "reason": { "enum": ["outside_roi", "budget_exhausted", "stage_quota_exhausted", "timeout", "legal_short_circuit", "not_dispatched"], "description": "最终未派发原因：ROI 外 / 总额度 / 阶段额度 / 墙钟 / 合法短路取消 / 未轮到。" },
+          "detail": { "type": ["string", "null"], "maxLength": 256 }
+        }
+      },
+      "description": "从未尝试定性的原盘合法着（含仅因 ROI 限制而未查者）。"
+    },
+    "seki_check_result": { "type": ["string", "null"], "enum": [null, "kNotSeki", "kLikelySeki", "kIndeterminate"] },
+    "seki_check_reason": { "type": ["string", "null"], "maxLength": 512, "description": "seki_check_result 为 null（未触发）时必填原因；触发时记录触发依据。" },
+    "ko_diagnostic": { "$ref": "#/$defs/ko_diagnostic" },
+    "tier2_branches": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/tier2_branch" } },
+    "query_diagnostics": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/query_diagnostic" }, "description": "每笔 analysis 查询一条；各阶段条数须与 budget_stats 一致。" },
+    "error_detail": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["field", "reason", "query_id", "actual_rules"],
+      "properties": {
+        "field": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "query_id": { "type": ["string", "null"], "maxLength": 128 },
+        "actual_rules": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "solution_sgf": { "type": "string", "maxLength": 200000, "description": "原题可重放树（FF[4]，B/W、AB/AW、PL、C，含 SQ/LB/TR/MA）；不可映射的分支在最后合法节点截断并在注释说明。" }
+  },
+  "allOf": [
+    {
+      "$comment": "终态前未进入选着：不得出现候选账本",
+      "if": { "properties": { "entered_move_selection": { "const": false } }, "required": ["entered_move_selection"] },
+      "then": {
+        "properties": {
+          "root_candidates_enumerated": { "const": false },
+          "legal_root_candidate_count": { "const": 0 },
+          "best_moves": { "maxItems": 0 },
+          "unresolved_moves": { "maxItems": 0 },
+          "unchecked_candidates": { "maxItems": 0 }
+        }
+      }
+    },
+    {
+      "$comment": "进入选着则 U 必须已枚举",
+      "if": { "properties": { "entered_move_selection": { "const": true } }, "required": ["entered_move_selection"] },
+      "then": { "properties": { "root_candidates_enumerated": { "const": true } } }
+    },
+    {
+      "$comment": "best_moves 中的候选必须已定性；unresolved_moves 中的候选必须未决",
+      "properties": {
+        "best_moves": { "items": { "properties": { "status": { "$ref": "#/$defs/defined_life_status" }, "evidence_level": { "enum": ["kRuleProven", "kEngineEstimated"] } } } },
+        "unresolved_moves": { "items": { "properties": { "status": { "const": "kUnknown" }, "evidence_level": { "const": "kUnresolved" } } } }
+      }
+    },
+    {
+      "$comment": "取消收尾的查询必须带两阶段延迟样本",
+      "properties": {
+        "query_diagnostics": {
+          "items": {
+            "if": { "properties": { "completion_reason": { "const": "cancelled" } }, "required": ["completion_reason"] },
+            "then": { "properties": { "cancel_dispatch_ms": { "type": "number" }, "stop_confirm_ms": { "type": "number" } } }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "coord": { "type": "string", "pattern": "^[a-s]{2}$" },
+    "move": { "type": "string", "pattern": "^([a-s]{2}|pass)$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "colored_move": {
+      "type": "array",
+      "prefixItems": [ { "enum": ["B", "W"] }, { "type": "string", "pattern": "^([a-s]{2}|pass)$" } ],
+      "items": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "defined_life_status": { "enum": ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead"] },
+    "life_status": { "enum": ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead", "kUnknown"] },
+    "evidence_level": { "enum": ["kUnresolved", "kEngineEstimated", "kRuleProven"] },
+    "stop_reason": {
+      "enum": [
+        "kRuleTerminated", "kSearchConverged", "kBudgetExhausted", "kTimeout", "kCancelled",
+        "kFramingUnsupported", "kEngineError", "kIncompleteHistory", "kInvalidHistory",
+        "kAmbiguousGoal", "kInvalidProblemConfig"
+      ]
+    },
+    "nullable_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "move", "status", "evidence_level", "satisfies_target", "solver_facing_label", "is_suboptimal",
+        "proof_or_probe_source", "visits_strict", "visits_lenient", "visits_equal",
+        "is_sente_solver", "roi_score_strict_solver", "roi_score_lenient_solver", "roi_score_lead_solver",
+        "missing_metric_reason", "pv"
+      ],
+      "properties": {
+        "move": { "$ref": "#/$defs/move" },
+        "status": { "$ref": "#/$defs/life_status", "description": "守方视角原始状态。" },
+        "evidence_level": { "$ref": "#/$defs/evidence_level", "description": "该候选自身真实证据等级，不因他手未决而降级。" },
+        "satisfies_target": { "type": "boolean" },
+        "solver_facing_label": { "type": "string", "maxLength": 64, "description": "解题方视角可读标签。" },
+        "is_suboptimal": { "type": "boolean" },
+        "proof_or_probe_source": { "type": "string", "minLength": 1, "maxLength": 128, "description": "规则见证名或探针 ID（如 benson_original_board / strict+lenient+equal / low_visits_gate）。" },
+        "visits_strict": { "type": "integer", "minimum": 0 },
+        "visits_lenient": { "type": "integer", "minimum": 0 },
+        "visits_equal": { "type": ["integer", "null"], "minimum": 0, "description": "均衡探针未派发时为 null。" },
+        "is_sente_solver": { "type": ["boolean", "null"] },
+        "roi_score_strict_solver": { "type": ["number", "null"], "description": "取平均前的严苛探针单探针值（解题方视角，目）。" },
+        "roi_score_lenient_solver": { "type": ["number", "null"], "description": "取平均前的宽松探针单探针值（解题方视角，目）。" },
+        "roi_score_lead_solver": { "type": ["number", "null"], "description": "按冻结聚合策略得到的排序基线（目）；缺值时 null。" },
+        "missing_metric_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 256, "description": "is_sente_solver 或任一 roi_score_* 为 null 时必填原因。" },
+        "pv": { "type": "array", "maxItems": 2000, "items": { "$ref": "#/$defs/move" } }
+      }
+    },
+    "ko_branch": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["template_id", "settled_points"],
+      "properties": {
+        "template_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "settled_points": { "type": "integer", "minimum": 0, "maximum": 361, "description": "该分支定型后的发起方子空点数。" }
+      }
+    },
+    "ko_diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["involved", "first_capture_side", "first_threat_side", "approach_extra_plies", "exchange_delta_solver", "answered_branch", "ignored_branch", "reason"],
+      "properties": {
+        "involved": { "type": "boolean" },
+        "first_capture_side": { "type": ["string", "null"], "enum": [null, "B", "W"], "description": "首提方；首提本身不决定有利方。" },
+        "first_threat_side": { "type": ["string", "null"], "enum": [null, "B", "W"] },
+        "approach_extra_plies": { "type": ["integer", "null"], "minimum": 0, "maximum": 64, "description": "缓气额外手数。" },
+        "exchange_delta_solver": { "type": ["number", "null"], "description": "交换净值（解题方视角，目）。" },
+        "answered_branch": { "$ref": "#/$defs/ko_branch", "description": "应答分支的模板 ID 与定型点数。" },
+        "ignored_branch": { "$ref": "#/$defs/ko_branch", "description": "忽略兑现分支的模板 ID 与定型点数。" },
+        "reason": { "type": ["string", "null"], "maxLength": 512, "description": "未涉及劫争或不可计价时的原因。" }
+      }
+    },
+    "tier2_branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_candidate", "reached_plies", "branch_stop_reason", "line"],
+      "properties": {
+        "root_candidate": { "$ref": "#/$defs/move" },
+        "reached_plies": { "type": "integer", "minimum": 0, "maximum": 256, "description": "从候选子盘计 0，每追加一手加 1。" },
+        "branch_stop_reason": { "enum": ["kSettled", "kRefuted", "kDepthLimit", "kBudgetExhausted", "kTimeout", "kCancelled", "kEngineError"] },
+        "line": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/colored_move" } }
+      }
+    },
+    "reference_state": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["template_set_version", "sente_dame_point", "instances"],
+      "properties": {
+        "template_set_version": { "type": "string", "minLength": 1, "maxLength": 128, "description": "清单内冻结的劫材模板集版本。" },
+        "sente_dame_point": { "type": ["string", "null"], "pattern": "^[a-s]{2}$", "description": "启用中性先手单官时的测试点；未启用为 null。" },
+        "instances": {
+          "type": "array", "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["template_id", "anchor", "orientation", "color_swapped"],
+            "properties": {
+              "template_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "anchor": { "$ref": "#/$defs/coord", "description": "实例在原盘坐标系中的锚点。" },
+              "orientation": { "type": "integer", "minimum": 0, "maximum": 7, "description": "D4 变换编号。" },
+              "color_swapped": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "query_diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "query_id", "stage", "probe_id", "history_path", "reference_state", "reference_state_reason",
+        "calibrated_komi", "max_visits_requested", "visits", "elapsed_ms", "queue_ms",
+        "completion_reason", "rules_overridden", "cancel_dispatch_ms", "stop_confirm_ms"
+      ],
+      "properties": {
+        "query_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "stage": { "enum": ["root_probe", "focus_refill", "tier2", "fallback"] },
+        "probe_id": { "enum": ["strict", "lenient", "equal"], "description": "该查询实际运行的探针盘（C++ 记录中的 single_step_refill/tier2/fallback 属于 stage，探针盘仍取本字段）。" },
+        "history_path": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/colored_move" }, "description": "完整带颜色路径：kGameHistory 的 pre_moves 前缀 + 展开路径。" },
+        "reference_state": { "$ref": "#/$defs/reference_state" },
+        "reference_state_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 256, "description": "reference_state 为 null 时的原因；非 null 时为 null。" },
+        "calibrated_komi": { "type": "number", "minimum": -400, "maximum": 400, "description": "该探针盘的实际贴目（钳制后的值）。" },
+        "max_visits_requested": { "type": "integer", "minimum": 1 },
+        "visits": { "type": "integer", "minimum": 0, "description": "实际 visits。" },
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "queue_ms": { "type": ["integer", "null"], "minimum": 0, "description": "排队耗时；未排队为 0，未记录为 null。" },
+        "completion_reason": { "enum": ["converged", "max_visits", "cancelled", "timeout", "budget_exhausted", "rules_overridden", "engine_error", "no_results"] },
+        "rules_overridden": { "type": "boolean" },
+        "cancel_dispatch_ms": { "type": ["number", "null"], "minimum": 0, "description": "request_stop 至写入 stdin 的延迟；仅取消收尾的查询非空。" },
+        "stop_confirm_ms": { "type": ["number", "null"], "minimum": 0, "description": "发出 terminate 至收到原查询终包的延迟；仅取消收尾的查询非空。" }
+      }
+    }
+  }
+}

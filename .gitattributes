@@ -1,0 +1,14 @@
+# 行尾策略：全仓文本文件统一 LF（工作区检出与提交均为 LF）。
+# bench/datasets 的 SHA256SUMS、input_sha256 与 engine_manifest.json 的 manifest_sha256
+# 均依赖平台无关的字节内容，禁止 autocrlf 改写（见 task.md T0.3 / T0.6）。
+* text=auto eol=lf
+
+# 明确的二进制类型（当前仓库未跟踪，预留以防自动探测失误）
+*.png binary
+*.jpg binary
+*.gz binary
+*.zip binary
+*.trt binary
+*.onnx binary
+*.exe binary
+*.dll binary

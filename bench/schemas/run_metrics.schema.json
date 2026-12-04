@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/run_metrics.schema.json",
+  "title": "TsumegoCore 批运行指标（run_eval_batch.py 的 --out-meta 产物）",
+  "description": "运行器对一次 tsumego-eval 批运行的实测：数据集与清单身份、评测二进制哈希、逐题提交至报告完成的墙钟、退出码。score_benchmark.py 以此作为 L3 延迟门禁的样本来源。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "tool", "os", "started_utc", "finished_utc", "eval_bin", "manifest", "dataset",
+    "submit_mode", "jobs", "problems", "exit_code"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "tool": { "type": "string", "minLength": 1 },
+    "os": { "enum": ["windows", "linux", "macos"] },
+    "python": { "type": "string", "maxLength": 32 },
+    "started_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$" },
+    "finished_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$" },
+    "eval_bin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "manifest_sha256"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "manifest_sha256": { "$ref": "#/$defs/sha256" },
+        "backend": { "type": ["string", "null"] },
+        "engine_version": { "type": ["string", "null"] },
+        "model_sha256": { "$ref": "#/$defs/nullable_sha256" }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_path", "input_sha256", "catalog_path", "catalog_sha256", "dataset_version"],
+      "properties": {
+        "input_path": { "type": "string", "minLength": 1 },
+        "input_sha256": { "$ref": "#/$defs/sha256" },
+        "catalog_path": { "type": ["string", "null"] },
+        "catalog_sha256": { "$ref": "#/$defs/nullable_sha256" },
+        "dataset_version": { "type": ["string", "null"] },
+        "sha256sums_path": { "type": ["string", "null"], "description": "冻结清单路径；传入 --sha256sums 时记录。" },
+        "sha256sums_ok": { "type": ["boolean", "null"], "description": "冻结清单复核结果；未传入时为 null。" }
+      }
+    },
+    "submit_mode": { "enum": ["sequential", "pipelined"], "description": "sequential：逐题提交至收到摘要后再提交下一题（L3 门禁口径）；pipelined：窗口为 jobs 的并发提交。" },
+    "jobs": { "type": "integer", "minimum": 1, "maximum": 1024 },
+    "problems": {
+      "type": "array",
+      "minItems": 0,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["problem_id", "line_no", "wall_ms"],
+        "properties": {
+          "problem_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "line_no": { "type": "integer", "minimum": 1 },
+          "submit_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$" },
+          "complete_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$" },
+          "wall_ms": { "type": "integer", "minimum": 0, "description": "从该题写入 stdin 至读到其摘要行的墙钟毫秒。" }
+        }
+      }
+    },
+    "exit_code": { "type": "integer", "minimum": 0, "maximum": 255, "description": "tsumego-eval 进程退出码：0 完整完成 / 1 引擎或 IO 故障 / 2 调用或配置错误；被运行器终止或异常崩溃时为 3。" },
+    "process_returncode": { "type": "integer", "minimum": -2147483648, "description": "操作系统报告的原始返回码（崩溃或被终止时可能超出 0..255）。" },
+    "stdout_lines": { "type": "integer", "minimum": 0 },
+    "stderr_tail": { "type": "array", "maxItems": 200, "items": { "type": "string" } },
+    "engine_processes": { "type": ["integer", "null"], "minimum": 0 },
+    "peak_in_flight": { "type": ["integer", "null"], "minimum": 0 },
+    "queue_peak": { "type": ["integer", "null"], "minimum": 0 },
+    "backpressure_ms_total": { "type": ["integer", "null"], "minimum": 0 }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "nullable_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+  }
+}

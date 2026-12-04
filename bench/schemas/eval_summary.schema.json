@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tsumegocore/eval_summary.schema.json",
+  "title": "TsumegoCore JSONL 评测摘要（tsumego-eval stdout，每题一行，UTF-8 + LF）",
+  "description": "与设计说明书“CLI、配置与轨迹交换格式”中的摘要示例字段一一对应：problem_id、best_status、evidence_level、best_moves、goal_proving_move、status_goal_achieved、tiebreak_optimization_completed、all_candidates_evaluated、root_optimality_confirmed、history_assumption、stop_reason。候选、预算与 SGF 随 traces.jsonl 导出。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "problem_id", "best_status", "evidence_level", "best_moves", "goal_proving_move",
+    "status_goal_achieved", "tiebreak_optimization_completed", "all_candidates_evaluated",
+    "root_optimality_confirmed", "history_assumption", "stop_reason"
+  ],
+  "properties": {
+    "problem_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "best_status": { "$ref": "#/$defs/life_status", "description": "镜像主推荐 best_moves[0]；根盘已证时为根盘状态（守方视角）；无推荐为 kUnknown。" },
+    "evidence_level": { "enum": ["kUnresolved", "kEngineEstimated", "kRuleProven"], "description": "镜像主推荐自身的证据等级；根盘已证时为该盘面证据。" },
+    "best_moves": {
+      "type": "array",
+      "maxItems": 362,
+      "items": { "$ref": "#/$defs/move" },
+      "description": "按解题方视角排序的推荐坐标（SGF 双字母，pass 为 \"pass\"）。根盘已终局时为空数组，不伪造 pass。"
+    },
+    "goal_proving_move": { "type": ["string", "null"], "pattern": "^([a-s]{2}|pass)$", "description": "当且仅当 status_goal_achieved 为 true 时非空。" },
+    "status_goal_achieved": { "type": "boolean" },
+    "tiebreak_optimization_completed": { "type": "boolean" },
+    "all_candidates_evaluated": { "type": "boolean" },
+    "root_optimality_confirmed": { "type": "boolean" },
+    "history_assumption": { "enum": ["kFreshSetup", "kVerifiedHistory", "kIncompleteKoOnly"] },
+    "stop_reason": {
+      "enum": [
+        "kRuleTerminated", "kSearchConverged", "kBudgetExhausted", "kTimeout", "kCancelled",
+        "kFramingUnsupported", "kEngineError", "kIncompleteHistory", "kInvalidHistory",
+        "kAmbiguousGoal", "kInvalidProblemConfig"
+      ]
+    }
+  },
+  "$defs": {
+    "move": { "type": "string", "pattern": "^([a-s]{2}|pass)$" },
+    "life_status": {
+      "enum": ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead", "kUnknown"]
+    }
+  }
+}

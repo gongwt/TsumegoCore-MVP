@@ -1,0 +1,936 @@
+"""Shared helpers for bench/scripts (Python 3.10+ standard library only).
+
+Contents: frozen enum vocabularies mirroring include/tsumego/v1, SGF coordinate utilities, a minimal
+SGF reader for flat problem positions, D4 + color-swap canonical keys for isomorphism checks, budget
+merging, the canonical input text behind ``input_sha256``, canonical JSON hashing behind
+``manifest_sha256``, JSONL reading and the semantic read-back assertions for TrajectoryRecord.
+"""
+from __future__ import annotations
+
+import decimal
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
+SCHEMA_DIR = REPO_ROOT / "bench" / "schemas"
+
+BOARD_SIZE = 19
+SGF_LETTERS = "abcdefghijklmnopqrs"
+
+# ---- frozen vocabularies (include/tsumego/v1/problem_report.hpp) ---------------------------------
+LIFE_STATUSES = ("kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead", "kUnknown")
+DEFINED_LIFE_STATUSES = LIFE_STATUSES[:-1]
+EVIDENCE_LEVELS = ("kUnresolved", "kEngineEstimated", "kRuleProven")
+STOP_REASONS = (
+    "kRuleTerminated", "kSearchConverged", "kBudgetExhausted", "kTimeout", "kCancelled", "kFramingUnsupported",
+    "kEngineError", "kIncompleteHistory", "kInvalidHistory", "kAmbiguousGoal", "kInvalidProblemConfig",
+)
+FRAMING_ERRORS = ("kRoiTooLarge", "kOpenLadderEscapeRisk", "kKoBankInfeasible", "kFrameInvariantFailed", "kHistoryFrameConflict")
+HISTORY_ORIGINS = ("kSetupPosition", "kGameHistory", "kKoOnlyWithoutHistory")
+HISTORY_ASSUMPTIONS = ("kFreshSetup", "kVerifiedHistory", "kIncompleteKoOnly")
+POLARITIES = ("kAuto", "kLive", "kKill")
+OBJECTIVE_MODES = ("kFindBestStatus", "kFindSatisfyingMove")
+SURVIVAL_SEMANTICS = ("kLiveInZone", "kKeepOriginalChain")
+PREFERENCE_ORDERS = ("kFavorableKoOverSeki", "kSekiOverKo")
+
+# Mirrors QueryBudgetConfig defaults (include/tsumego/v1/problem_report.hpp); a frozen manifest's
+# solver_config.default_budget replaces these for dataset validation and export.
+DEFAULT_BUDGET: dict[str, int] = {
+    "total_query_budget": 32,
+    "max_focus_queries": 4,
+    "max_tier2_queries": 20,
+    "max_fallback_queries": 18,
+    "min_candidate_visits": 30,
+    "tier2_max_plies": 4,
+    "timeout_ms": 5000,
+}
+BUDGET_KEYS = tuple(DEFAULT_BUDGET)
+BUDGET_TOTAL_HARD_CAP = 64  # 高段档总额 64 为硬上限
+
+FROZEN_ENGINE_VERSION = "1.18.2"
+FROZEN_MODEL_NAME = "kata1-b18c384nbt-s9996604416-d4316597426"
+
+COORD_RE = re.compile(r"^[a-s]{2}$")
+MOVE_RE = re.compile(r"^([a-s]{2}|pass)$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class DataError(Exception):
+    """Malformed input: dataset, trajectory or manifest violates the exchange contract."""
+
+
+# ---- coordinates -------------------------------------------------------------------------------
+def coord_to_sgf(row: int, col: int) -> str:
+    if not (0 <= row < BOARD_SIZE and 0 <= col < BOARD_SIZE):
+        raise DataError(f"coordinate out of range: ({row},{col})")
+    return SGF_LETTERS[col] + SGF_LETTERS[row]
+
+
+def sgf_to_coord(text: str) -> tuple[int, int]:
+    if not COORD_RE.fullmatch(text):
+        raise DataError(f"invalid SGF coordinate {text!r}")
+    return SGF_LETTERS.index(text[1]), SGF_LETTERS.index(text[0])
+
+
+def is_coord(text: Any) -> bool:
+    return isinstance(text, str) and COORD_RE.fullmatch(text) is not None
+
+
+def is_move(text: Any) -> bool:
+    return isinstance(text, str) and MOVE_RE.fullmatch(text) is not None
+
+
+def sorted_coords(points: Any) -> list[str]:
+    """Sort by (row, col), not lexicographically (SGF letters are column-major)."""
+    return [coord_to_sgf(r, c) for r, c in sorted(sgf_to_coord(p) for p in points)]
+
+
+def d4_transforms() -> list:
+    """The 8 symmetries of the square as (row, col) -> (row, col) functions."""
+    n = BOARD_SIZE - 1
+    return [
+        lambda r, c: (r, c),
+        lambda r, c: (c, n - r),
+        lambda r, c: (n - r, n - c),
+        lambda r, c: (n - c, r),
+        lambda r, c: (r, n - c),
+        lambda r, c: (n - r, c),
+        lambda r, c: (c, r),
+        lambda r, c: (n - c, n - r),
+    ]
+
+
+def opposite(color: str) -> str:
+    return "W" if color == "B" else "B"
+
+
+def _canonical_key(black: set, white: set, to_play: str, target: set) -> str:
+    best: str | None = None
+    for swap in (False, True):
+        b, w = (white, black) if swap else (black, white)
+        side = opposite(to_play) if swap else to_play
+        for transform in d4_transforms():
+            parts = [
+                "B:" + ",".join(f"{r},{c}" for r, c in sorted(transform(*p) for p in b)),
+                "W:" + ",".join(f"{r},{c}" for r, c in sorted(transform(*p) for p in w)),
+                "X:" + side,
+                "T:" + ",".join(f"{r},{c}" for r, c in sorted(transform(*p) for p in target)),
+            ]
+            key = ";".join(parts)
+            if best is None or key < best:
+                best = key
+    assert best is not None
+    return best
+
+
+def isomorphism_key(black: set, white: set, to_play: str, target: set) -> str:
+    """Canonical key over 8 D4 transforms x {identity, color swap (stones + side to move)}.
+
+    Any two problems with equal keys are isomorphic variants. History is deliberately excluded
+    (stricter): the same shape under any history counts as the same problem.
+    """
+    return _canonical_key(black, white, to_play, target)
+
+
+def layout_key(black: set, white: set, to_play: str) -> str:
+    """Shape only (no target): used to report same-board-different-target near duplicates."""
+    return _canonical_key(black, white, to_play, set())
+
+
+# ---- minimal SGF reader -----------------------------------------------------------------------
+class SgfSyntaxError(DataError):
+    pass
+
+
+@dataclass
+class SgfProp:
+    ident: str
+    values: list[str]
+
+
+@dataclass
+class SgfNodeLite:
+    props: list[SgfProp]
+    children: list["SgfNodeLite"] = field(default_factory=list)
+
+    def get(self, ident: str) -> list[str]:
+        for prop in self.props:
+            if prop.ident == ident:
+                return prop.values
+        return []
+
+
+def parse_sgf(text: str) -> tuple[SgfNodeLite, int]:
+    """Parse one SGF game tree. Returns (root, total node count). Raises SgfSyntaxError."""
+    pos = 0
+    total = 0
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+
+    def parse_tree() -> SgfNodeLite:
+        nonlocal pos, total
+        skip_ws()
+        if pos >= len(text) or text[pos] != "(":
+            raise SgfSyntaxError(f"expected '(' at offset {pos}")
+        pos += 1
+        root: SgfNodeLite | None = None
+        current: SgfNodeLite | None = None
+        while True:
+            skip_ws()
+            if pos >= len(text):
+                raise SgfSyntaxError("unterminated game tree")
+            ch = text[pos]
+            if ch == ";":
+                pos += 1
+                node = SgfNodeLite(props=[])
+                total += 1
+                if root is None:
+                    root = node
+                else:
+                    current.children.append(node)  # type: ignore[union-attr]
+                current = node
+                skip_ws()
+                while pos < len(text) and (text[pos].isalpha() or text[pos].isupper()):
+                    start = pos
+                    while pos < len(text) and text[pos].isalpha():
+                        pos += 1
+                    ident = text[start:pos].upper()
+                    if not ident:
+                        raise SgfSyntaxError(f"empty property identifier at offset {start}")
+                    skip_ws()
+                    values: list[str] = []
+                    while pos < len(text) and text[pos] == "[":
+                        pos += 1
+                        buf: list[str] = []
+                        closed = False
+                        while pos < len(text):
+                            c = text[pos]
+                            if c == "\\":
+                                pos += 1
+                                if pos < len(text):
+                                    escaped = text[pos]
+                                    buf.append("" if escaped == "\n" else escaped)
+                                    pos += 1
+                                continue
+                            if c == "]":
+                                pos += 1
+                                closed = True
+                                break
+                            buf.append(c)
+                            pos += 1
+                        if not closed:
+                            raise SgfSyntaxError("unterminated property value")
+                        values.append("".join(buf))
+                        skip_ws()
+                    if not values:
+                        raise SgfSyntaxError(f"property {ident} has no value")
+                    current.props.append(SgfProp(ident=ident, values=values))
+                    skip_ws()
+            elif ch == "(":
+                if root is None:
+                    raise SgfSyntaxError("nested tree before any node")
+                current.children.append(parse_tree())  # type: ignore[union-attr]
+            elif ch == ")":
+                pos += 1
+                if root is None:
+                    raise SgfSyntaxError("empty game tree")
+                return root
+            else:
+                raise SgfSyntaxError(f"unexpected character {ch!r} at offset {pos}")
+
+    root = parse_tree()
+    skip_ws()
+    if pos != len(text):
+        raise SgfSyntaxError(f"trailing content at offset {pos}")
+    return root, total
+
+
+@dataclass
+class Position:
+    board_size: int
+    to_play: str
+    black: set[tuple[int, int]]
+    white: set[tuple[int, int]]
+
+
+def _position_from_node(node: SgfNodeLite, *, allow_moves: bool) -> Position:
+    size = 19
+    sz = node.get("SZ")
+    if sz:
+        if not sz[0].isdigit():
+            raise DataError(f"SZ must be an integer, got {sz[0]!r}")
+        size = int(sz[0])
+    pl = node.get("PL")
+    if not pl or pl[0] not in ("B", "W"):
+        raise DataError("PL[B] or PL[W] is required (side to move)")
+    if size != BOARD_SIZE:
+        raise DataError(f"board size {size} is unsupported, only 19 is accepted (kInvalidProblemConfig)")
+    if not allow_moves and (node.get("B") or node.get("W")):
+        raise DataError("flat problem SGF must not contain B/W move properties")
+    occupied: dict[tuple[int, int], str] = {}
+    for ident, color in (("AB", "B"), ("AW", "W")):
+        for value in node.get(ident):
+            if value == "" or not COORD_RE.fullmatch(value):
+                raise DataError(f"{ident} contains an invalid coordinate {value!r} (SGF two-letter aa..ss expected)")
+            r, c = sgf_to_coord(value)
+            if occupied.setdefault((r, c), color) != color:
+                raise DataError(f"{coord_to_sgf(r, c)} is listed as both a black and a white stone")
+    for value in node.get("AE"):
+        if value and COORD_RE.fullmatch(value):
+            occupied.pop(sgf_to_coord(value), None)
+    black = {p for p, color in occupied.items() if color == "B"}
+    white = {p for p, color in occupied.items() if color == "W"}
+    return Position(board_size=size, to_play=pl[0], black=black, white=white)
+
+
+def position_from_flat_sgf(text: str) -> Position:
+    """Parse a flat problem position: exactly one node, setup properties only, SZ 19, PL required."""
+    root, total = parse_sgf(text)
+    if total != 1 or root.children:
+        raise DataError("flat problem SGF must contain exactly one node (no move nodes or variations)")
+    return _position_from_node(root, allow_moves=False)
+
+
+# ---- problems ----------------------------------------------------------------------------------
+@dataclass
+class ProblemView:
+    problem_id: str
+    position: Position
+    history_origin: str
+    pre_moves: list[list[str]]
+    base_position: Position | None
+    initial_ko_point: tuple[int, int] | None
+    target_coord: tuple[int, int] | None
+    target_zone: set[tuple[int, int]]
+
+
+def _check_colored_moves(moves: Any, label: str) -> list[list[str]]:
+    out: list[list[str]] = []
+    for item in moves:
+        color, move = item
+        if not is_move(move):
+            raise DataError(f"{label} contains invalid move {move!r}")
+        out.append([color, move])
+    return out
+
+
+def _chain_at(position: Position, point: tuple[int, int]) -> set[tuple[int, int]]:
+    same = position.black if point in position.black else position.white if point in position.white else set()
+    chain = {point}
+    stack = [point]
+    while stack:
+        r, c = stack.pop()
+        for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if (nr, nc) in same and (nr, nc) not in chain:
+                chain.add((nr, nc))
+                stack.append((nr, nc))
+    return chain
+
+
+def problem_view(record: dict[str, Any]) -> ProblemView:
+    """Build a ProblemView from a schema-valid problem record; raises DataError on semantic faults."""
+    position = position_from_flat_sgf(record["sgf"])
+    origin = record["history_origin"]
+    pre_moves: list[list[str]] = []
+    base_position: Position | None = None
+    initial_ko: tuple[int, int] | None = None
+    if origin == "kGameHistory":
+        pre_moves = _check_colored_moves(record["pre_moves"], "pre_moves")
+        base_position = position_from_flat_sgf(record["history_base_board"]) if "history_base_board" in record \
+            else Position(board_size=19, to_play="B", black=set(), white=set())
+        if pre_moves[0][0] != base_position.to_play:
+            raise DataError("pre_moves must start with the side to move of history_base_board")
+        for prev, nxt in zip(pre_moves, pre_moves[1:]):
+            if prev[0] == nxt[0]:
+                raise DataError("pre_moves colors must alternate")
+        if pre_moves[-1][0] == position.to_play:
+            raise DataError("the last pre_move must be played by the opponent of the side to move")
+    elif origin == "kKoOnlyWithoutHistory":
+        initial_ko = sgf_to_coord(record["initial_ko_point"])
+        if initial_ko in position.black or initial_ko in position.white:
+            raise DataError("initial_ko_point must be an empty point")
+    target_coord = sgf_to_coord(record["target_coord"]) if "target_coord" in record else None
+    if target_coord is not None and target_coord not in position.black and target_coord not in position.white:
+        raise DataError("target_coord must point to a stone (an empty target is kInvalidProblemConfig)")
+    target_zone = {sgf_to_coord(p) for p in record.get("target_zone", [])}
+    if target_coord is not None and target_zone:
+        chain = _chain_at(position, target_coord)
+        if not (chain & target_zone):
+            raise DataError("target_coord chain and target_zone are disjoint (kInvalidProblemConfig)")
+    return ProblemView(
+        problem_id=record["problem_id"], position=position, history_origin=origin, pre_moves=pre_moves,
+        base_position=base_position, initial_ko_point=initial_ko, target_coord=target_coord, target_zone=target_zone,
+    )
+
+
+def problem_keys(view: ProblemView) -> tuple[str, str]:
+    """(isomorphism key, layout-only key) for a problem."""
+    target: set[tuple[int, int]] = set(view.target_zone)
+    if view.target_coord is not None:
+        target.add(view.target_coord)
+    pos = view.position
+    return (isomorphism_key(pos.black, pos.white, pos.to_play, target),
+            layout_key(pos.black, pos.white, pos.to_play))
+
+
+def effective_budget(record: dict[str, Any], defaults: dict[str, int] | None = None) -> dict[str, int]:
+    """Frozen defaults, overridden field by field by the record's explicit ``budget`` object."""
+    out = dict(defaults or DEFAULT_BUDGET)
+    out.update(record.get("budget") or {})
+    return out
+
+
+def canonical_input_text(record: dict[str, Any], defaults: dict[str, int] | None = None) -> str:
+    """Canonical text of the normalized effective input; sha256 of its UTF-8 bytes is ``input_sha256``.
+
+    Lines are ``key=value`` joined by LF, every line LF-terminated, keys in the fixed order below.
+    Optional keys appear only when applicable. The C++ importers (T5.1/T6.1) implement the identical
+    function; bench/scripts/tests/test_trace_contract.py pins a vector for cross-language checks.
+    """
+    view = problem_view(record)
+    pos = view.position
+
+    def stones(points: set[tuple[int, int]]) -> str:
+        return ",".join(coord_to_sgf(r, c) for r, c in sorted(points))
+
+    lines = [
+        f"board_size={pos.board_size}",
+        f"to_play={pos.to_play}",
+        f"black={stones(pos.black)}",
+        f"white={stones(pos.white)}",
+        f"history_origin={view.history_origin}",
+    ]
+    if view.history_origin == "kGameHistory":
+        base = view.base_position
+        assert base is not None
+        lines += [
+            f"base_to_play={base.to_play}",
+            f"base_black={stones(base.black)}",
+            f"base_white={stones(base.white)}",
+            "pre_moves=" + ",".join(f"{c}:{m}" for c, m in view.pre_moves),
+        ]
+    elif view.history_origin == "kKoOnlyWithoutHistory":
+        lines.append("initial_ko_point=" + coord_to_sgf(*view.initial_ko_point))  # type: ignore[arg-type]
+    if view.target_coord is not None:
+        lines.append("target_coord=" + coord_to_sgf(*view.target_coord))
+    if view.target_zone:
+        lines.append("target_zone=" + stones(view.target_zone))
+    lines += [
+        f"polarity={record.get('polarity', 'kAuto')}",
+        f"survival_semantics={record.get('survival_semantics', 'kLiveInZone')}",
+        f"objective_mode={record.get('objective_mode', 'kFindBestStatus')}",
+    ]
+    if record.get("objective_mode") == "kFindSatisfyingMove":
+        lines.append("acceptable_statuses=" + "|".join(sorted(record["acceptable_statuses"])))
+    lines += [
+        f"preference_order={record.get('preference_order', 'kFavorableKoOverSeki')}",
+        f"optimize_sente_and_score={'true' if record.get('optimize_sente_and_score', True) else 'false'}",
+    ]
+    budget = effective_budget(record, defaults)
+    lines += [f"budget.{key}={budget[key]}" for key in BUDGET_KEYS]
+    return "\n".join(lines) + "\n"
+
+
+def input_sha256(record: dict[str, Any], defaults: dict[str, int] | None = None) -> str:
+    return sha256_bytes(canonical_input_text(record, defaults).encode("utf-8"))
+
+
+# ---- hashing -----------------------------------------------------------------------------------
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def canonical_number_text(value: int | float) -> str:
+    """Canonical JSON number text, shared with the C++ loader (src/engine/canonical_json.cpp).
+
+    Integers print as-is. Floats print their shortest round-trip digits expanded to plain decimal
+    notation, always with a fraction part: 2.0, 0.35, 0.00001, 10000000000000000.0. No exponent
+    notation, because printf-style and repr-style formatters disagree on when to switch to it.
+    """
+    if isinstance(value, bool):
+        raise DataError("booleans are not numbers")
+    if isinstance(value, int):
+        if not -(2 ** 63) <= value < 2 ** 63:
+            raise DataError(f"integer {value} is outside the int64 range")
+        return str(value)
+    if not math.isfinite(value):
+        raise DataError(f"non-finite number {value!r} is not allowed")
+    text = format(decimal.Decimal(repr(value)), "f")
+    return text if "." in text else text + ".0"
+
+
+# Cross-language vectors: tests/engine/manifest_loader_test.cpp asserts the same texts in C++.
+CANONICAL_NUMBER_VECTORS: tuple[tuple[int | float, str], ...] = (
+    (0, "0"), (-5, "-5"), (1000000000, "1000000000"),
+    (0.0, "0.0"), (-0.0, "-0.0"), (2.0, "2.0"), (100.0, "100.0"), (3.5, "3.5"),
+    (0.1, "0.1"), (0.08, "0.08"), (0.35, "0.35"), (0.55, "0.55"), (0.65, "0.65"),
+    (0.30000000000000004, "0.30000000000000004"),
+    (1e-05, "0.00001"), (5e-324, "0." + "0" * 323 + "5"),
+    (1e15, "1000000000000000.0"), (1e16, "10000000000000000.0"), (1e21, "1000000000000000000000.0"),
+    (1234567890123456.0, "1234567890123456.0"),
+)
+
+
+def _canonical_json(value: Any, out: list[str]) -> None:
+    if value is None:
+        out.append("null")
+    elif value is True:
+        out.append("true")
+    elif value is False:
+        out.append("false")
+    elif isinstance(value, (int, float)):
+        out.append(canonical_number_text(value))
+    elif isinstance(value, str):
+        out.append(json.dumps(value, ensure_ascii=False))
+    elif isinstance(value, dict):
+        for key in value:
+            if not isinstance(key, str):
+                raise DataError(f"object keys must be strings, got {type(key).__name__}")
+        out.append("{")
+        for index, key in enumerate(sorted(value)):  # str comparison = code point order
+            out.append(("," if index else "") + json.dumps(key, ensure_ascii=False) + ":")
+            _canonical_json(value[key], out)
+        out.append("}")
+    elif isinstance(value, (list, tuple)):
+        out.append("[")
+        for index, item in enumerate(value):
+            out.append(("," if index else ""))
+            _canonical_json(item, out)
+        out.append("]")
+    else:
+        raise DataError(f"{type(value).__name__} is not JSON-serializable")
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    """Canonical JSON: keys sorted by code point, no insignificant whitespace, non-ASCII kept raw,
+    numbers per canonical_number_text."""
+    out: list[str] = []
+    _canonical_json(value, out)
+    return "".join(out).encode("utf-8")
+
+
+def manifest_self_hash(manifest: dict[str, Any]) -> str:
+    return sha256_bytes(canonical_json_bytes({k: v for k, v in manifest.items() if k != "manifest_sha256"}))
+
+
+# ---- engine manifest semantics (shared by validate_dataset / manifest_tool / score_benchmark) ------
+# manifest key -> the config member it feeds (T0.3 "冻结配置映射").
+CONFIG_MAPPING = {
+    "max_roi_area": "framing.max_roi_area",
+    "komi_alpha": "framing.komi_alpha",
+    "closed_roi_margin": "SolverConfig::closed_roi_margin",
+    "semi_open_roi_margin_min": "SolverConfig::semi_open_roi_margin_min",
+    "semi_open_roi_margin_max": "SolverConfig::semi_open_roi_margin_max",
+    "theta_unconditional_alive": "SolverConfig::theta_unconditional_alive",
+    "theta_unconditional_dead": "SolverConfig::theta_unconditional_dead",
+    "theta_ko_alive": "SolverConfig::theta_ko_alive",
+    "theta_ko_dead": "SolverConfig::theta_ko_dead",
+    "theta_dame_neutral": "SolverConfig::theta_dame_neutral",
+    "probe_stability_max_diff": "SolverConfig::probe_stability_max_diff",
+    "suboptimal_score_gap": "SolverConfig::suboptimal_score_gap",
+    "ko_swing_alpha": "SolverConfig::ko_swing_alpha",
+    "sente_dame_enabled": "SolverConfig::enable_neutral_sente_dame_test",
+    "roi_tiebreak_conflict_policy": "SolverConfig::roi_tiebreak_conflict_policy",
+    "max_visits": "SolverConfig::default_max_visits",
+    "allow_until_depth": "SolverConfig::allow_until_depth",
+    "override_settings": "KataGoOverrideSettings",
+    "default_budget": "SolverConfig::default_budget",
+}
+
+# M0 header defaults (include/tsumego/v1/solver_config.hpp), used when a manifest has no solver_config.
+DEFAULT_SOLVER_CONFIG: dict[str, Any] = {
+    "theta_unconditional_alive": 0.65,
+    "theta_unconditional_dead": -0.65,
+    "theta_ko_alive": 0.60,
+    "theta_ko_dead": -0.60,
+    "theta_dame_neutral": 0.35,
+    "probe_stability_max_diff": 0.10,
+    "suboptimal_score_gap": 0.60,
+    "ko_swing_alpha": 2.0,
+    "closed_roi_margin": 2,
+    "semi_open_roi_margin_min": 3,
+    "semi_open_roi_margin_max": 4,
+    "max_roi_area": 64,
+    "komi_alpha": 0.55,
+    "sente_dame_enabled": True,
+    "roi_tiebreak_conflict_policy": "kUseMean",
+    "max_visits": 800,
+    "allow_until_depth": 1000000000,
+    "override_settings": {
+        "wideRootNoise": 0.08,
+        "rootPolicyTemperature": None,
+        "rootFpuReductionMax": None,
+        "rootNumSymmetriesToSample": None,
+    },
+    "default_budget": dict(DEFAULT_BUDGET),
+    "budget_presets": {"regular_total_query_budget": 32, "advanced_total_query_budget": 64},
+}
+
+
+def effective_config_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Effective framing + solver config: M0 defaults overridden by manifest.solver_config."""
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_SOLVER_CONFIG.items()}
+    for key, value in (manifest.get("solver_config") or {}).items():
+        if key in out:
+            out[key] = dict(value) if isinstance(value, dict) else value
+    return out
+
+
+def check_manifest_semantics(manifest: dict[str, Any]) -> list[str]:
+    """Cross-field rules that JSON Schema cannot express. Returns violations (empty = consistent)."""
+    errors: list[str] = []
+    engine = manifest.get("engine", {})
+    model = manifest.get("model", {})
+    platform = manifest.get("platform", {})
+    analysis = manifest.get("analysis_config", {})
+    solver = manifest.get("solver_config") or {}
+    version = engine.get("version", "")
+
+    source = engine.get("source", {})
+    kind = source.get("kind")
+    if kind == "release_asset":
+        url = source.get("url", "")
+        asset = url.rsplit("/", 1)[-1]
+        if f"/download/v{version}/" not in url or f"-v{version}-" not in asset:
+            errors.append(f"engine.source.url must point at the official v{version} release asset, got {url!r}")
+        if not source.get("archive_sha256"):
+            errors.append("release_asset source requires archive_sha256")
+    elif kind == "source_build":
+        commit = source.get("git_commit")
+        if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+            errors.append("source_build source requires the full 40-hex git_commit")
+        if source.get("git_tag") != f"v{version}":
+            errors.append(f"source_build git_tag must be v{version}, got {source.get('git_tag')!r}")
+        if not source.get("build_options"):
+            errors.append("source_build source requires build_options")
+    else:
+        errors.append(f"engine.source.kind {kind!r} is not supported")
+    backend = engine.get("backend")
+    if backend == "tensorrt" and kind != "source_build":
+        errors.append("TensorRT backend must be built from the v1.18.2 tag source (no official v1.18.2 TensorRT package exists)")
+    if backend in ("metal", "eigen", "opencl-eigen") and kind != "source_build":
+        errors.append(f"{backend} backend has no official v{version} release asset and must be a source_build")
+
+    if model.get("name") != FROZEN_MODEL_NAME:
+        errors.append(f"model.name must be the frozen phase-1 weight {FROZEN_MODEL_NAME}, got {model.get('name')!r}")
+    if model.get("file") != f"{model.get('name')}.bin.gz":
+        errors.append("model.file must be <model.name>.bin.gz")
+
+    os_name = platform.get("os")
+    expected_exe = "katago.exe" if os_name == "windows" else "katago"
+    if engine.get("executable_file") != expected_exe:
+        errors.append(f"engine.executable_file must be {expected_exe} on {os_name}")
+    expected_triplet = {"windows": "x64-windows", "linux": "x64-linux", "macos": "arm64-osx"}.get(os_name)
+    if platform.get("vcpkg_triplet") != expected_triplet:
+        errors.append(f"platform.vcpkg_triplet must be {expected_triplet} on {os_name}")
+    precision_of = {"true": "fp16", "false": "fp32", "auto": "auto"}
+    if precision_of.get(analysis.get("precision_param")) != platform.get("precision"):
+        errors.append("platform.precision must correspond to analysis_config.precision_param (true->fp16, false->fp32, auto->auto)")
+    config_file = analysis.get("file", "")
+    if re.match(r"^([A-Za-z]:|/|\\\\)", config_file) or ".." in config_file.split("/"):
+        errors.append("analysis_config.file must be a relative path inside the tree (no absolute paths, no '..')")
+    names = [dll["name"] for dll in platform.get("runtime_dlls", [])]
+    if len(names) != len(set(names)):
+        errors.append("platform.runtime_dlls has duplicate names")
+
+    if solver:
+        if solver["theta_ko_alive"] > solver["theta_unconditional_alive"]:
+            errors.append("theta_ko_alive must not exceed theta_unconditional_alive")
+        if solver["theta_ko_dead"] < solver["theta_unconditional_dead"]:
+            errors.append("theta_ko_dead must not be below theta_unconditional_dead")
+        if solver["semi_open_roi_margin_min"] > solver["semi_open_roi_margin_max"]:
+            errors.append("semi_open_roi_margin_min must not exceed semi_open_roi_margin_max")
+        if solver["default_budget"]["min_candidate_visits"] > solver["max_visits"]:
+            errors.append("default_budget.min_candidate_visits must not exceed max_visits")
+        presets = solver["budget_presets"]
+        if not (solver["default_budget"]["total_query_budget"] <= presets["advanced_total_query_budget"]):
+            errors.append("default_budget.total_query_budget must not exceed the advanced preset")
+        if presets["regular_total_query_budget"] > presets["advanced_total_query_budget"]:
+            errors.append("regular_total_query_budget must not exceed advanced_total_query_budget")
+
+    if manifest.get("manifest_sha256") != manifest_self_hash(manifest):
+        errors.append("manifest_sha256 does not match the recomputed self hash")
+    return errors
+
+
+# ---- JSONL -------------------------------------------------------------------------------------
+def _reject_constant(name: str) -> Any:
+    raise DataError(f"non-finite JSON constant {name} is not allowed")
+
+
+def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines."""
+    data = Path(path).read_bytes()
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise DataError(f"{path}: UTF-8 BOM is not allowed")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DataError(f"{path}: not valid UTF-8 ({exc})") from exc
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for number, raw in enumerate(lines, 1):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if not line.strip():
+            raise DataError(f"{path}:{number}: blank line")
+        try:
+            obj = json.loads(line, parse_constant=_reject_constant)
+        except json.JSONDecodeError as exc:
+            raise DataError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+        if not isinstance(obj, dict):
+            raise DataError(f"{path}:{number}: each line must be a JSON object")
+        yield number, line, obj
+
+
+def dump_json_line(obj: Any) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+# ---- KataGo analysis config (flat key = value, v1.18.2 config_parser.cpp subset) --------------------
+_KATAGO_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)[ \t\v\f]*=?[ \t\v\f]*(.*)$")
+
+
+def parse_katago_config(text: str) -> dict[str, str]:
+    """Parse the flat KataGo config subset: ``#`` comments, key [ = ] value, double-quoted values with
+    backslash escapes, ``#`` after an unquoted value starts a comment, duplicate keys are an error."""
+    out: dict[str, str] = {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("@"):
+            raise DataError(f"line {lineno}: @include directives are not allowed in frozen configs")
+        match = _KATAGO_LINE_RE.match(line)
+        if not match:
+            raise DataError(f"line {lineno}: cannot parse key/value pair")
+        key, rest = match.group(1), match.group(2)
+        if not rest:
+            raise DataError(f"line {lineno}: key {key!r} has no value")
+        if rest.startswith('"'):
+            buf: list[str] = []
+            i = 1
+            closed = False
+            while i < len(rest):
+                char = rest[i]
+                if char == "\\":
+                    if i + 1 >= len(rest):
+                        raise DataError(f"line {lineno}: dangling backslash")
+                    buf.append(rest[i + 1])
+                    i += 2
+                    continue
+                if char == '"':
+                    closed = True
+                    i += 1
+                    break
+                buf.append(char)
+                i += 1
+            remainder = rest[i:].strip()
+            if not closed or (remainder and not remainder.startswith("#")):
+                raise DataError(f"line {lineno}: malformed quoted value")
+            value = "".join(buf)
+        else:
+            value = rest.split("#", 1)[0].strip()
+            if not value:
+                raise DataError(f"line {lineno}: key {key!r} has no value")
+        if key in out:
+            raise DataError(f"line {lineno}: duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def parse_katago_override_settings(value: str) -> dict[str, float]:
+    """``overrideSettings`` map syntax: ``k1 = v1, k2 = v2``."""
+    out: dict[str, float] = {}
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        key, sep, raw = part.partition("=")
+        if not sep:
+            raise DataError(f"overrideSettings entry {part!r} has no '='")
+        try:
+            out[key.strip()] = float(raw.strip())
+        except ValueError as exc:
+            raise DataError(f"overrideSettings entry {part!r} is not numeric") from exc
+    return out
+
+
+# ---- status ranking (F5 StatusRank) ------------------------------------------------------------
+def status_rank(status: str, polarity: str, preference: str = "kFavorableKoOverSeki") -> int:
+    """Solver-facing rank (higher is better) of a defined defender-view status."""
+    if preference == "kSekiOverKo":
+        order_live = ["kDead", "kDefenderUnfavorableKo", "kDefenderFavorableKo", "kSeki", "kUnconditionalAlive"]
+        order_kill = ["kUnconditionalAlive", "kSeki", "kDefenderFavorableKo", "kDefenderUnfavorableKo", "kDead"]
+    else:
+        order_live = ["kDead", "kDefenderUnfavorableKo", "kSeki", "kDefenderFavorableKo", "kUnconditionalAlive"]
+        order_kill = ["kUnconditionalAlive", "kDefenderFavorableKo", "kSeki", "kDefenderUnfavorableKo", "kDead"]
+    order = order_live if polarity == "kLive" else order_kill
+    return order.index(status) + 1
+
+
+# ---- TrajectoryRecord read-back assertions ------------------------------------------------------
+def _check_stage_counts(t: dict[str, Any], errors: list[str]) -> None:
+    stats = t["budget_stats"]
+    by_stage: dict[str, int] = {}
+    for q in t["query_diagnostics"]:
+        by_stage[q["stage"]] = by_stage.get(q["stage"], 0) + 1
+    expected = {
+        "root_probe": stats["root_probe_queries"],
+        "focus_refill": stats["focus_and_refill_queries"],
+        "tier2": stats["tier2_queries"],
+        "fallback": stats["fallback_queries"],
+    }
+    for stage, count in expected.items():
+        if by_stage.get(stage, 0) != count:
+            errors.append(f"budget_stats: {stage}={count} but query_diagnostics has {by_stage.get(stage, 0)} records")
+    used = sum(expected.values())
+    if used > t["effective_budget"]["total_query_budget"]:
+        errors.append(f"budget_stats: stages sum to {used}, exceeding total_query_budget {t['effective_budget']['total_query_budget']}")
+    if len(t["query_diagnostics"]) != used:
+        errors.append(f"query_diagnostics has {len(t['query_diagnostics'])} records but budget_stats sums to {used}")
+    ids = [q["query_id"] for q in t["query_diagnostics"]]
+    if len(ids) != len(set(ids)):
+        errors.append("query_diagnostics: duplicate query_id")
+
+
+def _check_candidates(t: dict[str, Any], errors: list[str]) -> None:
+    best = t["best_moves"]
+    unresolved = t["unresolved_moves"]
+    unchecked = t["unchecked_candidates"]
+    if not t["entered_move_selection"]:
+        if best or unresolved or unchecked or t["legal_root_candidate_count"] or t["root_candidates_enumerated"]:
+            errors.append("entered_move_selection=false but a candidate ledger is present")
+        return
+    if not t["root_candidates_enumerated"]:
+        errors.append("entered_move_selection=true requires root_candidates_enumerated=true")
+    total = len(best) + len(unresolved) + len(unchecked)
+    if total != t["legal_root_candidate_count"]:
+        errors.append(f"legal_root_candidate_count={t['legal_root_candidate_count']} but ledger has {total} moves")
+    moves = [c["move"] for c in best + unresolved] + [u["move"] for u in unchecked]
+    if len(moves) != len(set(moves)):
+        errors.append("best_moves / unresolved_moves / unchecked_candidates must be pairwise disjoint")
+    if best:
+        top = best[0]
+        if t["best_status"] != top["status"]:
+            errors.append(f"best_status={t['best_status']} does not mirror best_moves[0].status={top['status']}")
+        if t["evidence_level"] != top["evidence_level"]:
+            errors.append(f"evidence_level={t['evidence_level']} does not mirror best_moves[0].evidence_level={top['evidence_level']}")
+        if t["is_sente_solver"] != top["is_sente_solver"]:
+            errors.append("is_sente_solver does not mirror best_moves[0]")
+        if t["roi_score_lead_solver"] != top["roi_score_lead_solver"]:
+            errors.append("roi_score_lead_solver does not mirror best_moves[0]")
+    else:
+        if t["best_status"] != "kUnknown" or t["evidence_level"] != "kUnresolved":
+            errors.append("no ranked candidate but best_status/evidence_level are not kUnknown/kUnresolved")
+        if t["is_sente_solver"] is not None or t["roi_score_lead_solver"] is not None:
+            errors.append("no ranked candidate but is_sente_solver/roi_score_lead_solver are not null")
+    all_evaluated = bool(best) and not unresolved and not unchecked
+    if t["all_candidates_evaluated"] != all_evaluated:
+        errors.append(f"all_candidates_evaluated={t['all_candidates_evaluated']} inconsistent with the ledger")
+    proving = t["goal_proving_move"]
+    if (proving is not None) != t["status_goal_achieved"]:
+        errors.append("goal_proving_move must be non-null exactly when status_goal_achieved is true")
+    if proving is not None:
+        if not best or best[0]["move"] != proving:
+            errors.append("goal_proving_move must equal best_moves[0].move")
+        elif best[0]["evidence_level"] != "kRuleProven":
+            errors.append("goal_proving_move must be a kRuleProven candidate")
+    if t["root_optimality_confirmed"] and proving is None:
+        errors.append("root_optimality_confirmed=true requires status_goal_achieved")
+    for c in best + unresolved:
+        metrics = (c["is_sente_solver"], c["roi_score_strict_solver"], c["roi_score_lenient_solver"], c["roi_score_lead_solver"])
+        if any(m is None for m in metrics) and c["missing_metric_reason"] is None:
+            errors.append(f"candidate {c['move']}: a metric is null but missing_metric_reason is null")
+        if all(m is not None for m in metrics) and c["missing_metric_reason"] is not None:
+            errors.append(f"candidate {c['move']}: all metrics present but missing_metric_reason is set")
+    # A value and its "missing reason" are complementary: reason is non-null exactly when the value is null.
+    for zone, reason in (("target_zone", "target_zone_reason"), ("target_chains", "target_chains_reason")):
+        if (t[zone] is None) == (t[reason] is None):
+            errors.append(f"{reason} must be non-null exactly when {zone} is null")
+    if t["seki_check_result"] is None and not t["seki_check_reason"]:
+        errors.append("seki_check_reason is required when seki_check_result is null")
+    ko = t["ko_diagnostic"]
+    if ko["involved"]:
+        if ko["exchange_delta_solver"] is None and ko["reason"] is None:
+            errors.append("ko_diagnostic: involved ko without exchange value requires a reason")
+    elif not ko["reason"]:
+        errors.append("ko_diagnostic: reason is required when no ko is involved")
+    for q in t["query_diagnostics"]:
+        if (q["reference_state"] is None) == (q["reference_state_reason"] is None):
+            errors.append(f"query {q['query_id']}: reference_state and reference_state_reason must be complementary")
+        if q["rules_overridden"] != (q["completion_reason"] == "rules_overridden"):
+            errors.append(f"query {q['query_id']}: rules_overridden must match completion_reason")
+
+
+def verify_trajectory_record(
+    t: dict[str, Any],
+    problem: dict[str, Any] | None = None,
+    defaults: dict[str, int] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> list[str]:
+    """Semantic read-back assertions for one TrajectoryRecord (schema validation is separate).
+
+    Returns a list of human-readable violations (empty when consistent). With ``problem`` the record's
+    identity hash, effective budget and history prefixes are checked against the input; with
+    ``manifest`` the manifest_sha256 is checked against the manifest's self hash.
+    """
+    errors: list[str] = []
+    _check_stage_counts(t, errors)
+    _check_candidates(t, errors)
+    if t["history_assumption"] == "kFreshSetup" and t["framing_error"] == "kHistoryFrameConflict":
+        errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
+    if problem is not None:
+        expected_input = input_sha256(problem, defaults)
+        if t["input_sha256"] != expected_input:
+            errors.append(f"input_sha256 {t['input_sha256']} does not match the problem ({expected_input})")
+        budget = effective_budget(problem, defaults)
+        if t["effective_budget"] != budget:
+            errors.append(f"effective_budget {t['effective_budget']} does not match the problem's merged budget {budget}")
+        view = problem_view(problem)
+        if t["resolved_polarity"] is not None and problem.get("polarity", "kAuto") != "kAuto" \
+                and t["resolved_polarity"] != problem["polarity"]:
+            errors.append("resolved_polarity contradicts the explicit problem polarity")
+        if t["objective_mode"] != problem.get("objective_mode", "kFindBestStatus"):
+            errors.append("objective_mode differs from the problem")
+        if t["survival_semantics"] != problem.get("survival_semantics", "kLiveInZone"):
+            errors.append("survival_semantics differs from the problem")
+        if t["preference_order"] != problem.get("preference_order", "kFavorableKoOverSeki"):
+            errors.append("preference_order differs from the problem")
+        if problem.get("objective_mode") == "kFindSatisfyingMove" \
+                and sorted(t["acceptable_statuses"]) != sorted(problem["acceptable_statuses"]):
+            errors.append("acceptable_statuses differ from the problem")
+        if view.target_coord is not None and t["target_coord"] != coord_to_sgf(*view.target_coord):
+            errors.append("target_coord differs from the problem")
+        if view.history_origin == "kGameHistory":
+            if t["history_assumption"] == "kFreshSetup":
+                errors.append("kGameHistory problem exported with history_assumption=kFreshSetup")
+            if t["history_assumption"] == "kVerifiedHistory":
+                for q in t["query_diagnostics"]:
+                    prefix = [list(m) for m in view.pre_moves]
+                    if [list(m) for m in q["history_path"][:len(prefix)]] != prefix:
+                        errors.append(f"query {q['query_id']}: history_path does not start with the problem's pre_moves")
+        elif t["history_assumption"] != "kFreshSetup" and view.history_origin == "kSetupPosition":
+            errors.append("kSetupPosition problem exported with history_assumption != kFreshSetup")
+    if manifest is not None:
+        expected_manifest = manifest.get("manifest_sha256")
+        if expected_manifest is None or t["manifest_sha256"] != expected_manifest:
+            errors.append("manifest_sha256 differs from the loaded manifest")
+    return errors
