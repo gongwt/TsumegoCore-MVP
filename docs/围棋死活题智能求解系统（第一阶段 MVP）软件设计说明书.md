@@ -1,7 +1,7 @@
 | 文档属性 | 内容说明 |
 | :--- | :--- |
 | **项目代号** | `TsumegoCore-MVP`（Phase 1：敏捷验证引擎） |
-| **文档版本** | v1.14 M0 冻结与复核尾项闭环版（2026-12-02）。对齐 v1.13 复核尾项：统一 `ISolveProgressSink` 在 `sink != nullptr` 时正常完成或取消排空结束后、`co_return SolveReport` 前**恰好回调 1 次**终态 `SolveStage::kCompleted`（事件须在同步回调内完成按值复制再交显示线程、返回后零回调，D3）；同步精确描述与写盘顺序一致的两类可达强停恢复点（D2）。运行结果待实现验证。 |
+| **文档版本** | v1.15（2026-12-03）。本版统一预算、数据落盘、构框覆盖率、协议解析和分类验收口径。M0 基线对应提交 `1fb8ad7`；Schema、生产求解器和实机门禁按任务清单实施。 |
 | **文档权责** | **第一阶段（Phase 1 MVP）架构、契约与验收唯一依据**；研发任务拆解、分工与排期唯一事实来源见 [task.md](../task.md)；[《围棋死活题精准求解方案by google carbon》](./围棋死活题精准求解方案by%20google%20carbon.md) 仅作为长期研究路线与 Phase 2 演进参考 |
 | **开发语言与标准** | **C++20**（Linux GCC $\ge 12$ / Clang $\ge 15$、Windows MSVC $\ge 19.34$ [VS 2022 v143 + `/utf-8` `/Zc:__cplusplus` `/permissive-`]、macOS Homebrew LLVM/GCC $\ge 12$，均须校验 `<stop_token>`/`std::jthread`） |
 | **核心技术路线** | 边界可验证的自适应铁壁死活框 + 按需三态可控劫材注入（逐盘独立配平） + 局部 ROI（显式含 `pass`）约束 + KataGo `v1.18.2`（`b18c384nbt`）并行分析引擎 + 全流程预算受控显式子树与聚焦验证 |
@@ -35,7 +35,7 @@
   * **Linux / Windows / macOS 三平台工具链兼容**：
     * **Windows x64（开发与生产部署）**：Visual Studio 2022（`MSVC >= 19.34` / Toolset `v143`），CMake 强制注入 `/utf-8`（统一源码与执行字符集为 UTF-8）、`/Zc:__cplusplus`、`/permissive-`、`NOMINMAX` 与 `WIN32_LEAN_AND_MEAN`；文件 I/O 统一经 `std::filesystem::path`（UTF-8 / Wide API 转换或应用程序 UTF-8 Manifest ActiveCodePage），确保含中文路径与题名在非 UTF-8 系统代码页下不乱码、不失配；
     * **Linux x64（开发与生产部署）**：GCC $\ge 12$ 或 Clang $\ge 15$；
-    * **macOS Apple Silicon（本地开发）**：若默认 Apple Clang 对 `std::jthread`/`std::stop_token` 支持不完整，需在 CMake 中强制检出或切换 Homebrew LLVM/GCC $\ge 12$。
+    * **macOS Apple Silicon（本地开发）**：CMake 配置时编译探测所需 C++20 特性。若 Apple Clang 未通过，使用支持这些特性的 Homebrew LLVM/GCC，在新的构建目录显式指定 `CMAKE_CXX_COMPILER` 后重新配置。
 * **核心依赖组件**：
   * **构建工具**：CMake ($\ge 3.25$) + Ninja + vcpkg（明确维护 `x64-windows`、`x64-linux`、`arm64-osx` 三类 triplet 锁定基线）。
   * **JSON 处理**：`simdjson`（每条读协程复用单实例 `simdjson::ondemand::parser` 与带 `SIMDJSON_PADDING` 的缓冲区）+ `nlohmann/json`（构造请求）。
@@ -166,6 +166,7 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
        $$\Delta_{\text{target}} = s_D \cdot \bigl(S_{\text{alive}} - S_{\text{ROI}}\bigr), \quad \text{Komi}_{\text{calibrated}}^{(p)} = \operatorname{clamp}_{[-400, +400]}\Bigl(\operatorname{round}_{0.5}\bigl((A_B^{(p)} - A_W^{(p)}) + \Delta_{\text{target}} + \delta_{\text{sente}}^{(p)}\bigr)\Bigr)$$
        其中防守方为黑时 $s_D = +1$、为白时 $s_D = -1$；$\delta_{\text{sente}}^{(p)}$ 为可选中性先手单官的显式修正项（对称模板下为 `0`）。
    * 推导：若 ROI 全部分配，守方占 x 点时黑方局部差为 s_D(2x − S_ROI)。活、死两种终局的黑方差中点为 s_D(S_alive + S_dead − S_ROI)，取 S_dead≈0 即得上式。白贴目从黑方总差中扣除一次；已含贴目的全盘 scoreLead 不再扣贴目。遇公气按两端实际黑白面积差取中点，中立点贡献 0，pass 无坐标贡献。保存参考态、原始值、半目取整值及钳制值。
+   * 数值回归：非 ROI 黑 110 点、白 98 点，ROI 面积 24、守方 8 子、空点 10，α=0.55、单官修正为 0。守黑时存活子空 13.5，修正 −10.5，白贴 1.5；棋子、外围点数与守方同时换色后白贴 −1.5。无劫控制题检查模板切换后的死活结论，外围参考差改变时各盘贴目可不同。
    * 在调参集变动 α、ROI 边界和劫材模板，检查无劫控制题与黑白对换。参考态无法计价、钳制改变基线或同一控制题随模板翻转时，停用该配置的探针定性。单题的必要探针不可信则返回未决；独立原盘规则见证仍有效。
 
 ---
@@ -175,6 +176,7 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
 
 1. **劫材价值下界与模板四步自动验证**：
    * 在远离 ROI 的隔离填充区内嵌入大块接不归 / 大龙生死级单向本身劫材模块，单边默认配置最多 **3 枚阶梯劫材**（覆盖紧气劫、缓一/二气劫）。每类模板显式记录其参考定型点数（供 F2 逐探针贴目配平）与黑白对称变体。
+   * 每个模板用原盘坐标系给出可重放布局、占点、保护区和参考分支。分别在每个实际探针盘核算 ROI、墙、背景和互不干扰的模板空间。计分器在同一外围边界下重放应答与忽略兑现两条线，用发起方视角比较两定型局部的子空净差。未定型、循环、依赖区外或无法独立计价时返回 `kKoBankInfeasible`。探针中目标的存活/死亡仍须通过 F4 访问门禁和 F5 矩阵。
    * **模板四步可执行验证**（每枚实例化劫材必须全部通过，否则返回 `FramingError::kKoBankInfeasible`）：
      1. **发起合法性**：劫材发起点在 `chinese-ogs` 规则下为合法着法；
      2. **合法应答与参考定型封闭性**：对手存在唯一/明确合法应答，应答后该劫材形成可重复、与 ROI 局部战斗完全独立的定型结果，且不改变 ROI 与其他劫材的气数或眼位；
@@ -192,328 +194,17 @@ tests/               # 规划中的单元测试、协议回包样例、SGF 回�
 ### 功能点 F4：领域层解耦契约、全流程统一预算与严格证明短路 (`SearchController`)
 **职责**：在 Solver 领域层与 Phase 2 解耦；在 Phase 1 内部以统一预算账本编排 KataGo `v1.18.2`（`b18c384nbt`）并发探针、逐候选访问门禁补查、原盘规则复验、严格证明短路与回退全扫。
 
-#### 关键 C++20 接口契约定义
-```cpp
-namespace tsumego::v1 {
+<a id="solver-contract"></a>
 
-template <typename T, typename E>
-using Expected = tl::expected<T, E>; // 锁定 vcpkg tl-expected，零异常跨层传错
+#### C++20 公共契约与盘面术语
+C++ 类型、签名和初值以 `namespace tsumego::v1` 头文件为准。本文定义行为；JSONL 的持久化字段由[交换格式](#exchange-format)规定，导出器负责把题目、报告和诊断信息组装成一条可复核记录。
 
-enum class Color : uint8_t { kEmpty = 0, kBlack = 1, kWhite = 2 };
-
-struct Coord {
-    uint8_t row = 0; // 0..18，第 1 路起或从左上角 (0,0) 起，全仓统一固定映射至 SGF aa..ss
-    uint8_t col = 0;
-};
-
-struct MoveOrPass {
-    uint16_t index = 361; // 0..360 为 row * 19 + col；361 表示 pass；固定坐标序即 index 升序
-    constexpr bool is_pass() const noexcept { return index == 361; }
-    auto operator<=>(const MoveOrPass&) const = default;
-};
-
-struct ColoredMove {
-    Color color = Color::kBlack;
-    MoveOrPass move;
-};
-
-struct BitMask361 {
-    std::array<uint64_t, 6> words{}; // 覆盖 361 个交叉点（<bit> std::popcount / std::countr_zero）
-};
-
-struct BoardState {
-    uint8_t board_size = 19; // 默认且一期仅支持 19；非 19 触发 StopReason::kInvalidProblemConfig
-    BitMask361 black_stones;
-    BitMask361 white_stones;
-    std::optional<Coord> simple_ko_point;
-    uint64_t position_hash = 0; // 含黑白子与行棋/历史关键域，chinese-ogs PSK 由 BoardHistory 维护
-};
-
-struct ErrorDetail {
-    std::string field;                        // 触发问题的字段或阶段（如 "board_size" / "acceptable_statuses" / "rules"）
-    std::string reason;                       // 结构化可读错误说明
-    std::optional<std::string> query_id;      // 引擎报错时关联的 KataGo query_id
-    std::optional<std::string> actual_rules;  // KataGo 替换规则警告返回时的实际 rules 字符串
-};
-
-enum class ProblemPolarity : uint8_t {
-    kAuto = 0, // 自动推断（目标块与攻守角色唯一可解时解析为 kLive/kKill，歧义则返回 kAmbiguousGoal）
-    kLive = 1, // 做活题（解题方 = 防守方）
-    kKill = 2  // 杀棋题（解题方 = 进攻方）
-};
-
-enum class QueryObjectiveMode : uint8_t {
-    kFindBestStatus     = 0, // 默认：求当前极性下的最高生死等级（如做活求净活、杀棋求净死）
-    kFindSatisfyingMove = 1  // 达标模式（如“至少成劫”）：求一手落入 acceptable_statuses 集合的达标着
-};
-
-enum class SurvivalSemantics : uint8_t {
-    kLiveInZone        = 0, // 允许弃子后在 target_zone 内重活（默认，兼容倒脱靴）
-    kKeepOriginalChain = 1  // 必须保住原 target_chains 存活
-};
-
-enum class LifePreferenceOrder : uint8_t {
-    kFavorableKoOverSeki = 0, // 默认：净活 > 守方有利劫 > 双活 > 守方不利劫 > 净死
-    kSekiOverKo          = 1  // 可选覆写：净活 > 双活 > 守方有利劫 > 守方不利劫 > 净死
-};
-
-enum class HistoryOrigin : uint8_t {
-    kSetupPosition        = 0, // 纯摆子新起题（以当前盘面建立新的 PSK 历史起点）
-    kGameHistory          = 1, // 延续实战历史（须提供 history_base_board + pre_moves 并通过原盘+加框盘双重核验）
-    kKoOnlyWithoutHistory = 2  // 仅有摆子与 initial_ko_point、缺失完整可重放前序历史
-};
-
-enum class HistoryAssumption : uint8_t {
-    kFreshSetup       = 0, // 以当前摆子态作为唯一历史起点
-    kVerifiedHistory  = 1, // 已重放并核验前序历史、盘面、行棋方与禁着一致
-    kIncompleteKoOnly = 2  // 仅有劫点且缺失完整 PSK 历史（默认返回 kIncompleteHistory）
-};
-
-// 原始生死状态统一采用【守方视角】定义；对外展示时另按解题方极性转换为解题方收益表述
-enum class LifeStatus : uint8_t {
-    kUnconditionalAlive    = 5, // 守方净活
-    kDefenderFavorableKo   = 4, // 守方有利劫（杀棋题中对攻方不利）
-    kSeki                  = 3, // 双活
-    kDefenderUnfavorableKo = 2, // 守方不利劫（杀棋题中对攻方有利）
-    kDead                  = 1, // 守方净死
-    kUnknown               = 0  // 未决（严禁参与极值排序，须单独隔离）
-};
-
-using LifeStatusMask = uint8_t; // 显式可接受状态位掩码（杜绝数值猜题意）
-
-constexpr LifeStatusMask ToStatusBit(LifeStatus s) noexcept {
-    return static_cast<LifeStatusMask>(1u << static_cast<uint8_t>(s));
-}
-constexpr LifeStatusMask kValidDefinedStatusMask =
-    ToStatusBit(LifeStatus::kDead) |
-    ToStatusBit(LifeStatus::kDefenderUnfavorableKo) |
-    ToStatusBit(LifeStatus::kSeki) |
-    ToStatusBit(LifeStatus::kDefenderFavorableKo) |
-    ToStatusBit(LifeStatus::kUnconditionalAlive);
-
-enum class EvidenceLevel : uint8_t {
-    kUnresolved      = 0, // 未决（超时/预算耗尽/低访问未补查/构框不支持/历史缺失/目标歧义/配置非法/双活结构未判清）
-    kEngineEstimated = 1, // 引擎有限预算估计（所有经探针/PV/ROI搜索得出的结论上限均在此级）
-    kRuleProven      = 2  // 原盘确定性规则直接证明（原题根盘面或原盘合法落子后未加框子盘面的独立规则核验）
-};
-
-enum class StopReason : uint8_t {
-    kRuleTerminated       = 0,  // 根盘命中终局，或候选证明成功触发合法短路
-    kSearchConverged      = 1,  // 引擎探针与深化已收敛
-    kBudgetExhausted      = 2,  // 全局查询预算耗尽
-    kTimeout              = 3,  // 墙钟超时
-    kCancelled            = 4,  // 调用方取消整题；成功短路取消兄弟查询仅记入子查询轨迹
-    kFramingUnsupported   = 5,  // 死活框、劫材库不可无损构造或加框历史重放冲突
-    kEngineError          = 6,  // 底层引擎异常
-    kIncompleteHistory    = 7,  // 仅有劫点且无法确认结论独立于缺失的 PSK 前序历史
-    kInvalidHistory       = 8,  // pre_moves 原盘重放所得盘面/行棋方/禁着与题面声明不一致
-    kAmbiguousGoal        = 9,  // kAuto 无法唯一解析目标块、守方颜色或攻防极性
-    kInvalidProblemConfig = 10  // 非 19 路、非法盘面、显式极性矛盾、非法目标或非法达标掩码；附 error_detail
-};
-// 并发多原因裁决优先级（高者优先）：
-// kInvalidProblemConfig > kInvalidHistory > kAmbiguousGoal > kIncompleteHistory >
-// kRuleTerminated > kCancelled > kFramingUnsupported > kEngineError >
-// kTimeout > kBudgetExhausted > kSearchConverged
-
-enum class FramingError : uint8_t {
-    kRoiTooLarge          = 1,
-    kOpenLadderEscapeRisk = 2,
-    kKoBankInfeasible     = 3,
-    kFrameInvariantFailed = 4,
-    kHistoryFrameConflict = 5  // 原始历史有效，但加框探针盘重放 pre_moves 冲突
-};
-
-struct QueryBudgetConfig {
-    uint32_t total_query_budget = 32;           // 全流程总查询硬上限（覆盖根探针+聚焦/低访问补查+Tier-2+回退）
-    uint32_t max_focus_queries = 4;             // C++ 显式急所聚焦与低访问补查优先额度
-    uint32_t max_tier2_queries = 20;            // Tier-2 深化上限
-    uint32_t max_fallback_queries = 18;         // 回退全扫上限（仍受 total_query_budget 剩余额度约束）
-    uint32_t min_candidate_visits = 30;         // 初始参考值：每 (候选 × 必需探针) 进入 F5 矩阵的最低 visits（200题调参集标定冻结）
-    uint32_t tier2_max_plies = 4;               // 显式验证的初始深度（从候选子盘算起），入 manifest
-    uint32_t timeout_ms = 5000;
-};
-
-struct BudgetUsageStats {
-    uint32_t root_probe_queries = 0;
-    uint32_t focus_and_refill_queries = 0;      // 急所聚焦 + 低访问必需探针补查
-    uint32_t tier2_queries = 0;
-    uint32_t fallback_queries = 0;
-    uint32_t total_wall_ms = 0;
-    std::vector<MoveOrPass> unchecked_candidates; // 已完整枚举但尚未尝试定性的原盘合法着，含仅因 ROI 限制而未查者
-};
-
-struct TsumegoProblem {
-    BoardState initial_board;
-    Color to_play;
-    ProblemPolarity polarity = ProblemPolarity::kAuto;
-    QueryObjectiveMode objective_mode = QueryObjectiveMode::kFindBestStatus;
-    LifeStatusMask acceptable_statuses = 0;     // kFindSatisfyingMove 时必填（如“守方至少成劫”显式指定可接受位掩码）
-    SurvivalSemantics survival_semantics = SurvivalSemantics::kLiveInZone;
-    LifePreferenceOrder preference_order = LifePreferenceOrder::kFavorableKoOverSeki;
-    bool optimize_sente_and_score = true;       // 是否承诺在最高生死等级内继续完成先手与 ROI 目数优选
-    HistoryOrigin history_origin = HistoryOrigin::kSetupPosition;
-    std::optional<BoardState> history_base_board;
-    std::vector<ColoredMove> pre_moves;         // kGameHistory 必填带颜色前序着法序列（与 KataGo moves 协议对齐）
-    std::optional<Coord> initial_ko_point;
-    std::optional<Coord> target_coord;
-    std::optional<BitMask361> target_zone;
-    QueryBudgetConfig budget;
-};
-
-struct MoveEvalSummary {
-    MoveOrPass move;
-    LifeStatus status = LifeStatus::kUnknown;               // 守方视角原始状态
-    EvidenceLevel evidence_level = EvidenceLevel::kUnresolved; // 该候选自身真实证据等级（不因他手未决而被降级）
-    bool satisfies_target = false;                          // 在 kFindSatisfyingMove 下是否落入 acceptable_statuses
-    std::optional<bool> is_sente_solver;                           // 解题方是否先手定型
-    std::optional<double> roi_score_lead_solver;                     // 解题方视角 ROI 局部目数期望（越大对解题方越有利）
-    std::string solver_facing_label;                        // 解题方视角可读标签（如杀棋题将 kDefenderUnfavorableKo 译为“攻方有利劫”）
-    bool is_suboptimal = false;
-    std::vector<MoveOrPass> pv;
-};
-
-struct SolveReport {
-    std::optional<ProblemPolarity> resolved_polarity; // kAuto 唯一解析后的实际极性（kLive/kKill），歧义时为空
-    LifeStatus best_status = LifeStatus::kUnknown;    // 有主推荐时镜像其状态；根盘已证时为根盘状态（守方视角）
-    EvidenceLevel evidence_level = EvidenceLevel::kUnresolved; // 镜像主推荐；根盘已证时为该盘面证据
-    std::optional<MoveOrPass> goal_proving_move;      // 当且仅当 status_goal_achieved == true 时非空，按 F5 规则指明 kRuleProven 证明着（kFindSatisfyingMove 证明成功时恒等于 best_moves[0].move）
-    bool all_candidates_evaluated = false;            // 原盘全集已建立、非空且每手均获定性
-    bool root_optimality_confirmed = false;           // 仅在能严格证明不存在更高等级且满足本次同级优选要求时为 true（达标仅证出非最高档或仅引擎估计全覆盖时均为 false）
-    StopReason stop_reason = StopReason::kBudgetExhausted;
-    HistoryAssumption history_assumption = HistoryAssumption::kFreshSetup;
-    bool status_goal_achieved = false;                // 是否存在原盘 kRuleProven 候选证明当前查询目标成立（达标模式证出非最高档时此项为 true，但 root_optimality_confirmed 仍可为 false）
-    bool tiebreak_optimization_completed = false;     // 本次排序所需比较已完成；可含引擎估计
-    std::optional<FramingError> framing_error;
-    std::optional<ErrorDetail> error_detail;          // 非空用于 kInvalidProblemConfig / kInvalidHistory / kEngineError 等结构化排障
-    std::optional<bool> is_sente_solver;                     // 镜像主推荐着法 best_moves[0].is_sente_solver
-    std::optional<double> roi_score_lead_solver;               // 镜像主推荐着法 best_moves[0].roi_score_lead_solver
-    std::vector<MoveEvalSummary> best_moves;          // 包含原盘 kRuleProven 候选（免受访问门禁限制）及通过访问门禁且已定性的引擎估计候选
-    std::vector<MoveEvalSummary> unresolved_moves;    // 单独隔离保存的超时/低访问/未决引擎候选
-    BudgetUsageStats budget_stats;
-    SgfTree solution_sgf;
-    TrajectoryRecord flywheel_record;                 // 显式继承 goal_proving_move、单候选证据级、all_candidates_evaluated、root_optimality_confirmed 与 manifest 哈希
-};
-
-// ---------------- 预留只读进度观测契约（WP-4 预留，WP-6/二期人机交互消费） ----------------
-enum class SolveStage : uint8_t {
-    kProblemParsed     = 0,
-    kRootRuleCheck     = 1,
-    kFramed            = 2,
-    kRootProbesRunning = 3,
-    kRefillAndFocus    = 4,
-    kTier2Verifying    = 5,
-    kFallbackSweep     = 6,
-    kCompleted         = 7
-};
-
-struct SolveProgressEvent {
-    SolveStage stage = SolveStage::kProblemParsed;
-    uint32_t queries_used = 0;
-    uint32_t total_query_budget = 0;
-    uint32_t elapsed_ms = 0;
-    std::optional<MoveOrPass> tentative_best_move; // 仅原盘合法候选（绝不含探针人工着法），仅作过程展示提示
-    LifeStatus tentative_status = LifeStatus::kUnknown;
-    EvidenceLevel tentative_evidence = EvidenceLevel::kUnresolved; // 不得将估计态抬升为 kRuleProven
-};
-
-class ISolveProgressSink {
-public:
-    virtual ~ISolveProgressSink() = default;
-    // 只读、非阻塞、noexcept：在求解器 Asio strand 上同步触发，严禁阻塞或修改求解状态/预算/排序/短路行为；
-    // 1) 调用方生命周期：`sink` 为非拥有裸指针，调用方必须保持 `*sink` 在整个 `async_solve` 协程生命周期内有效——
-    //    包括收到取消信号后的 `Cancelling` / `Draining` 排空期间，直至 `async_solve` 协程返回（`co_return SolveReport` 或退出）；
-    //    `async_solve` 返回后求解器保证零进一步 `on_progress` 回调，调用方可安全析构 `sink`；
-    // 2) 终态派发与返回后静默：当 `sink != nullptr` 时，无论正常完成还是取消排空（`Cancelling` / `Draining`）结束，
-    //    求解器在 `co_return SolveReport` 前恰好同步回调 1 次终态 `SolveStage::kCompleted` 事件，随后停止回调；
-    // 3) 事件引用与跨线程转发：`const SolveProgressEvent&` 仅在本次同步 `on_progress` 调用期间有效；
-    //    跨线程适配器必须在同步 `on_progress` 回调内完成按值复制 `SolveProgressEvent`，再交给显示线程；
-    // 4) 慢消费者隔离与合并：终端/UI 等慢 I/O 严禁直接在求解 strand 执行；适配器须在 strand 外维护“最新覆盖单槽位（latest-wins）”缓冲，
-    //    消费者未及时消费时允许合并/丢弃中间非终态帧，但终态 `SolveStage::kCompleted` 必须送达且不得被覆盖丢失；
-    // 5) `problem_id` 由上层 service/CLI 适配器在各自的 Sink 实例中绑定，不侵入 `TsumegoProblem` 领域结构。
-    virtual void on_progress(const SolveProgressEvent& event) noexcept = 0;
-};
-
-// Phase 1 与 Phase 2 领域层解耦的核心 C++20 Concept（零 KataGo DTO 泄露）
-// 兼容两参默认调用（sink = nullptr 零开销）与三参进度观测调用；同一确定性回包下两者的 SolveReport 必须完全一致
-template <typename S>
-concept TsumegoSolverBackend = requires(
-    S& solver, const TsumegoProblem& problem, std::stop_token st, ISolveProgressSink* sink) {
-    { solver.async_solve(problem, st) } -> std::same_as<boost::asio::awaitable<SolveReport>>;
-    { solver.async_solve(problem, st, sink) } -> std::same_as<boost::asio::awaitable<SolveReport>>;
-};
-
-// ---------------- 以下为 Phase 1 内部 KataGo v1.18.2 客户端契约 ----------------
-
-struct KataGoOverrideSettings {
-    double wide_root_noise = 0.08;
-    std::optional<double> root_policy_temperature;
-    std::optional<double> root_fpu_reduction_max;
-    std::optional<uint32_t> root_num_symmetries_to_sample;
-};
-
-struct KataGoQuery {
-    std::string query_id;
-    std::string rules = "chinese-ogs";          // 锁定 AREA + KO_POSITIONAL
-    BoardState initial_framed_board;            // 固定初始死活框盘面（kGameHistory 时为通过加框重放核验的 framed_history_base_board）
-    std::vector<ColoredMove> moves;             // 仅用于 kSetupPosition(展开路径) 或双重核验通过的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
-    Color initial_player = Color::kBlack;
-    Color defender_color = Color::kBlack;       // 供适配器将 BLACK 视角归一化为防守方视角（杀棋题中与 initial_player 相反）
-    float calibrated_komi = 0.0f;               // 针对本探针盘独立计算，0.5 步长对齐，范围 [-400, +400]
-    uint32_t max_visits = 800;
-    bool include_ownership = true;
-    bool include_moves_ownership = true;
-    KataGoOverrideSettings override_settings;
-    std::vector<MoveOrPass> allow_moves_black;  // ROI ∪ 黑方发起／兑现及应答白方劫材点 ∪ (启用时的中性先手单官点) ∪ {"pass"}
-    std::vector<MoveOrPass> allow_moves_white;  // ROI ∪ 白方发起／兑现及应答黑方劫材点 ∪ (启用时的中性先手单官点) ∪ {"pass"}
-    uint32_t allow_until_depth = 1000000000;    // v1.18.2 协议上限，每次查询均设置，覆盖探针整个搜索深度
-};
-
-struct MoveEvalInfo {
-    MoveOrPass move;
-    uint32_t visits = 0;
-    double winrate_defender = 0.0;              // Adapter 基于 BLACK 视角及 defender_color 归一化为防守方视角
-    double score_lead_defender = 0.0;
-    double policy_prior = 0.0;
-    std::vector<MoveOrPass> pv;
-    std::optional<std::array<float, 361>> ownership_defender;
-};
-
-struct KataGoResult {
-    uint32_t root_visits = 0;                   // 来自 KataGo rootInfo.visits（补查单步子查询时直接绑定为该候选 m 在探针 p 上的实际 visits）
-    double root_winrate_defender = 0.0;
-    double root_score_lead_defender = 0.0;
-    std::optional<std::array<float, 361>> root_ownership_defender; // 来自顶层 ownership；提前终止或缺失时为 nullopt
-    std::vector<MoveEvalInfo> move_infos;
-    bool no_results = false;                    // KataGo 返回 noResults=true（含合法取消提前终止）
-    bool was_cancelled = false;                 // 本次查询由 std::stop_token 取消并以终包收尾
-};
-
-enum class EngineErrorCode : uint8_t {
-    kRulesOverridden          = 1, // KataGo 发出 rules 替换警告，作废本查询与该题引擎路径
-    kProcessCrashed           = 2, // 子进程异常退出或看门狗触发重启
-    kWriteFailed              = 3, // 管道写入失败
-    kReadFailed               = 4, // 管道读取或 JSON 解析失败
-    kCancelTimeout            = 5, // 发送 terminate 后 Draining 超时
-    kQueueBackpressureTimeout = 6, // 在途排队超时
-    kProtocolError            = 7  // 启动握手 / Manifest 校验 / 协议字段异常
-};
-
-struct EngineError {
-    EngineErrorCode code = EngineErrorCode::kProtocolError;
-    std::string message;
-    std::optional<std::string> query_id;
-    std::optional<std::string> actual_rules;
-};
-
-class IKataGoClient {
-public:
-    virtual ~IKataGoClient() = default;
-    virtual boost::asio::awaitable<Expected<KataGoResult, EngineError>> async_analyze(
-        const KataGoQuery& query, std::stop_token st) = 0;
-};
-
-} // namespace tsumego::v1
-```
+| 边界 | 约定与定义位置 |
+| --- | --- |
+| 盘面与历史 | **原题根盘**是输入局面，**原盘候选子盘**是它合法走一步后的局面，**探针盘**含人工墙或劫材，**ROI** 是探针允许搜索的局部区域。坐标和 pass 使用同一固定规范序。`BoardState::position_hash` 由棋盘状态机按棋子布局更新；位置全局同形（PSK）用历史布局判重。搜索置换表（TT）另由控制器与 `BoardHistory` 组合行棋方、简单劫点、完整历史及探针/目标/搜索配置。布局相同、行棋方不同必须有相同布局键、不同 TT 键。M0 的 `position_hash` 注释待 WP-1 同步。[基础类型](../include/tsumego/v1/types.hpp) |
+| 求解输入与结果 | `TsumegoSolverBackend` 同时支持两参和带观察器的三参 `async_solve`，返回 `boost::asio::awaitable<SolveReport>`。守方状态、解题方排序、每手证据、证明着及最优性分别表示。输入校验和中止原因沿用 `StopReasonPriority`；多个原因并发时，保留已观察到的次要故障、查询 ID 及阶段供诊断。[领域契约](../include/tsumego/v1/problem_report.hpp) |
+| 只读观察器 | 调用方持有非空 `ISolveProgressSink` 至协程返回，包含取消排空期。每次交付报告（含超时、引擎错误和取消）均在返回前同步派发恰好一次 `kCompleted`，之后零回调。事件仅在本次回调有效；跨线程在回调内值复制，慢 I/O 在 strand 外合并中间帧并保留终态。无报告的未捕获异常经异步调用的异常通道交付；宿主进程被终止时由调用端检测断连。 |
+| 配置与引擎 | `SolverConfig` 保存求解默认值。KataGo 查询、分析响应、显式错误和两阶段取消限于引擎适配层；领域头可脱离引擎头独立使用。[求解配置](../include/tsumego/v1/solver_config.hpp) · [引擎接口](../include/tsumego/v1/engine_client.hpp) |
 
 #### 全流程统一预算、访问门禁与严格证明短路流程
 1. **全局预算账本（`QueryBudgetTracker`）**：
@@ -525,7 +216,7 @@ public:
    * **原盘规则独立复验（免受访问门禁限制）**：对已选中核查的原盘合法根着（含搜索发现的候选着法），在未加框原盘执行该步落子后调用 F1 确定性算子；一旦原盘独立复验通过，**该候选直接获得 `kRuleProven` 并直接进入 `best_moves` 候选集，不受 KataGo 访问数门禁限制**（例如原盘已证杀，即便引擎仅访问 1 次且无补查预算，也必须保留该证杀候选）。
    * **逐 `(候选着法 × 必需探针)` 访问数与归属度门禁（仅作用于引擎估计路径）**：
      * 对未获原盘 `kRuleProven` 的候选着法 $m$，进入 F5 引擎定性矩阵前必须检查其在**所有必需探针**（基础判别需 $\mathcal{B}_{\text{strict}}$ 与 $\mathcal{B}_{\text{lenient}}$，打劫细分还需 $\mathcal{B}_{\text{equal}}$）上的记录是否同时满足：`visits(m, p) >= min_candidate_visits` 且 `ownership_defender.has_value()`。
-     * 对已选入核查的候选，若任一必需探针不足：预算允许时发增量单步子查询（`moves = pre_moves + [m]`）补查；**由于补查回包的 `move_infos` 描述的是对手应手，适配器必须读取新根的 `KataGoResult::root_visits`（`rootInfo.visits`）与顶层 `KataGoResult::root_ownership_defender`（是否非空）并绑定至 `(m, p)`**！若预算不足，或补查因超时/取消提前结束导致实际 `root_visits < min_candidate_visits` 或 `!root_ownership_defender.has_value()`，该候选仍进入 `unresolved_moves`（`kUnknown` + `kUnresolved`），严禁强行定性。
+     * 对已选入核查的候选，若任一必需探针不足：预算允许时发增量单步子查询（`moves = pre_moves + [m]`）补查，每笔继承该探针冻结的 `max_visits`（初值 800），记录请求上限和实际 visits，派发即计一次；**由于补查回包的 `move_infos` 描述的是对手应手，适配器必须读取新根的 `KataGoResult::root_visits`（`rootInfo.visits`）与顶层 `KataGoResult::root_ownership_defender`（是否非空）并绑定至 `(m, p)`**！若预算不足，或补查因超时/取消提前结束导致实际 `root_visits < min_candidate_visits` 或 `!root_ownership_defender.has_value()`，该候选仍进入 `unresolved_moves`（`kUnknown` + `kUnresolved`），严禁强行定性。
 3. **Tier-2 预算受控显式子树验证与严格证明短路**：
    * **历史保真与防误复用置换表**：始终固定通过加框重放核验的 `framed_history_base_board` 并增量传递 `moves`；Zobrist 置换表键混入棋盘状态 + 行棋方 + 简单劫禁点 + PSK 路径位置哈希。
    * 对可能成为主推荐且存在探针冲突、关键公气或待核验抵抗的候选，按当前目标排序，依次核查 PV 首应、能提目标／破眼／提劫的合法应手，再核查引擎所列其余应手（同优先级按坐标）。每个子查询绑定候选、探针及完整历史路径，使用该探针冻结的 max_visits（初值 800），实际 visits 和 ownership 仍须过门禁。最多展开 tier2_max_plies 层，达到定型、反驳、深度或预算边界即回传。定型检测使用 F5 的有界关键应手检查，每次追加一手消耗深度；到界即返回未判清，不递归重启验证预算。
@@ -542,7 +233,7 @@ public:
        （无论是否开启先手与目数优选，`status_goal_achieved == true` 均为必要前提；关闭优选时达成严格证明目标即可短路，开启优选时须同时完成同级优选，时间或额度耗尽可按相应原因自然退出。注意：`kFindSatisfyingMove` 证出非理论最高档时允许按本公式结束达标查询，但绝不因此将 `root_optimality_confirmed` 置 `true`，详见 F5。）
      * **AND 节点（对手回合，作用于当前分支）**：仅当对手在原盘独立复验下证出一手推翻当前分支命题的规则反驳着法时（仅剪该层兄弟，深层见证不授予根候选 kRuleProven），才可短路取消对手的其余应手。
 4. **回退全扫（Fallback Sweep）的预算截断规则**：
-   * 达标模式在没有任何已定性且满足 acceptable_statuses 的候选时触发；求最佳模式在没有已定性候选，或已有候选均为解题方排序最低档时触发。回退核查尚缺证据的 ROI 内原盘合法着及 pass，按 F4 优先序补齐必要探针，复用同一候选／探针／历史已有的合格结果。每个请求占一份余额，不按候选个数计费。例如余额为 2 且三份证据均缺时先查严苛、宽松，若出现翻转且均衡探针无额度，该手记未决；未派发的其他候选仍登记为未查。
+   * 达标模式在没有任何已定性且满足 acceptable_statuses 的候选时触发；求最佳模式在没有已定性候选，或所有已定性候选逐手均等于当前极性的理论最低已定性档时触发。回退核查尚缺证据的 ROI 内原盘合法着及 pass，按 F4 优先序补齐必要探针，复用同一候选／探针／历史已有的合格结果。每个请求占一份余额，不按候选个数计费。例如余额为 2 且三份证据均缺时先查严苛、宽松，若出现翻转且均衡探针无额度，该手记未决；未派发的其他候选仍登记为未查。
    * 需要的队列全部处理或已按上述条件无需启动回退，且没有因超时或额度截断必需工作时，可返回 kSearchConverged（有限搜索自然结束）。有必需工作因限额未做时返回 kBudgetExhausted，先到墙钟期限则 kTimeout。保留可用候选及其证据。
 
 ---
@@ -564,13 +255,13 @@ public:
 
    | $\mathcal{B}_{\text{strict}}$ (0 vs 3) | $\mathcal{B}_{\text{lenient}}$ (3 vs 0) | $\mathcal{B}_{\text{equal}}$ (2 vs 2，按需) | 空间归属度（阈值初值，随 `b18c384nbt` 标定冻结）与共享结构校验 | 定性结果（守方视角）与证据级上限 |
    | :--- | :--- | :--- | :--- | :--- |
-   | 目标存活 | 目标存活 | — | $\overline{O}_{\text{target}} \ge 0.65$，且（无公气中立触发 **或** `CheckSekiStructure == kNotSeki`） | `kUnconditionalAlive` (`kEngineEstimated`) |
-   | 目标存活 | 目标存活，两个探针的目标归属均值差绝对值 < 0.1 | — | 公气中立触发（$\overline{O}_{\text{target}} \ge 0.60$、$\overline{O}_{\text{attacker\_inner}} \le -0.60$、$\lvert O_{\text{dame}}\rvert < 0.35$）**且** `CheckSekiStructure == kLikelySeki` | `kSeki` (`kEngineEstimated`) |
+   | 目标存活 | 目标存活，且两探针目标归属均值差的绝对值小于 `probe_stability_max_diff` | — | $\overline{O}_{\text{target}} \ge 0.65$，且（无公气中立触发 **或** `CheckSekiStructure == kNotSeki`） | `kUnconditionalAlive` (`kEngineEstimated`) |
+   | 目标存活 | 目标存活，两探针目标归属均值差的绝对值小于 `probe_stability_max_diff` | — | 公气中立触发（$\overline{O}_{\text{target}} \ge 0.60$、$\overline{O}_{\text{attacker\_inner}} \le -0.60$、$\lvert O_{\text{dame}}\rvert < 0.35$）**且** `CheckSekiStructure == kLikelySeki` | `kSeki` (`kEngineEstimated`) |
    | 目标死亡（$\le -0.60$） | 目标存活（$\ge +0.60$） | **合法单劫交换后守方保住目标** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态守方占优 | `kDefenderFavorableKo` (`kEngineEstimated`) |
    | 目标死亡（$\le -0.60$） | 目标存活（$\ge +0.60$） | **合法单劫交换后攻方杀净目标** | $\overline{O}_{\text{target}}$ 随劫材反转，均衡态攻方占优 | `kDefenderUnfavorableKo` (`kEngineEstimated`) |
    | 目标死亡 | 目标死亡 | — | $\overline{O}_{\text{target}} \le -0.65$ | `kDead` (`kEngineEstimated`) |
    | 其余模糊/冲突/低访问/`kIndeterminate`/构框失败 | — | — | 不满足置信条件或双活结构未判清 | `kUnknown` (**`kUnresolved`**) |
-   两探针同活但目标归属均值差绝对值达到稳定性阈值（初值 0.1）时先深化，仍有冲突则未决。两者均落在 [0.60, 0.65) 且无双活结构见证时属于灰区。归属均值无量纲，局部目差以目计，两者阈值分别标定。
+   两探针同活但目标归属均值差绝对值达到稳定性阈值（初值 0.1）时先深化；仍有冲突或深化预算不足则未决。判据先于同活两行。例如均值 0.69、0.82 即使都达到净活阈值，也须进入深化。两者均落在 [0.60, 0.65) 且无双活结构见证时属于灰区。归属均值无量纲，局部目差以目计，两者阈值分别标定。
 
 2. **隔离未决、全局最优性严格真值表与全分支主推荐排序（`LexicographicRanker`）**：
    * **第 0 步：未决候选隔离、`all_candidates_evaluated` 与 `root_optimality_confirmed` 精确真值表**
@@ -606,14 +297,14 @@ public:
        * **顺序不变性与提前短路边界**：当**参与排序的候选集合及其评估结果相同**时，所有规则均以**固定棋盘坐标序（`MoveOrPass` 规范索引升序，即 `(row, col)` 升序、`pass` 置末）**作为最终破平键，保证异步回包顺序不改变首选坐标；若在 `optimize_sente_and_score == false` 且存在多个可证成功着法时触发合法提前短路取消其余兄弟查询（改变了实际入围排序的候选集合），允许返回率先完成证明的着法，仍须严格满足 `best_moves[0].move == goal_proving_move` 与 `kRuleProven` 契约（见 S2b）。
      * **规则 1（达标查询以证明成功结束：`objective_mode == kFindSatisfyingMove && status_goal_achieved == true`，无论 `optimize_sente_and_score` 开关）**：
        * **主推荐必须具有达标证明**：将全部**已证达标着**（`evidence_level == kRuleProven && satisfies_target == true`）置于 `best_moves` 最前，并强制保持 `SolveReport::goal_proving_move == best_moves[0].move`、`SolveReport::evidence_level == kRuleProven`；
-       * 当 **`optimize_sente_and_score == true`** 时：在**已证达标着之间**按完整四级字典序（`StatusRank` 降序 → `is_sente_solver` 优先 → `roi_score_lead_solver` 降序 → PV 最简明 → 固定棋盘坐标序升序）排定 `best_moves[0]`；未获证明的候选（即便 `kEngineEstimated` 预计多得 1 目）仍可排在已证达标着之后作为参考（保持其真实 `kEngineEstimated`），**绝不得取代 `best_moves[0]`**；
+       * 当 **`optimize_sente_and_score == true`** 时：在**已证达标着之间**按完整四级字典序（`StatusRank` 降序 → `is_sente_solver` 优先 → `roi_score_lead_solver` 降序 → PV 最简明（按规则 2 的整组可比条件）→ 固定棋盘坐标序升序）排定 `best_moves[0]`；未获证明的候选（即便 `kEngineEstimated` 预计多得 1 目）仍可排在已证达标着之后作为参考（保持其真实 `kEngineEstimated`），**绝不得取代 `best_moves[0]`**；
        * 当 **`optimize_sente_and_score == false`** 时：若首个已证达标着率先返回并合法短路取消其余候选，则直接推荐该率先完成的已证达标着（被取消候选按实际回包记入 `unresolved_moves` 或 `unchecked_candidates`）；若多个已证达标着均已返回参与排序，则按 `StatusRank` 降序 → 固定棋盘坐标序升序选定唯一 `best_moves[0]`。
      * **规则 2（开启同级优选的其余模式：`optimize_sente_and_score == true` 且不属规则 1，即 `kFindBestStatus` 全部场景及 `kFindSatisfyingMove && !status_goal_achieved`）**：
        * 对全部已定性候选按以下四级字典序排定 `best_moves`（统一取最大，最后以固定棋盘坐标序升序破平）：
          1. 达标标记（仅 `kFindSatisfyingMove`：`satisfies_target == true` 优先）及 `StatusRank` 降序；
          2. `is_sente_solver` 优先（先手 > 后手）；
-         3. `roi_score_lead_solver` 降序（同级落后超过 `0.6` 目则标 `is_suboptimal = true`）；
-         4. `evidence_level` 降序（`kRuleProven > kEngineEstimated`）→ PV 最简明（步数更少）→ 固定棋盘坐标序升序。
+         3. `roi_score_lead_solver` 降序（在同一证明资格、达标等级、生死等级和先后手比较组内，相对组内最高可比较目差严格落后超过 `suboptimal_score_gap`（初值 0.6 目）时标 `is_suboptimal = true`；整组跳过目差键时不标）；
+         4. `evidence_level` 降序（`kRuleProven > kEngineEstimated`）→ PV 最简明（并列组各手的探针、visits 上限和截断规则一致才比较步数，否则整组跳过）→ 固定棋盘坐标序升序。
        * **双字段防混淆契约**：在 `kFindBestStatus && status_goal_achieved == true && optimize_sente_and_score == true` 下，若同级估计收益更高的候选 B（`kEngineEstimated`，如预计多得 1 目）排在已证候选 A（`kRuleProven`）之前成为 `best_moves[0]`，则允许推荐 B，同时 `SolveReport::evidence_level` 必须如实填写 **`best_moves[0]` 自身的 `kEngineEstimated`**，而 **`SolveReport::goal_proving_move` 明确指向最优已证着法 A**（A 在 `best_moves` 中保持 `kRuleProven`），彻底杜绝调用方将 B 误读为已证明着法；当 `status_goal_achieved == false` 时（S8、S9），`SolveReport::evidence_level = best_moves[0].evidence_level`、`goal_proving_move = std::nullopt`、`root_optimality_confirmed = false`。
      * **规则 3（关闭同级优选的其余模式：`optimize_sente_and_score == false` 且不属规则 1，补齐一期常规引擎估计路径）**：
        * **3a（`kFindBestStatus && status_goal_achieved == true`）**：以达到最高可证档的 `kRuleProven` 候选置顶（触发合法短路时返回率先证出最高档者；多手均已返回排序时按固定棋盘坐标序升序破平），`best_moves[0].move == goal_proving_move`、`SolveReport::evidence_level = kRuleProven`；
@@ -640,9 +331,11 @@ public:
 
 ---
 
+<a id="exchange-format"></a>
+
 ### CLI、配置与轨迹交换格式（一期）
 
-批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果（输入同时兼容 LF `\n` 与 Windows CRLF `\r\n` 行尾，输出固定采用 UTF-8 + LF `\n`；Windows 下 `stdin`/`stdout` 使用二进制模式或显式剥离 `\r`，避免文本模式破坏跨平台管道；遇到无法解析的非法 JSON 行时默认向 `stderr` 记录行号并以退出码 `2` 中止，防止静默漏题）。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；省略可选参数时取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
+批处理 CLI 规划为每行读一条 UTF-8 JSON 题目，每行输出一条带相同 problem_id 的结果（输入同时兼容 LF `\n` 与 Windows CRLF `\r\n` 行尾，输出固定采用 UTF-8 + LF `\n`；Windows 下 `stdin`/`stdout` 使用二进制模式或显式剥离 `\r`，避免文本模式破坏跨平台管道；遇到无法解析的非法 JSON 行时默认向 `stderr` 记录行号并以退出码 `2` 中止，防止静默漏题）。输入用 sgf 携带 19 路题面与行棋方，target_coord / target_zone 用 SGF 双字母原盘坐标，pass 单独编码为 "pass"。history_origin、polarity、survival_semantics 与 objective_mode 使用 F4 枚举名；预算按下列规则解析，其他省略的可选参数取 TsumegoProblem 默认值。显式题目字段与 SGF 冲突按 kInvalidProblemConfig 返回。kGameHistory 同时提供基础盘和带颜色的前序着法。单题状态由 stop_reason 表示；批处理成功产出每条结果时进程退出 0，调用／配置文件错误退出 2，引擎或 I/O 故障导致不能完成批次退出 1。SDK 保留完整 SolveReport，CLI 输出以下摘要并将候选、预算及 SGF 随详细轨迹导出。
 
 输入示例：19 路左上角黑块围出 bb、db 两个独立单点眼，目标为 cb，黑行。
 
@@ -656,14 +349,31 @@ public:
 {"problem_id":"corner-two-eyes","best_status":"kUnconditionalAlive","evidence_level":"kRuleProven","best_moves":[],"goal_proving_move":null,"status_goal_achieved":false,"tiebreak_optimization_completed":false,"all_candidates_evaluated":false,"root_optimality_confirmed":false,"history_assumption":"kFreshSetup","stop_reason":"kRuleTerminated"}
 ```
 
+**输入预算。** 导入器在构造 `TsumegoProblem` 前保留 JSON 字段是否显式提供。逐字段从冻结的 `SolverConfig::default_budget` 起步，覆盖题目输入（JSONL 的可选 `budget` 对象；SGF 导入按 SGF 属性、sidecar 顺序覆盖），最后覆盖显式 CLI 参数。省略字段继承，显式 32 可覆盖默认 64；非法值按配置错误处理。SDK 已构造的 `TsumegoProblem::budget` 为生效值。规范化摘要包含全部生效预算。盲测输入在冻结时写明普通 32 / 高段 64 的 `budget.total_query_budget`，两组共享其余冻结参数；一次批运行覆盖 500 题，运行器校验档位且不传全批覆盖。评分 catalog 与答案仅供评分器使用。
+
+**冻结配置映射。** Manifest 的 `max_roi_area`（64）、`komi_alpha`（0.55）是构框配置，M0 头文件尚无对应成员，交由构框配置加载器承接。`ko_swing_alpha` 对应 `SolverConfig::ko_swing_alpha`（2.0）；`sente_dame_enabled` 对应 `enable_neutral_sente_dame_test`（初值 true）；`max_visits` 对应 `default_max_visits`（800）。预算的高段总额 64 是硬上限；阶段上限和墙钟仍逐项生效。记录实际启用值和生效的分析配置文件 SHA-256，并将启动覆盖项连同参数值写入 manifest；模板与参数均独立于题集答案。
+
 | 格式 | 必填字段与冻结时点 |
 | --- | --- |
 | engine_manifest.json · WP-3 | schema_version（整数），engine（标签、源码提交或预编译包来源、构建选项、可执行文件 ELF/`.exe` SHA-256），model（完整文件名、来源、文件 SHA-256），platform（OS 与架构 [Linux/Windows/macOS]、硬件、GPU 驱动/后端及精确版本、精度、编译器 [GCC/Clang/MSVC]、Boost 及 Windows 随附 CUDA/cuDNN/TensorRT/MSVC 运行时 DLL 版本），analysis_config（规则、BLACK 视角、并行度、最大在途、队列上限、TensorRT engine cache 路径）。每种平台对应实际产物。 |
 | engine_manifest.json · 盲测前 | 冻结模板与配置版本、ROI 上限与边界、先手单官开关、α、稳定性与定性阈值、min_candidate_visits、max_visits、untilDepth、噪声和拓宽参数、tier2_max_plies、ROI 目差聚合方法及探针排序冲突策略、各阶段及总查询预算和墙钟。计算完整清单的 SHA-256。 |
-| TrajectoryRecord · 每题一条 JSONL | schema_version、problem_id、manifest_sha256、目标区／目标串、极性、语义、模式和可接受集合，报告中各枚举与布尔字段，合法根着枚举是否完成、全集大小、候选及未查原因。完整候选记录包含原盘坐标、状态、证据及规则见证或探针 ID、各探针 visits、先手／局部目差（可空）、PV。每手另存 `roi_score_strict_solver`、`roi_score_lenient_solver`（数值或 null，单位为目，使用 F5 同一掩码与解题方视角，均为取平均前的单探针值）。缺值保留原因，不以零填补。 |
+| TrajectoryRecord · 每题一条 JSONL | schema_version、problem_id、input_sha256、manifest_sha256、目标区／目标串、极性、语义、模式和可接受集合，报告中各枚举与布尔字段，合法根着枚举是否完成、全集大小、候选及未查原因。完整候选记录包含原盘坐标、状态、证据及规则见证或探针 ID、各探针 visits、先手／局部目差（可空）、PV。每手另存 `roi_score_strict_solver`、`roi_score_lenient_solver`（数值或 null，单位为目，使用 F5 同一掩码与解题方视角，均为取平均前的单探针值）。缺值保留原因，不以零填补。 |
 | 轨迹中的诊断信息 | 每笔查询的阶段、历史路径、探针及其参考态、实际贴目、耗时、完成或取消原因；劫争附首提方、先找劫材方、缓气额外手数（可空）及交换损益。Tier-2 每条结束的分支记录 `reached_plies`（非负整数，从候选子盘计 0，每追加一手加 1）与 `branch_stop_reason`（定型、反驳、达到深度、查询额度耗尽、墙钟超时、取消或引擎错误，按实际触发事件记录）。整题另存各阶段用量、stop_reason、构框错误（可空）和可重放 SGF。历史缺失时记录实际假设。 |
 
-S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_move 找到已证 A。若要统计“已证理论最高档”，每题有至少一手获原盘规则见证且达到当前极性最高档时计一次，以进入选着阶段的题数为分母；同时单列以全部题目为分母的根最优率与根盘直接终局数。
+**轨迹导出字段与数据来源**
+
+下列为落盘契约，M0 的 `TrajectoryRecord` 只是其中一个数据源。
+
+| JSONL 字段 | 唯一取值来源和读回要求 |
+| --- | --- |
+| `problem_id`、`input_sha256`、`manifest_sha256`、`effective_budget` | 批处理上下文、规范化有效输入、已加载清单及最终 `TsumegoProblem::budget`。保留各阶段上限、总额度、最低访问、深度与墙钟。 |
+| `target_zone`、`target_chains`、`entered_move_selection` | F1 解析后的区掩码与目标原串坐标；控制器首次进入原盘合法根着枚举时置标志，之前返回的题为 false。尚无目标时留 null 并记原因。 |
+| `budget_stats`、`unchecked_candidates` | 已结算的 `SolveReport::budget_stats` 给各阶段实耗；从合法根着账本导出未查着、原盘坐标和最终未派发原因（如 ROI 外、额度、墙钟或合法短路）。与已定性和已尝试未决集合核对。 |
+| `query_diagnostics`、`tier2_branches` | 调度器在派发时绑定查询 ID、完整带颜色历史路径、探针与可重放参考态、请求 visits 上限；收尾时补实际 visits、耗时、贴目及完成原因。可用清单内模板 ID 加实例位置引用参考态。保留原错误的阶段/查询关联。 |
+| `candidates`、`seki_check_result`、`ko_diagnostic` | 候选分类器记录逐手证据、逐探针 ROI 目差、双活触发原因与结构三态；模板计分器记录应答/忽略两分支、各自定型点数与交换净值。未触发或不可计价的诊断量留 null 并注明原因。 |
+| `solution_sgf`、结果标志与中止信息 | 从最终 `SolveReport` 导出原盘可重放树、主推荐自身证据、证明着和中止原因。引擎附加统计仅供诊断；全局 `scoreStdev` 不作 ROI 目差置信区间，`noResultValue` 不作规则证明。 |
+
+S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_move 找到已证 A。若要统计“已证理论最高档”，每题有至少一手获原盘规则见证且达到当前极性最高档时计一次，以 `entered_move_selection=true` 的实际题数为分母；同时单列以全部题目为分母的根最优率与根盘直接终局数。
 
 ---
 
@@ -704,7 +414,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      out_dir/
      ├── run_meta.json          # manifest_sha256、CLI 参数、起止时间与汇总计数（兼作 --resume 校验基准）
      ├── checkpoint.jsonl       # 单题最后落盘提交账本（problem_id、input_sha256、manifest_sha256、required_artifacts）
-     ├── summary.jsonl          # 机器可读全量摘要（含 input_sha256，与上文 v1.9 JSONL 格式兼容）
+     ├── summary.jsonl          # 机器可读全量摘要（含 input_sha256，兼容本节 JSONL 评测摘要）
      ├── summary.csv            # UTF-8 表格汇总（默认无 BOM，可选 `--csv-bom` 兼容 Windows Excel 直接双击打开）
      ├── traces.jsonl           # 完整 TrajectoryRecord 诊断轨迹
      ├── sgf/<problem_id>.sgf   # 每题独立带标注教学变化图（经 `.tmp` 原子替换落盘，保留目录层级）
@@ -738,10 +448,12 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
 * **问题描述**：异步全双工管道 JSON 拆包粘包、`terminate` 晚到残余包泄漏、跨线程 resume 协程竞态、以及取消派发与引擎实际停算延迟混淆。
 * **攻关方案**：
   1. 每客户端用单线程 executor 或 strand 串行管理请求表与 FIFO 写队列，同时最多一个 async_write。请求标识含进程代次，重启隔离旧回包。池大小、最大在途数与排队上限入 manifest，队满时背压，排队时间计入墙钟。
-  2. stop_callback 只投递取消。请求依次进入 Running、Cancelling、Draining、Closed，正常完成可从 Running 直接关闭。按原 (id, turnNumber) 的 isDuringSearch=false 收尾，包括 noResults=true；terminate 命令回显只记录收悉。每个请求仅完成一次，忽略已关闭请求的迟到包。写失败、子进程退出或取消超时，回收该代未完成请求并返回 `EngineError`。收到 rules 替换警告即作废该查询并排空回包，终止该题的引擎路径，丢弃受污染或不完整的引擎估计并将相关候选移入 `unresolved_moves`（未派发者留在 `unchecked_candidates`），仅保留独立取得的原盘 `kRuleProven` 候选；最终写入 `stop_reason = kEngineError` 与 `error_detail`（含 `actual_rules` 与 `query_id`）。[v1.18.2 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md#terminate)
+  2. stop_callback 只投递取消。请求依次进入 Running、Cancelling、Draining、Closed，正常完成可从 Running 直接关闭。按原 (id, turnNumber) 的 isDuringSearch=false 收尾，包括 noResults=true；terminate 命令回显只记录收悉。每个请求仅完成一次，忽略已关闭请求的迟到包。写失败、子进程退出或取消超时，回收该代未完成请求并返回 `EngineError`。收到 rules 替换警告即作废该查询并排空回包，终止该题的引擎路径，丢弃受污染或不完整的引擎估计并将相关候选移入 `unresolved_moves`（未派发者留在 `unchecked_candidates`），仅保留独立取得的原盘 `kRuleProven` 候选；单独触发时写入 `stop_reason = kEngineError`，并发时按 `StopReasonPriority` 选定主原因；保留 `error_detail`（含 `actual_rules` 与 `query_id`）。[v1.18.2 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md#terminate)
   3. **Manifest 校验、Windows 进程托管与看门狗**：启动时校验冻结的 `b18c384nbt` 权重 SHA-256 与 KataGo `v1.18.2` 版本号，定期空闲发送 `clear_cache`，异常热重启；兼容 **Linux（TensorRT 10 / CUDA+cuDNN）、Windows（TensorRT 10 / CUDA+cuDNN，开发回退 OpenCL/Eigen）与 macOS（Metal / Eigen）** 三平台后端。**Windows 部署专项要求**：① 通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管 `katago.exe` 防止异常退出留下孤儿显存占用，并以 `CREATE_NO_WINDOW` 禁止子进程弹窗；② TensorRT 后端启动阶段须先完成 engine cache 预热后再放行线上/批处理计时流量，避免 Windows 首次编译 TRT 缓存触发 5 秒单题超时；③ 管道拆帧器兼容 `\r\n`（CRLF）。
 
 ---
+
+**协议错误与视角。** T3.2 读取单数 `warning`。`field="rules"` 的规则替换告警后可能继续收到高 visits 分析包；污染查询须排空至原终包，相关估计作废。有 ID 的 `error` 按关联请求收尾；无 ID 且无法归属时记进程代次故障，结清该代在途请求，保留独立规则证据。批次能否完成按 CLI 退出契约裁决。控制请求 ID 与分析 ID 全局防碰撞，控制回显只确认收悉。锁定最终生效的 `reportAnalysisWinratesAs=BLACK`，历史分析禁止启用 `ignorePreRootHistory`，启动时核验配置与覆盖值。客户端执行 F4 派发顺序，引擎 `priority` 沿用默认值。`allowMoves.untilDepth` 接受 1 至 1,000,000,000。普通落子重复禁着与 pass 分设规则样例。[KataGo 分析协议](https://github.com/lightvector/KataGo/blob/v1.18.2/docs/Analysis_Engine.md) · [v1.18.2 解析器](https://github.com/lightvector/KataGo/blob/v1.18.2/cpp/command/analysis.cpp)
 
 ## 五、 验证准备规划与任务分解引用
 
@@ -775,16 +487,16 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      2. **`kKill + kSekiOverKo` 用例**：断言排序严格反转守方覆写序列，`kDefenderFavorableKo` 排在 `kSeki` 之前；
      3. **`kFindSatisfyingMove` 非法掩码用例**：空集合（`0`）、含 `ToStatusBit(kUnknown)` 或含未定义高位比特均返回 `StopReason::kInvalidProblemConfig`；
      4. 杀棋题结果为 `kDefenderUnfavorableKo` 时，断言 `solver_facing_label` 明确显示为对攻方（解题方）有利。
-   * **原盘 `kRuleProven` 范围、免门禁直通与反例**：
+   * <a id="original-proofs"></a>**原盘 `kRuleProven` 范围、免门禁直通与反例**：
      1. 原盘 Benson 净活与 `kKeepOriginalChain` 原盘提空判死可获 `kRuleProven`；
      2. **原盘证杀免访问门禁用例**：`kKeepOriginalChain` 下原盘已证提空目标串、但 KataGo 仅给 1 visit 且无补查预算 → 断言必须保留 `kDead` + `kRuleProven` 进入 `best_moves`；
      3. `kLiveInZone` 下“目标区 1 空点紧邻区外守方两眼活棋”与“仅攻方外墙净活而目标仍可重活”反例绝不触发静态 `ProvenDead`；
      4. **“人工墙参与成活”**与**“仅一条 PV 应对线成活”**两条反例断言绝不得升级为 `kRuleProven`，且 `TrajectoryRecord::evidence_level` 同步记录为 `kEngineEstimated`。
-   * **双活结构校验三项必测用例**：
+   * <a id="seki-cases"></a>**双活结构校验三项必测用例**：
      1. 已有两眼、外侧有公气 → 判 `kUnconditionalAlive`；
      2. **首手落子后尚无两眼、外侧有中立公气，但后续守方能独立做活** → 断言绝不得仅凭公气判 `kSeki`；
      3. 标准相互依存双活 → 正常预算下识别为 `kSeki`（`kEngineEstimated`）。
-   * **低访问数门禁与补查回包必测用例**：
+   * <a id="refill-cases"></a>**低访问数门禁与补查回包必测用例**：
      1. “严苛探针访问充分、宽松探针仅 1 次访问、剩余预算为 0” → 断言绝不得据此判劫，该候选必须进入 `unresolved_moves`（`kUnknown` + `kUnresolved`）；
      2. **“补查单步子查询提前结束，返回 `root_visits < min_candidate_visits`（或 `root_ownership_defender == nullopt`）”** → 断言该候选仍须保持 `kUnknown` + `kUnresolved`。
    * **严格证明短路、主推荐选择与 `root_optimality_confirmed` 回归（与 F5 全 8 组合契约表 S1–S9 一一对应）**：
@@ -799,8 +511,8 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
      7. **S6 / S7a / S7b（关闭优选且无达标证明的排序与证据镜像回归）**：`optimize_sente_and_score = false`：① **S6（`kFindBestStatus`）**分别测“A 估净活 vs B 估双活”与“A/B 同估净活”；② **S7a（`kFindSatisfyingMove`，`acceptable = {净活, 双活}`）**分别测“A 估双活（达标）vs B 估守方有利劫（不达标）”与“A/B 同估双活”；均**交换 A/B 返回顺序**（同候选集）断言 `best_moves[0]` 严格不变（分别为 A 与固定棋盘坐标序更小者），且 `SolveReport::evidence_level == kEngineEstimated`、`goal_proving_move == std::nullopt`、`status_goal_achieved == false`、`all_candidates_evaluated == true`、`root_optimality_confirmed == false`；③ **S7b（规则 3c 证据镜像边界）**：`acceptable = {双活}`（仅接受双活）、A=`kRuleProven(净活)`、B 超时未决 → 断言 `best_moves[0].move == A`、**`SolveReport::evidence_level == kRuleProven`**、`best_moves[0].satisfies_target == false`、`status_goal_achieved == false`、`goal_proving_move == std::nullopt`、`root_optimality_confirmed == false`；
      8. **S8 / S9（开启优选且无达标证明的全 8 组合补齐回归）**：`optimize_sente_and_score = true`、无规则证明：① **S8（`kFindBestStatus`）**：A=`kEngineEstimated(净活, 后手, 0目)`、B=`kEngineEstimated(净活, 先手, +1目)`，交换返回顺序断言 `best_moves[0].move == B`；② **S9（`kFindSatisfyingMove`，`acceptable = {净活, 双活}`）**：A=`kEngineEstimated(双活, 先手, +1目)`（达标）、B=`kEngineEstimated(双活, 后手, 0目)`（达标）、C=`kEngineEstimated(守方有利劫, 先手, +3目)`（不达标），交换返回顺序断言 `best_moves[0].move == A`；两例均断言 `SolveReport::evidence_level == kEngineEstimated`、`goal_proving_move == std::nullopt`、`status_goal_achieved == false`、`all_candidates_evaluated == true`、`root_optimality_confirmed == false`。
    * **排序极性回归（必测三类）**：杀净与超时并存选杀净；两手均杀净且先手条件相同、局部目差均可用时选目差更高者；全未知返回 `kUnknown` + `kUnresolved`。
-   * **构框、逐探针贴目与协议测试**：支持范围内 200 题通过三项不变量与劫材四步自检；**一对黑白互换劫材模板**检验贴目符号严格翻转；**无需打劫的控制题**验证切换劫材库不因外围基线漂移翻转死活；四类构框反例返回对应 `FramingError`；真实 `v1.18.2` + `b18c384nbt` 二进制冒烟通过双边 `allowMoves` + `"pass"` + **启用时的中性先手单官点**、`±400.0` 贴目、`chinese-ogs` 与 `terminate` 回收。
-   * **v1.9 反例与预期输出**（以下为待执行验收）：
+   * **构框、逐探针贴目与协议测试**：在独立回归集预先标定的 200 道支持范围样例上，逐题通过三项不变量与劫材四步自检；**一对黑白互换劫材模板**检验贴目符号严格翻转；**无需打劫的控制题**验证切换劫材库不因外围基线漂移翻转死活；五类构框错误返回对应 `FramingError`；真实 `v1.18.2` + `b18c384nbt` 二进制冒烟通过双边 `allowMoves` + `"pass"` + **启用时的中性先手单官点**、`±400.0` 贴目、`chinese-ogs` 与 `terminate` 回收。
+   * <a id="regression-cases"></a>**v1.9 反例与预期输出**（以下为待执行验收）：
 
      | 输入／故障注入 | 可观察断言 |
      | --- | --- |
@@ -821,6 +533,7 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
    * **数据集隔离规则**：200 题调参集（仅用于 WP-5 标定）与 500 题冻结盲测集物理隔离，**每道原题及其全部 D4/黑白翻转同构变体仅归入唯一一个集合**；WP-0 冻结每题分组理由、段位标签与来源，盲测报告须公布**各段位实际题数与分段位准确率**。
    * **单题评判冻结规则**：① 首手命中 `accepted_first_moves` 且 `LifeStatus` 定性同时正确才计通过；② 任何 `kUnresolved`（超时/预算耗尽/低访问未补查/构框不支持）计入分母且按 0 分计；③ 报告分列“全量通过率”、“已定性子集精确率”、“未决率”、“单候选证据级分布”、“`all_candidates_evaluated` 占比”及“`root_optimality_confirmed` 占比”。
    * WP-0 登记来源与可使用范围、原始答案、多个可接受首手及各手对应的守方 LifeStatus、关键应手、终局和优选标注。标签词表将“净活／双活／净死”直接映射，劫须标守方利弊；只有“劫活”而无法细分的交复核。两人独立解读争议题并记录裁决。新解经原规则重放、复核后进入下一版题集，报告本轮按冻结标签评分的结果。只有题源明确新起才标 kSetupPosition，不转换仅劫点输入以提高分数。
+   * 冻结 `dataset_version`、输入文件及评分 catalog 的 SHA-256。报告记录题集身份、平台、实际后端和 manifest；错例只供本轮归因与二期靶标，新题集或新金标须另行冻结、独立标明评分版本与已见题。
    * 在 200 题调参集中用高难手筋子集检查低先验召回和未决率，记录标注吞吐与复核工时；500 题保持盲测。逐条重放输出 SGF 的合法性、提子与劫禁，并核对金标关键应手、终点和候选证据。80 题优选组另验先手标签与局部目差次序。公布每个证据等级的样本数、正确率与未决原因；任一错误的规则证明单列为正确性缺陷。四个分组下限之和为 473，全量 475 仍须独立满足。
 
    * **核心题型验收集（380 题，覆盖常规死活与杀棋主力题型）**：
@@ -833,5 +546,6 @@ S4 的调用方先读主推荐 B 及其 kEngineEstimated，再按 goal_proving_m
    * **生产延迟待实测目标**（**Linux x64 / Windows x64** + RTX 4070 + KataGo `v1.18.2` + 冻结 `b18c384nbt` + TensorRT 10 FP16 或官方 `v1.18.2` CUDA + cuDNN $\ge 9.8$ + 冻结标定配置；**各生产部署平台与后端分别登记独立 Manifest 并独立出实测报告**）：常规题目标 P50 **$< 0.6\text{s}$**，P95 **$< 2.2\text{s}$**（TRT 后端须完成 engine cache 预热后计入延迟样本）；
    * **取消延迟拆解指标**：取消派发延迟（`request_stop` 至写入 `stdin`）**$< 5\text{ms}$**；引擎停止确认延迟（发 `terminate` 至收到原查询的最后一个目标 turnNumber 的最终回包）**P95 $< 50\text{ms}$**；
    * RTX 4070 上按实际部署 OS（Linux / Windows）分别记录实际 visits、根探针数、补查比例、排队时间与端到端分位数。两次满额 800 visits 若在 0.6 秒内完成，仅根探针阶段合计即需约 2,667 visits/s；此为预算换算。5 秒单题超时上限与 P95 分列。1000 并发按同时提交测量，同时披露引擎进程数、实际在途、队列峰值与背压耗时。
+   * T5.4 盲测以冻结的 380 道核心题作为常规题延迟样本，含根终局、未决与超时，按每题提交至报告完成的墙钟计时，列出样本数；缺记录判本次验收不完整。120 道扩展题延迟另列。两组分别给查询数分布、实际 visits、在途与排队耗时。构框统计记录全体入样、根盘直接终局、尝试构框数、成功数及各失败原因，按 ROI 面积、位置和题型分层。四步劫材自检及支持范围样例的三项不变量单列；全量准确率仍按原题集分母计算。
    * **本地开发基线**：**Windows x64**（MSVC 2022 + KataGo `v1.18.2` CUDA/TensorRT/OpenCL/Eigen）与 **macOS Apple Silicon**（KataGo `v1.18.2` Metal/Eigen）均共用同一冻结 `b18c384nbt` 权重与规则配置，功能、规则与定性输出与生产一致；
    * **发布前稳定性门禁（Post-WP-5 Release Hardening Soak，不计入 20~24 日开发工期，按实际生产 OS 执行）**：7×24 小时连续批处理求解 50,000 题，C++ 主进程常驻内存（Linux/macOS 测 RSS，**Windows 测 Private Working Set**）增长 $< 10\text{MB}$，零崩溃、零死锁与零管道/取消句柄泄漏（**Windows 同步监测进程 Handle Count 无持续爬升、且无孤儿 `katago.exe` 进程残留**）。
