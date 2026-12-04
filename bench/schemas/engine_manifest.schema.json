@@ -68,9 +68,9 @@
         "vcpkg_triplet": { "enum": ["x64-windows", "x64-linux", "arm64-osx"] },
         "runtime_dlls": {
           "type": "array",
-          "maxItems": 64,
+          "maxItems": 128,
           "items": { "$ref": "#/$defs/runtime_dll" },
-          "description": "Windows 随附运行时 DLL（cuDNN / cuBLAS / NVRTC / MSVC 运行库等）的名称、版本与 SHA-256；安装工具逐个复核，加载器仅在 kFull 档逐个复核（默认 kCore 档复核引擎二进制、权重与分析配置：picosha2 逐字节哈希，运行时库合计约 1.8 GB）。"
+          "description": "各平台随包运行库的名称、版本与 SHA-256。macOS Metal 构建包含拆分的 Abseil 动态库。安装工具和加载器 kFull 档逐个复核随包运行库。"
         },
         "system_prerequisites": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
       }
@@ -167,6 +167,10 @@
       "$comment": "盲测前冻结必须携带完整 solver_config",
       "if": { "properties": { "freeze_stage": { "const": "pre_blind" } }, "required": ["freeze_stage"] },
       "then": { "required": ["solver_config"] }
+    },
+    {
+      "if": { "properties": { "platform": { "properties": { "os": { "enum": ["windows", "linux"] } } } } },
+      "then": { "properties": { "platform": { "properties": { "runtime_dlls": { "maxItems": 64 } } } } }
     },
     {
       "$comment": "Windows 必须登记运行时 DLL",

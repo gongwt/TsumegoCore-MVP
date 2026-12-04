@@ -1,0 +1,662 @@
+{
+ "schema_version": 1,
+ "freeze_stage": "engine",
+ "created_utc": "2026-12-04T08:07:55.097Z",
+ "created_by": "scripts/setup_katago_macos.sh",
+ "notes": "Engine self-report: Metal backend; git revision fd0723fdbc0e9d82cf269c9630af8c27c57c07c4.",
+ "engine": {
+  "name": "KataGo",
+  "version": "1.18.2",
+  "backend": "metal",
+  "executable_file": "katago",
+  "executable_sha256": "d12eb0434165ac0da81d5ca002fcfc63b89bc9562536fa9f0fa472f717cb9d8e",
+  "source": {
+   "kind": "source_build",
+   "archive_sha256": null,
+   "git_commit": "fd0723fdbc0e9d82cf269c9630af8c27c57c07c4",
+   "git_tag": "v1.18.2",
+   "build_options": [
+    "cmake -S cpp -B build-metal -G Ninja -DUSE_BACKEND=METAL -DCMAKE_BUILD_TYPE=Release",
+    "cmake --build build-metal --config Release --target katago -j 6"
+   ]
+  }
+ },
+ "model": {
+  "name": "kata1-b18c384nbt-s9996604416-d4316597426",
+  "file": "kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+  "source": "https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+  "sha256": "9d7a6afed8ff5b74894727e156f04f0cd36060a24824892008fbb6e0cba51f1d",
+  "bytes": 97898094
+ },
+ "platform": {
+  "os": "macos",
+  "os_version": "macOS 26.7.3",
+  "arch": "arm64",
+  "hardware": "Apple M4 (10 logical CPUs)",
+  "gpu": "Apple M4",
+  "gpu_driver": "macOS 26.7.3",
+  "backend_version": "metal",
+  "precision": "auto",
+  "compiler": "AppleClang 21.0.0.21000334",
+  "boost_version": "1.92.0",
+  "vcpkg_triplet": "arm64-osx",
+  "runtime_dlls": [
+   {
+    "name": "libabsl_base.2608.0.0.dylib",
+    "version": null,
+    "sha256": "0366c7bc4d4c75d01accfae058216a03ae47d15093129865b27eb573edb720e3",
+    "bytes": 74784,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_base_cpu_detect.2608.0.0.dylib",
+    "version": null,
+    "sha256": "7f20263ccc96b5adbe10f11823c76b3367afd4e56148e2a10b8074ae66f8f7c7",
+    "bytes": 52480,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_city.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f79da34abb12f719008600491b5787ce0d453db18b94b90ee8ca684c7cd29029",
+    "bytes": 35216,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_civil_time.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f73241cb61851bc64d6c3cfd56901167f631bbe4501604c4589592e7e8d2b708",
+    "bytes": 57632,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_cord.2608.0.0.dylib",
+    "version": null,
+    "sha256": "0f8091c14b33f1daf7c94d19ccc5670c090a6a7893080206b7615b0a2746b7a2",
+    "bytes": 164368,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_cord_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "687981ad7cd82fdaf6259be762f0308d75c9d3d4cd5ef7067887da8b3c6db298",
+    "bytes": 118176,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_cordz_functions.2608.0.0.dylib",
+    "version": null,
+    "sha256": "647ca9bbb9c3475af4c9bfb295b537eb8db2af1b12ef23f16ea64cb804c3843f",
+    "bytes": 51552,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_cordz_handle.2608.0.0.dylib",
+    "version": null,
+    "sha256": "60fd3e52086590e7223ee5eb0fe65152d39dafae8683c66091a32bf3053709e6",
+    "bytes": 89104,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_cordz_info.2608.0.0.dylib",
+    "version": null,
+    "sha256": "ccf4bf7bf214f5a73bc453a91d45056742280fa35ef565fd2ff2af0719156764",
+    "bytes": 106608,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_crc32c.2608.0.0.dylib",
+    "version": null,
+    "sha256": "5f3b0c9d71907d1a2188028ebb74edce5db92e7cb7c5406dce089c40508163a9",
+    "bytes": 91680,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_crc_cord_state.2608.0.0.dylib",
+    "version": null,
+    "sha256": "b3342729e8f35677e5d66c8aa83aff72b42d039da41a62b9ef079a1a2eefa872",
+    "bytes": 74528,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_crc_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "e257098accb2cca4d02b8f20f45f5390fc3b884ab1975ce20a68f0fffb327b39",
+    "bytes": 79360,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_debugging_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "c64d4d3b2d2fa0fb0ee34cc3d72805d9d19b5bdea61cb23c6b11a61fad53a6d6",
+    "bytes": 34912,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_decode_rust_punycode.2608.0.0.dylib",
+    "version": null,
+    "sha256": "3b911ab4f0cfa5b2a66309475192ffed77d982c335c548d048078b42a0d6e76a",
+    "bytes": 51824,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_demangle_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "adec4dfa4f7a6c2a85eee9116060f53e16d47c9373eb037b02889d3f6507ff45",
+    "bytes": 90976,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_demangle_rust.2608.0.0.dylib",
+    "version": null,
+    "sha256": "bbcdc2a58ca99c4e2aaa941e5893c26367932926e472e8b30b3153b11845b4cc",
+    "bytes": 69168,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_die_if_null.2608.0.0.dylib",
+    "version": null,
+    "sha256": "92a9ee46a31db588cedbb01af4c486c5217c13f645269ff9c98156eed03d6784",
+    "bytes": 102192,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_examine_stack.2608.0.0.dylib",
+    "version": null,
+    "sha256": "38a6665a19744b2cea00e8b853ea4e956e3b98b826b3fc6057b7d97797214192",
+    "bytes": 69136,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_exponential_biased.2608.0.0.dylib",
+    "version": null,
+    "sha256": "34eb8a0205b7b7b6b0e5111bec928683de0e72d261d80fb208c643d76f8cef96",
+    "bytes": 51776,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_commandlineflag.2608.0.0.dylib",
+    "version": null,
+    "sha256": "fb6280ff93df340f2895234959126c0d6916bf6106b3fbf1c64054e2b982ad14",
+    "bytes": 68672,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_commandlineflag_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "481cebd342bc851987409d3ce969155607913ddbc3a501bfb9a4a0d79c0d0fd5",
+    "bytes": 52160,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_config.2608.0.0.dylib",
+    "version": null,
+    "sha256": "417ed1e6c2f2cdf3e23d3dd6e0c5a441e44e4ad04373313a7ce9d1fef4501e6e",
+    "bytes": 99648,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "10a7679b81cd44a273f07b82b06c30365c66a86ded572a19e9afe9eb717466ef",
+    "bytes": 117776,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_marshalling.2608.0.0.dylib",
+    "version": null,
+    "sha256": "0cadda2dc864956defa47df6e66077b3a6044d496d9dd13e5a9f0870c6e44264",
+    "bytes": 89712,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_private_handle_accessor.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f97d27e2ebcb50fd559644327f3103f50ef52bfc71f3350bc03efd3641ca6d84",
+    "bytes": 52832,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_program_name.2608.0.0.dylib",
+    "version": null,
+    "sha256": "b2f5beb0ad50fcbc40588a251c0452bdda44f50fc8dc05a41f0fdee930cd9ed4",
+    "bytes": 87568,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_flags_reflection.2608.0.0.dylib",
+    "version": null,
+    "sha256": "ea12097aa9acd38dd4d26ad626656c5dfb31b77bc4c0a4c4a8cd3c0a4507ad59",
+    "bytes": 139504,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_graphcycles_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "b98d5c8e9b320febfa6564a3724fe03cae7c8ae063fbbbc0f01c13fe628dcb34",
+    "bytes": 74048,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_hardening.2608.0.0.dylib",
+    "version": null,
+    "sha256": "19b2879b75b70392303aea9986c277217a7e05064fdadce65efb5d6280a1bb07",
+    "bytes": 34912,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_hash.2608.0.0.dylib",
+    "version": null,
+    "sha256": "c2eb8190ef5e85b18f7e268f70223b6e820ed51c7083c04534091b63dbbae57d",
+    "bytes": 68864,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_hashtablez_sampler.2608.0.0.dylib",
+    "version": null,
+    "sha256": "c4744a1728733c00160cd2663ecdb27f3650d0c79d8ddb396ce4b87156d89ee1",
+    "bytes": 107184,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_int128.2608.0.0.dylib",
+    "version": null,
+    "sha256": "1d890819a66bb9374f2b44c5e97245d78d445d99519329c045b1705cec850218",
+    "bytes": 58048,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_kernel_timeout_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "2e7c472f0d56f74be495c6e6e464083f2c35c2a5002d71df4da9d2f41217d948",
+    "bytes": 70928,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_leak_check.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f0cc376a8c3c687e8426e02c8197acf2227138f482329b1eff6165a71e6ad3c0",
+    "bytes": 35600,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_entry.2608.0.0.dylib",
+    "version": null,
+    "sha256": "da72a49c999d0ad1e1b28d1d4e1840e61390c5ba719fb137a0418b371e19c884",
+    "bytes": 72176,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_globals.2608.0.0.dylib",
+    "version": null,
+    "sha256": "120682aa84a8aba9f38bb3abbf9f5d9e83e282540000a1bb216f3f6fdc142eb9",
+    "bytes": 106656,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_initialize.2608.0.0.dylib",
+    "version": null,
+    "sha256": "181499ee84524ac62246fed8ada358e99339be16e7ef6246edc96da7a8de9b57",
+    "bytes": 84592,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_check_op.2608.0.0.dylib",
+    "version": null,
+    "sha256": "fe2806f7467182a5b15bca42e62151f1ab287a076e28494bc087253468ed1452",
+    "bytes": 112544,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_conditions.2608.0.0.dylib",
+    "version": null,
+    "sha256": "92cc52428a5a105e1bdd118164fda7242b17cb0f12e88272259c8e4b6e37233f",
+    "bytes": 52032,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_fnmatch.2608.0.0.dylib",
+    "version": null,
+    "sha256": "ab946c4c5e38f909cb0a555f63f5e7c8d766b0b65e8817db2459c9d729b32418",
+    "bytes": 51776,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_format.2608.0.0.dylib",
+    "version": null,
+    "sha256": "19062762a385f580aa04f46d532ca5d4e12f15cf3abac8eb4f5781ba9ca78d84",
+    "bytes": 71920,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_globals.2608.0.0.dylib",
+    "version": null,
+    "sha256": "88ca977a3f568e995866e22fed539396ffdef00fafbe6cfa905b3cad1eb83ca9",
+    "bytes": 86640,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_log_sink_set.2608.0.0.dylib",
+    "version": null,
+    "sha256": "b480baed9bf47ca44202f416d955295a8c0e24b6081d632ef52d89b660471be8",
+    "bytes": 109024,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_message.2608.0.0.dylib",
+    "version": null,
+    "sha256": "07d584de98267e45efb3227a1f0717a59bff213421aa375a3e9398df683d9b8f",
+    "bytes": 148032,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_nullguard.2608.0.0.dylib",
+    "version": null,
+    "sha256": "64238700e7972afeec9a17b6e620bfd1af69705e73a87810e41762bc9d58d295",
+    "bytes": 35104,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_proto.2608.0.0.dylib",
+    "version": null,
+    "sha256": "84f231298ab2a2ad085639897fe33a058d328b8eefca0abe4844b850de1afd8b",
+    "bytes": 68768,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_internal_structured_proto.2608.0.0.dylib",
+    "version": null,
+    "sha256": "ae595d710438b084cbddbf0348551e6ba50d97a3c353bddd8d7dfa8756803cf4",
+    "bytes": 73232,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_severity.2608.0.0.dylib",
+    "version": null,
+    "sha256": "4407d91c1429bf4d3a5213d0c942ef79d44985da6fdbe5801f6a3bfa5975f733",
+    "bytes": 54448,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_log_sink.2608.0.0.dylib",
+    "version": null,
+    "sha256": "23d0b54aa76f4c705017bc680d02b633928fb077367fbbc216ccaecebcae80cf",
+    "bytes": 68336,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_malloc_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "cc07bb5bde0d746b99a8f07a55a9658886f36f3e6f8deee5eaebc50d05f08869",
+    "bytes": 57712,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_distributions.2608.0.0.dylib",
+    "version": null,
+    "sha256": "5646d8ba94cad040a17248bba47c9ebeecd4ea6c0eed84b9e43fbcd9106d0dc2",
+    "bytes": 70016,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_entropy_pool.2608.0.0.dylib",
+    "version": null,
+    "sha256": "b531631dc07fec3ea3aa64fb5aef7be362dc82de56083dc73335d662a2ca06bd",
+    "bytes": 104720,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_platform.2608.0.0.dylib",
+    "version": null,
+    "sha256": "17496fe3f47bdd20c4878f559951e9401d6b99361f36c24ae69ab922dbf0ff25",
+    "bytes": 35024,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_randen.2608.0.0.dylib",
+    "version": null,
+    "sha256": "4c7f0bb84a9cf556cb1343ab0080056db11e404066d8c1cd741e6bce1fa9b2b8",
+    "bytes": 52752,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_randen_hwaes.2608.0.0.dylib",
+    "version": null,
+    "sha256": "3ef3a2735ab89a2dce1f4e122ce437090f3cec97c491f539542c1e03d6932341",
+    "bytes": 52512,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_randen_hwaes_impl.2608.0.0.dylib",
+    "version": null,
+    "sha256": "7c26b11b4d5e299fd1e0c2d3e795222531a669b58917d7e94d4d38ebb8cf6cca",
+    "bytes": 51872,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_randen_slow.2608.0.0.dylib",
+    "version": null,
+    "sha256": "52b557a31e5bd269b805045195e4bdaaef1d69d88f4763d8371fc447732e3211",
+    "bytes": 51904,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_internal_seed_material.2608.0.0.dylib",
+    "version": null,
+    "sha256": "9fa4f003053930706753f2438c53d7ac7f292c4448fabebdf557b96c8a73c39b",
+    "bytes": 69136,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_seed_gen_exception.2608.0.0.dylib",
+    "version": null,
+    "sha256": "bd32c0246d5da39836c18fecd74907d855423404cc296bd75814fda946e6ef51",
+    "bytes": 52560,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_random_seed_sequences.2608.0.0.dylib",
+    "version": null,
+    "sha256": "1e0cd05e0f410645226c11ba36edf9bfa4c1198f460a7a9b3acb184982cb2ca1",
+    "bytes": 86240,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_raw_hash_set.2608.0.0.dylib",
+    "version": null,
+    "sha256": "01c7374329fa3e4c00926bdde8559603c9b2045ed2038bba5da581bf6e72de97",
+    "bytes": 132496,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_raw_logging_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "d9dfd52347b4ddbe6be2ec2dd203617c434986f80ba3cb6a5902e1635d4ce9fe",
+    "bytes": 70480,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_source_location.2608.0.0.dylib",
+    "version": null,
+    "sha256": "60f499a2726a746d4cb9cd751ae8befac60802787525b888473cc7437d89c94c",
+    "bytes": 34768,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_spinlock_wait.2608.0.0.dylib",
+    "version": null,
+    "sha256": "69fece826eb2a804b083dc238d40de8219df13974111d29a917ae9830489dfc9",
+    "bytes": 52416,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_stacktrace.2608.0.0.dylib",
+    "version": null,
+    "sha256": "486f65572437c5d7c9eb067af0963b5b8ab8f252832ff84d965402207406033f",
+    "bytes": 69792,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_status.2608.0.0.dylib",
+    "version": null,
+    "sha256": "6de2cdbe3da61ffebbb626e5334934003d9a8c36781c71dc4735420b88173f83",
+    "bytes": 158784,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_statusor.2608.0.0.dylib",
+    "version": null,
+    "sha256": "312b38f22e1a380c2b8519f552053f1b9ee60d071a21d1504b837165b015c47b",
+    "bytes": 106928,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_str_format_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "a4cbb30ba494295f37d540c494efe9444a07817d70fd7ce72aa5fe805851acb4",
+    "bytes": 142128,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_strerror.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f7d6a22ddf98845d56ef24faf8e15d943f796be1e0efca5c11a843b40a76c795",
+    "bytes": 53680,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_strings.2608.0.0.dylib",
+    "version": null,
+    "sha256": "a858319332256f2b74976304f593966a652d8042bb7642d43c816ee04ebdb903",
+    "bytes": 173168,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_strings_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "7379286e6b9dbbba569327c87ffcd0b4b1143ed6a579fca7395f00916703ccaa",
+    "bytes": 56272,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_symbolize.2608.0.0.dylib",
+    "version": null,
+    "sha256": "4139a18ef538a182203cc1c1d6888277a8dedf8447255459204d88ea82407e27",
+    "bytes": 70496,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_synchronization.2608.0.0.dylib",
+    "version": null,
+    "sha256": "128825d59aaab19430afddca10ba22e37ee76bc38f0dc6635efa6576222c562e",
+    "bytes": 141184,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_throw_delegate.2608.0.0.dylib",
+    "version": null,
+    "sha256": "8c770f227ac542e5c6ee5fd89917a4acebb300843cdead067d72e434ddda20a9",
+    "bytes": 60208,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_time.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f6c731f7ec511e364f0cdba5c9b5e90d9e49b1039b66095658fbbd4408a54220",
+    "bytes": 111920,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_time_zone.2608.0.0.dylib",
+    "version": null,
+    "sha256": "ec7b6f754b1e4089a42f4b5cbc5a41ea3fa5efbbd0acc3433c33f5c907e344aa",
+    "bytes": 165168,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_tracing_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "6849cddef6fce25a0e866e310808ecb2d84ddb1885690235aff41aadaa3d93d6",
+    "bytes": 35104,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_utf8_for_code_point.2608.0.0.dylib",
+    "version": null,
+    "sha256": "bbe0dba76fb04e7a76614d988ae10f48223483eae6e1709380505eb83f34fe68",
+    "bytes": 35024,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libabsl_vlog_config_internal.2608.0.0.dylib",
+    "version": null,
+    "sha256": "f70f066aecddf934413347d01572d0316004a3c48833f2a2e09413e7d0e22e95",
+    "bytes": 94944,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "liblzma.5.dylib",
+    "version": null,
+    "sha256": "6aa6454f2cfb9ae0df0607da5ef1d3dcf0e66426941bfbbd859e50189feedf94",
+    "bytes": 184560,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libprotobuf.36.2.0.dylib",
+    "version": null,
+    "sha256": "e5a70cde0795a9147944755cf6c1b334120831f110a148efee18b632f9416244",
+    "bytes": 3066864,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libutf8_range.36.2.0.dylib",
+    "version": null,
+    "sha256": "0a57b79269e927c36e640eaac3fa0b718aa83c115afe52e5d9157bb352637cd1",
+    "bytes": 51504,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libutf8_validity.36.2.0.dylib",
+    "version": null,
+    "sha256": "3f1cd29aea348409d20ad64fd1ac23f79c4109bdc7e66a68b3bddbb483111836",
+    "bytes": 51504,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libzip.5.dylib",
+    "version": null,
+    "sha256": "74747d30a7bc688f2fc2a42da2c556a462334ee4aa79bee3bf70d8f1c77aae12",
+    "bytes": 155424,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   },
+   {
+    "name": "libzstd.1.dylib",
+    "version": null,
+    "sha256": "e2847c4613b386683c234913ae3b7b04299254096caf7616e3b3cd9bb97a39ab",
+    "bytes": 649648,
+    "origin": "Homebrew / toolchain library, bundled via @rpath"
+   }
+  ],
+  "system_prerequisites": [
+   "built from the v1.18.2 tag; the engine's own git revision is checked by the version report"
+  ]
+ },
+ "analysis_config": {
+  "file": "analysis.macos.cfg",
+  "sha256": "f9a92ab731b1773fbd1357e47025c1c08f6eef9f6afcc5a7ffafa664595f5d65",
+  "rules": "chinese-ogs",
+  "report_analysis_winrates_as": "BLACK",
+  "ignore_pre_root_history": false,
+  "ignore_all_history": false,
+  "max_analysis_threads": 2,
+  "num_search_threads_per_analysis_thread": 16,
+  "nn_max_batch_size": 64,
+  "engine_process_count": 1,
+  "max_in_flight": 2,
+  "max_queue": 64,
+  "trt_engine_cache_dir": null,
+  "precision_param": "auto",
+  "startup_overrides": {}
+ },
+ "manifest_sha256": "3580ad5b06dbb405941afa8a85f8453b0db8215b1ed4326f448e4f4d529617b7"
+}

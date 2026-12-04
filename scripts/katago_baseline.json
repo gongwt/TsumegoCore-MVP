@@ -1,0 +1,165 @@
+{
+  "$comment": "T3.1 trust anchors. setup_katago_*.ps1/.sh (bench/scripts/katago_setup.py) refuse to install anything whose SHA-256 differs from these values. katago archives: GitHub release asset digests (api.github.com/repos/lightvector/KataGo/releases/tags/v1.18.2, read 2026-12-04). NVIDIA archives: redistrib_*.json on developer.download.nvidia.com (read 2026-12-04). weights: the publisher lists no checksum, so the value is trust-on-first-use from the official katagotraining.org download (2026-12-04), confirmed the same day by the independent third-party record under model.cross_checks; a publisher signature is still unverified. Record every further confirmation or re-pin under model.cross_checks.",
+  "schema_version": 1,
+  "engine": {
+    "name": "KataGo",
+    "version": "1.18.2",
+    "git_tag": "v1.18.2",
+    "git_commit": "fd0723fdbc0e9d82cf269c9630af8c27c57c07c4",
+    "git_url": "https://github.com/lightvector/KataGo.git",
+    "release_api": "https://api.github.com/repos/lightvector/KataGo/releases/tags/v1.18.2",
+    "release_page": "https://github.com/lightvector/KataGo/releases/tag/v1.18.2"
+  },
+  "model": {
+    "name": "kata1-b18c384nbt-s9996604416-d4316597426",
+    "url": "https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+    "sha256": "9d7a6afed8ff5b74894727e156f04f0cd36060a24824892008fbb6e0cba51f1d",
+    "bytes": 97898094,
+    "sha256_source": "TOFU: official katagotraining.org download, first pinned 2026-12-04; confirmed 2026-12-04 by cross_checks[0]",
+    "cross_checks": [
+      {
+        "source": "Git LFS pointer of a third-party repository (not the publisher), read 2026-12-04",
+        "url": "https://huggingface.co/salty-flower/weiqi-models/raw/4e432c4280c6a447c264084f825ee512e91a21e3/payload/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+        "pinned_commit": "4e432c4280c6a447c264084f825ee512e91a21e3",
+        "sha256": "9d7a6afed8ff5b74894727e156f04f0cd36060a24824892008fbb6e0cba51f1d",
+        "bytes": 97898094
+      }
+    ]
+  },
+  "windows": {
+    "archive": {
+      "url": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda12.8-cudnn9.8.0-windows-x64.zip",
+      "sha256": "69a94227afaaf268634134805b9469f9f482760ee6c986d315d89525de0eefa2",
+      "bytes": 10173580,
+      "sha256_source": "GitHub release asset digest"
+    },
+    "members": {
+      "katago.exe": {"sha256": "e6b5fbba87dd57e810c4b6163d24e3499e2a437552b3cbd8570ecc9bf16fa6a4", "bytes": 21638144},
+      "bz2.dll": {"sha256": "ce4a0c4b2e8d4409efb9e882df0adeba4a7332ab5194483aff50a28efee27897", "bytes": 75776},
+      "libcrypto-3-x64.dll": {"sha256": "1c2152bcb085a7a85b1e81a0a8cb8c353a4c02fe4bb3b46c5e8b75903b2d0cfd", "bytes": 5357568},
+      "libssl-3-x64.dll": {"sha256": "d29823911faf71b9d71aa7be306887a6d090dc11dff48e1d432ece66ad534229", "bytes": 878080},
+      "msvcp140.dll": {"sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9", "bytes": 557728},
+      "msvcp140_1.dll": {"sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d", "bytes": 35952},
+      "msvcp140_2.dll": {"sha256": "3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9", "bytes": 280200},
+      "msvcp140_atomic_wait.dll": {"sha256": "640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479", "bytes": 50304},
+      "msvcp140_codecvt_ids.dll": {"sha256": "f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18", "bytes": 31872},
+      "vcruntime140.dll": {"sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066", "bytes": 124544},
+      "vcruntime140_1.dll": {"sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f", "bytes": 49792},
+      "vcruntime140_threads.dll": {"sha256": "219915cf20822f34d5e7c1fdd4e21ae7f3396881096c51036225fb8f84b47afa", "bytes": 38528},
+      "z.dll": {"sha256": "a07ca94d3843a64b8b916ed83899ad9029578f1a931ec088d81da82834459e0c", "bytes": 91648},
+      "zip.dll": {"sha256": "0d88c137ddfaf3a506672cdc8da35658a1ea15fb5fd9d91950cb0658266e600e", "bytes": 114688}
+    },
+    "runtime_members": ["katago.exe", "bz2.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll", "z.dll", "zip.dll"],
+    "runtimes": [
+      {
+        "id": "cudnn",
+        "label": "cuDNN 9.8.0.87 (CUDA 12)",
+        "version": "9.8.0.87",
+        "url": "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.8.0.87_cuda12-archive.zip",
+        "sha256": "d8a23705e3884b137b7e05449fb2b61bfa524e7cfc3fda80743d633f423c6ce4",
+        "bytes": 675349654,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.8.0.json",
+        "root": "cudnn-windows-x86_64-9.8.0.87_cuda12-archive",
+        "members": ["bin/cudnn64_9.dll", "bin/cudnn_adv64_9.dll", "bin/cudnn_cnn64_9.dll", "bin/cudnn_engines_precompiled64_9.dll", "bin/cudnn_engines_runtime_compiled64_9.dll", "bin/cudnn_graph64_9.dll", "bin/cudnn_heuristic64_9.dll", "bin/cudnn_ops64_9.dll"]
+      },
+      {
+        "id": "cublas",
+        "label": "cuBLAS 12.8.4.1",
+        "version": "12.8.4.1",
+        "url": "https://developer.download.nvidia.com/compute/cublas/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip",
+        "sha256": "57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa",
+        "bytes": 563660944,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json",
+        "root": "libcublas-windows-x86_64-12.8.4.1-archive",
+        "members": ["bin/cublas64_12.dll", "bin/cublasLt64_12.dll"]
+      },
+      {
+        "id": "nvrtc",
+        "label": "NVRTC 12.8.93",
+        "version": "12.8.93",
+        "url": "https://developer.download.nvidia.com/compute/cuda-nvrtc/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.93-archive.zip",
+        "sha256": "a63302a077f0248a743a1a7caa7dbd80d0fac56c6cfa9c41fa05fac9b7e5eda5",
+        "bytes": 305588898,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json",
+        "root": "cuda_nvrtc-windows-x86_64-12.8.93-archive",
+        "members": ["bin/nvrtc64_120_0.dll", "bin/nvrtc-builtins64_128.dll"]
+      }
+    ],
+    "host_prerequisites": [
+      "NVIDIA driver exposing nvcuda.dll (katago.exe loads it dynamically; recorded as platform.gpu_driver)",
+      "Windows 10 or newer (UCRT api-ms-win-crt-*, WS2_32, SHELL32, SHLWAPI, CRYPT32 come from the OS)"
+    ]
+  },
+  "linux": {
+    "$comment": "The official linux asset is a type-2 AppImage (static ELF runtime + zstd squashfs). squashfs-root/usr/bin/katago is the real engine; it needs libcublas.so.12, libcudnn.so.9 and libnvrtc.so.12 from the host (DT_NEEDED), which the CUDA 12.8 redistrib archives below provide. The setup script extracts the AppImage with --appimage-extract so FUSE is never required.",
+    "archive": {
+      "url": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda12.8-cudnn9.8.0-linux-x64.zip",
+      "sha256": "2cb197fc9bc2050f29112abb5b83cdbad63936cb4605d6e199772aedc9806c02",
+      "bytes": 51350638,
+      "sha256_source": "GitHub release asset digest"
+    },
+    "appimage_member": "katago",
+    "appimage_sha256": "a4b94e394791eaae1f9a2cc9b9e3911c51366b0895979df98bb4389986cc40cf",
+    "appimage_bytes": 51657208,
+    "inner_executable": "squashfs-root/usr/bin/katago",
+    "inner_sha256": "49863465416b94fee32e4c894ddd9b5fec2db679714c6d4974039a7dc1b57bfa",
+    "inner_bytes": 183116392,
+    "inner_needed": ["libcublas.so.12", "libcudnn.so.9", "libnvrtc.so.12", "libz.so.1", "libzip.so.4", "libtcmalloc_minimal.so.4", "libssl.so.3", "libcrypto.so.3", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6"],
+    "bundled_libs": ["squashfs-root/usr/lib/libbz2.so.1.0", "squashfs-root/usr/lib/libtcmalloc_minimal.so.4", "squashfs-root/usr/lib/libz.so.1", "squashfs-root/usr/lib/libzip.so.4"],
+    "runtimes": [
+      {
+        "id": "cudnn",
+        "label": "cuDNN 9.8.0.87 (CUDA 12)",
+        "version": "9.8.0.87",
+        "url": "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.8.0.87_cuda12-archive.tar.xz",
+        "sha256": "321b9b33bb1287404d93d5672d352f16feabc4b220ac6ae0b86e4b27f257dcf4",
+        "bytes": 923946888,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.8.0.json",
+        "root": "cudnn-linux-x86_64-9.8.0.87_cuda12-archive",
+        "members_glob": ["lib/libcudnn*.so*"]
+      },
+      {
+        "id": "cublas",
+        "label": "cuBLAS 12.8.4.1",
+        "version": "12.8.4.1",
+        "url": "https://developer.download.nvidia.com/compute/cublas/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-12.8.4.1-archive.tar.xz",
+        "sha256": "21718957c2cf000bacd69d36c95708a2319199e39e056f8b4f0f68e3b9f323bb",
+        "bytes": 938651324,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json",
+        "root": "libcublas-linux-x86_64-12.8.4.1-archive",
+        "members_glob": ["lib/libcublas.so*", "lib/libcublasLt.so*"]
+      },
+      {
+        "id": "nvrtc",
+        "label": "NVRTC 12.8.93",
+        "version": "12.8.93",
+        "url": "https://developer.download.nvidia.com/compute/cuda-nvrtc/redist/cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-12.8.93-archive.tar.xz",
+        "sha256": "992f5e4d95cb499f41e442245efa877dbd60c711451afe680a26700d61eb3843",
+        "bytes": 114287212,
+        "sha256_source": "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json",
+        "root": "cuda_nvrtc-linux-x86_64-12.8.93-archive",
+        "members_glob": ["lib/libnvrtc*.so*"]
+      }
+    ],
+    "required_sonames": ["libcudnn.so.9", "libcublas.so.12", "libnvrtc.so.12"],
+    "host_prerequisites": [
+      "NVIDIA driver providing libcuda.so.1 with CUDA 12.8 support (recorded as platform.gpu_driver)",
+      "glibc, libstdc++6 (GLIBCXX_3.4.30 or newer), libgcc_s1 and OpenSSL 3 (libssl.so.3, libcrypto.so.3) from the distribution; the AppImage bundles only libbz2, libtcmalloc_minimal, libz and libzip"
+    ]
+  },
+  "macos": {
+    "$comment": "v1.18.2 publishes no macOS binaries, so the engine is built from the tag: git clone, checkout the pinned commit, cmake -G Ninja -DUSE_BACKEND=METAL (or EIGEN) -DCMAKE_BUILD_TYPE=Release, then only the katago target. Build prerequisites follow Compiling.md at the tag: Homebrew cmake ninja protobuf abseil libzip (Metal) or libeigen3 (Eigen) and Xcode command line tools (AppleClang + Swift >= 5.9).",
+    "source_build": {
+      "backends": ["metal", "eigen"],
+      "cmake_args": {"metal": ["-G", "Ninja", "-DUSE_BACKEND=METAL"], "eigen": ["-DUSE_BACKEND=EIGEN"]},
+      "target": "katago",
+      "build_type": "Release"
+    }
+  },
+  "toolchain_defaults": {
+    "$comment": "Used for platform.compiler / boost_version when neither --build-dir nor an explicit override is given.",
+    "windows": {"compiler": "MSVC 19.44.35228.0 (v143)", "boost_version": "1.92.0"},
+    "linux": null,
+    "macos": null
+  }
+}
