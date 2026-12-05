@@ -89,6 +89,29 @@ target_link_libraries(tsumego_v1 INTERFACE
     Boost::asio
 )
 
+add_library(tsumego_common STATIC
+    src/common/zobrist.cpp
+    src/common/board_state.cpp
+    src/common/board_history.cpp
+    src/common/sgf_codec.cpp
+)
+target_include_directories(tsumego_common PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_common PUBLIC
+    tsumego_v1
+)
+
+add_library(tsumego_topology STATIC
+    src/topology/topology_analyzer.cpp
+)
+target_include_directories(tsumego_topology PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_topology PUBLIC
+    tsumego_common
+)
+
 enable_testing()
 
 add_executable(toolchain_smoke_test
@@ -113,9 +136,45 @@ target_link_libraries(contract_concepts_test PRIVATE
     GTest::gtest_main
 )
 
+add_executable(board_state_test
+    tests/common/board_state_test.cpp
+)
+target_link_libraries(board_state_test PRIVATE
+    tsumego_common
+    GTest::gtest_main
+)
+
+add_executable(history_origin_test
+    tests/common/history_origin_test.cpp
+)
+target_link_libraries(history_origin_test PRIVATE
+    tsumego_common
+    GTest::gtest_main
+)
+
+add_executable(sgf_codec_test
+    tests/common/sgf_codec_test.cpp
+)
+target_link_libraries(sgf_codec_test PRIVATE
+    tsumego_common
+    GTest::gtest_main
+)
+
+add_executable(polarity_and_target_test
+    tests/topology/polarity_and_target_test.cpp
+)
+target_link_libraries(polarity_and_target_test PRIVATE
+    tsumego_topology
+    GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(toolchain_smoke_test)
 gtest_discover_tests(contract_concepts_test)
+gtest_discover_tests(board_state_test)
+gtest_discover_tests(history_origin_test)
+gtest_discover_tests(sgf_codec_test)
+gtest_discover_tests(polarity_and_target_test)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC

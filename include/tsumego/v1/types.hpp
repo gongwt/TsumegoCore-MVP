@@ -181,7 +181,7 @@ struct BoardState {
     BitMask361 black_stones;
     BitMask361 white_stones;
     std::optional<Coord> simple_ko_point;
-    uint64_t position_hash = 0; // 含黑白子与行棋/历史关键域，chinese-ogs PSK 由 BoardHistory 维护
+    uint64_t position_hash = 0; // 纯黑白棋子布局 Zobrist 键（不含行棋方/劫点）；PSK 历史与搜索 TT 键由 BoardHistory 组合维护
 };
 
 struct ErrorDetail {
