@@ -27,8 +27,8 @@ struct KataGoQuery {
     std::string rules = "chinese-ogs";          // 锁定 AREA + KO_POSITIONAL
     BoardState initial_framed_board;            // 固定初始死活框盘面（kGameHistory 时为通过加框重放核验的 framed_history_base_board）
     std::vector<ColoredMove> moves;             // 仅用于 kSetupPosition(展开路径) 或双重核验通过的 kGameHistory(pre_moves + 展开路径)；v1.18.2 无 initialKoPoint 字段
-    Color initial_player = Color::kBlack;
-    Color defender_color = Color::kBlack;       // 供适配器将 BLACK 视角归一化为防守方视角（杀棋题中与 initial_player 相反）
+    Color initial_player = Color::kBlack;       // KataGo initialPlayer：初始摆子盘的轮走方；moves 的颜色须自 initial_player 起逐手交替（含 pass）
+    Color defender_color = Color::kBlack;       // 题目目标的守方颜色，供适配器将 BLACK 视角归一化为守方视角
     float calibrated_komi = 0.0f;               // 针对本探针盘独立计算，0.5 步长对齐，范围 [-400, +400]
     uint32_t max_visits = 800;
     bool include_ownership = true;

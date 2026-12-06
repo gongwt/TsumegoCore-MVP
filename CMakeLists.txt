@@ -200,3 +200,30 @@ target_link_libraries(manifest_loader_test PRIVATE
     GTest::gtest_main
 )
 gtest_discover_tests(manifest_loader_test)
+
+# T3.2: KataGo v1.18.2 protocol codec (request serialization, simdjson response parsing, defender view)
+add_library(tsumego_engine_protocol STATIC
+    src/engine/protocol_codec.cpp
+)
+target_include_directories(tsumego_engine_protocol PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_engine_protocol PUBLIC
+    tsumego_v1
+    nlohmann_json::nlohmann_json
+    simdjson::simdjson
+)
+if(MSVC)
+    # simdjson turns on its own iteration checks in debug builds; they leave an unreachable return in
+    # array::begin / object::begin that /W4 reports even though the header is external.
+    target_compile_options(tsumego_engine_protocol PRIVATE /wd4702)
+endif()
+
+add_executable(protocol_codec_test
+    tests/engine/protocol_codec_test.cpp
+)
+target_link_libraries(protocol_codec_test PRIVATE
+    tsumego_engine_protocol
+    GTest::gtest_main
+)
+gtest_discover_tests(protocol_codec_test)
