@@ -104,6 +104,8 @@ target_link_libraries(tsumego_common PUBLIC
 
 add_library(tsumego_topology STATIC
     src/topology/topology_analyzer.cpp
+    src/topology/benson.cpp
+    src/topology/focus_scanner.cpp
 )
 target_include_directories(tsumego_topology PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -168,6 +170,33 @@ target_link_libraries(polarity_and_target_test PRIVATE
     GTest::gtest_main
 )
 
+add_executable(original_board_proof_test
+    tests/topology/original_board_proof_test.cpp
+)
+target_link_libraries(original_board_proof_test PRIVATE
+    tsumego_topology
+    GTest::gtest_main
+)
+
+add_library(tsumego_framing STATIC
+    src/framing/sente_dame.cpp
+    src/framing/ko_threat_bank.cpp
+)
+target_include_directories(tsumego_framing PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_framing PUBLIC
+    tsumego_topology
+)
+
+add_executable(ko_threat_bank_test
+    tests/framing/ko_threat_bank_test.cpp
+)
+target_link_libraries(ko_threat_bank_test PRIVATE
+    tsumego_framing
+    GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(toolchain_smoke_test)
 gtest_discover_tests(contract_concepts_test)
@@ -175,6 +204,8 @@ gtest_discover_tests(board_state_test)
 gtest_discover_tests(history_origin_test)
 gtest_discover_tests(sgf_codec_test)
 gtest_discover_tests(polarity_and_target_test)
+gtest_discover_tests(original_board_proof_test)
+gtest_discover_tests(ko_threat_bank_test)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC
