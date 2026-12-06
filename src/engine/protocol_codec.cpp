@@ -330,8 +330,20 @@ std::string Quoted(const std::string_view text) {
     return "\"" + std::string(text) + "\"";
 }
 
+struct SingleQuery {
+    const KataGoQuery* query;
+};
+
+const KataGoQuery* FindSingleQuery(void* context, const std::string_view id) {
+    const SingleQuery& single = *static_cast<SingleQuery*>(context);
+    return id == single.query->query_id ? single.query : nullptr;
+}
+
+// `find` names the query an analysis line belongs to once its id has been read; `expected_id` is the id the
+// caller asked about, empty when the caller keeps a table of requests instead.
 Expected<KataGoPackage, EngineError> Parse(simdjson::ondemand::parser& parser, const std::string_view line,
-                                           const std::size_t allocated_bytes, const KataGoQuery& query) {
+                                           const std::size_t allocated_bytes, void* context, const KataGoQueryFinder find,
+                                           const std::string_view expected_id) {
     // simdjson reads up to SIMDJSON_PADDING bytes past the document without looking back; a caller that
     // promised more storage than it has would be read out of bounds.
     if (allocated_bytes < line.size() + simdjson::SIMDJSON_PADDING) {
@@ -377,9 +389,13 @@ Expected<KataGoPackage, EngineError> Parse(simdjson::ondemand::parser& parser, c
     if (!raw.has_id) {
         return tl::unexpected(ReadError("an analysis line without id"));
     }
-    if (raw.id != query.query_id) {
-        return tl::unexpected(ProtocolError("the package belongs to query " + Quoted(raw.id) + ", not to "
-                                            + Quoted(query.query_id), id));
+    const KataGoQuery* query = find(context, raw.id);
+    if (query == nullptr) {
+        return tl::unexpected(ProtocolError(expected_id.empty()
+                                                ? "no pending request has id " + Quoted(raw.id)
+                                                : "the package belongs to query " + Quoted(raw.id) + ", not to "
+                                                      + Quoted(expected_id),
+                                            id));
     }
     package.id = std::string(raw.id);
     package.turn_number = raw.turn_number;
@@ -396,7 +412,7 @@ Expected<KataGoPackage, EngineError> Parse(simdjson::ondemand::parser& parser, c
     }
 
     // The engine reports from BLACK's point of view; the defender's is the mirror image when it is White.
-    const bool flip = query.defender_color == Color::kWhite;
+    const bool flip = query->defender_color == Color::kWhite;
     const auto winrate = [flip](const double black) { return flip ? 1.0 - black : black; };
     const auto lead = [flip](const double black) { return flip ? -black : black; };
     const auto ownership = [flip](const std::array<float, kBoardIntersections>& tensor) {
@@ -438,7 +454,6 @@ Expected<KataGoPackage, EngineError> Parse(simdjson::ondemand::parser& parser, c
 }
 
 } // namespace
-
 std::string ToKataGoLocation(const MoveOrPass move) {
     if (!move.is_valid()) {
         return {};
@@ -587,14 +602,21 @@ Expected<std::string, EngineError> SerializeKataGoQuery(const KataGoQuery& query
 
 Expected<KataGoPackage, EngineError> ParseKataGoLine(simdjson::ondemand::parser& parser, const std::string_view line,
                                                      const std::size_t allocated_bytes, const KataGoQuery& query) {
-    return Parse(parser, line, allocated_bytes, query);
+    SingleQuery single{&query};
+    return Parse(parser, line, allocated_bytes, &single, FindSingleQuery, query.query_id);
 }
 
 Expected<KataGoPackage, EngineError> ParseKataGoLine(simdjson::ondemand::parser& parser, const std::string_view line,
                                                      const KataGoQuery& query) {
     std::string padded(line);
     padded.resize(line.size() + simdjson::SIMDJSON_PADDING, '\0');  // simdjson refuses an unpadded buffer outright
-    return Parse(parser, std::string_view(padded.data(), line.size()), padded.size(), query);
+    return ParseKataGoLine(parser, std::string_view(padded.data(), line.size()), padded.size(), query);
+}
+
+Expected<KataGoPackage, EngineError> ParseKataGoLine(simdjson::ondemand::parser& parser, const std::string_view line,
+                                                     const std::size_t allocated_bytes, void* context,
+                                                     const KataGoQueryFinder find) {
+    return Parse(parser, line, allocated_bytes, context, find, std::string_view());
 }
 
 } // namespace tsumego::v1

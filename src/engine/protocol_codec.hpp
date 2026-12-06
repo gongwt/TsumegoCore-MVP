@@ -62,4 +62,18 @@ struct KataGoPackage {
                                                                    std::size_t allocated_bytes,
                                                                    const KataGoQuery& query);
 
+/// Names the query an analysis line belongs to, by the id the line carries: the query that was sent with
+/// that id, or nullptr when no pending request has it.
+using KataGoQueryFinder = const KataGoQuery* (*)(void* context, std::string_view id);
+
+/// Parses without a known query, as a client that keeps a table of pending requests does: `find` is called
+/// once the line's id has been read, so that each line is parsed once. Errors and warnings carry their id
+/// whether or not a request has it; a package whose id no pending request has is kProtocolError carrying
+/// that id. Everything else is as above.
+[[nodiscard]] Expected<KataGoPackage, EngineError> ParseKataGoLine(simdjson::ondemand::parser& parser,
+                                                                   std::string_view line,
+                                                                   std::size_t allocated_bytes,
+                                                                   void* context,
+                                                                   KataGoQueryFinder find);
+
 } // namespace tsumego::v1

@@ -227,3 +227,31 @@ target_link_libraries(protocol_codec_test PRIVATE
     GTest::gtest_main
 )
 gtest_discover_tests(protocol_codec_test)
+
+# T3.3: KataGo daemon-pool client over Boost.Process v2 + Asio, with the Windows Job Object guard
+add_library(tsumego_engine_client STATIC
+    src/engine/katago_client.cpp
+    src/engine/win_job_guard.cpp
+)
+target_include_directories(tsumego_engine_client PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_engine_client PUBLIC
+    tsumego_engine_manifest
+    tsumego_engine_protocol
+    Boost::asio
+    Boost::process
+)
+
+add_executable(katago_client_mock_test
+    tests/engine/katago_client_mock_test.cpp
+)
+target_compile_definitions(katago_client_mock_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+# The test has its own main: the executable doubles as the mock engine and as the host of the kill test.
+target_link_libraries(katago_client_mock_test PRIVATE
+    tsumego_engine_client
+    GTest::gtest
+)
+gtest_discover_tests(katago_client_mock_test)

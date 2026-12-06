@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -604,6 +605,58 @@ TEST_F(ProtocolCodecTest, PackagesOfAnotherQueryAreRefused) {
     EXPECT_EQ(QueryId(package), std::optional<std::string>("q-2"));
     EXPECT_NE(Message(package).find("\"q-2\""), std::string::npos) << Message(package);
     EXPECT_NE(Message(package).find("\"q-1\""), std::string::npos) << Message(package);
+}
+
+TEST_F(ProtocolCodecTest, APackageBindsTheQueryItsIdNames) {
+    // A client that keeps a table of pending requests finds the query by the id the line carries.
+    struct Table {
+        std::map<std::string, const KataGoQuery*> pending;
+        std::vector<std::string> asked_for;
+    } table{{{"q-black", &black_}, {"q-white", &white_}}, {}};
+    const auto find = [](void* context, const std::string_view id) -> const KataGoQuery* {
+        Table& table = *static_cast<Table*>(context);
+        table.asked_for.emplace_back(id);
+        const auto found = table.pending.find(std::string(id));
+        return found == table.pending.end() ? nullptr : found->second;
+    };
+    const auto parse = [&](const std::string& text, Table& context) {
+        std::string padded(text);
+        padded.resize(text.size() + simdjson::SIMDJSON_PADDING, '\0');
+        return ParseKataGoLine(parser_, std::string_view(padded.data(), text.size()), padded.size(), &context, find);
+    };
+    const auto black = parse(FinalPackage("q-black").dump(), table);
+    ASSERT_TRUE(black.has_value()) << Message(black);
+    EXPECT_EQ(black->id, "q-black");
+    EXPECT_DOUBLE_EQ(black->result.root_winrate_defender, 0.75);
+    EXPECT_DOUBLE_EQ(black->result.root_score_lead_defender, 2.25);
+    const auto white = parse(FinalPackage("q-white").dump(), table);
+    ASSERT_TRUE(white.has_value()) << Message(white);
+    EXPECT_DOUBLE_EQ(white->result.root_winrate_defender, 0.25);  // the named query's defender is White
+    EXPECT_DOUBLE_EQ(white->result.root_score_lead_defender, -2.25);
+    ASSERT_TRUE(white->result.root_ownership_defender.has_value());
+    EXPECT_FLOAT_EQ((*white->result.root_ownership_defender)[0], -0.25f);
+    EXPECT_EQ(table.asked_for, (std::vector<std::string>{"q-black", "q-white"}));
+    const auto unknown = parse(FinalPackage("q-9").dump(), table);
+    EXPECT_TRUE(Refused(unknown, EngineErrorCode::kProtocolError)) << Message(unknown);
+    EXPECT_EQ(QueryId(unknown), std::optional<std::string>("q-9"));
+    const auto no_results = parse(R"({"id":"q-white","turnNumber":1,"isDuringSearch":false,"noResults":true})", table);
+    ASSERT_TRUE(no_results.has_value()) << Message(no_results);
+    EXPECT_TRUE(no_results->result.no_results);
+    table.asked_for.clear();
+    // Errors, warnings and echoes never need the query.
+    const auto error = parse(R"({"id":"q-9","field":"komi","error":"Must be a integer or half-integer"})", table);
+    EXPECT_TRUE(Refused(error, EngineErrorCode::kProtocolError)) << Message(error);
+    EXPECT_EQ(QueryId(error), std::optional<std::string>("q-9"));
+    const auto rules = parse(R"({"field":"rules","id":"q-9","warning":"Rules chinese-ogs not supported by neural net, using tromp-taylor instead"})", table);
+    EXPECT_TRUE(Refused(rules, EngineErrorCode::kRulesOverridden)) << Message(rules);
+    EXPECT_EQ(ActualRules(rules), std::optional<std::string>("tromp-taylor"));
+    const auto unowned = parse(R"({"error":"internal failure"})", table);
+    EXPECT_TRUE(Refused(unowned, EngineErrorCode::kProtocolError)) << Message(unowned);
+    EXPECT_FALSE(QueryId(unowned).has_value());
+    const auto echo = parse(R"({"action":"terminate","id":"ctl-7","terminateId":"q-black"})", table);
+    ASSERT_TRUE(echo.has_value()) << Message(echo);
+    EXPECT_TRUE(echo->is_control_echo);
+    EXPECT_TRUE(table.asked_for.empty());
 }
 
 TEST_F(ProtocolCodecTest, MalformedLinesAreReadFailures) {
