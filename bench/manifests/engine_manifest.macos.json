@@ -3,7 +3,7 @@
  "freeze_stage": "engine",
  "created_utc": "2026-12-04T08:07:55.097Z",
  "created_by": "scripts/setup_katago_macos.sh",
- "notes": "Engine self-report: Metal backend; git revision fd0723fdbc0e9d82cf269c9630af8c27c57c07c4.",
+ "notes": "Engine self-report: Metal backend; git revision fd0723fdbc0e9d82cf269c9630af8c27c57c07c4. Analysis config re-frozen 2026-12-08 with numSearchThreadsPerAnalysisThread = 4 (it was 16): on this machine the 16-thread setting confirmed a stopped search in P95 96 ms, above the 50 ms gate; 4 threads confirm it in P95 40 ms.",
  "engine": {
   "name": "KataGo",
   "version": "1.18.2",
@@ -643,13 +643,13 @@
  },
  "analysis_config": {
   "file": "analysis.macos.cfg",
-  "sha256": "f9a92ab731b1773fbd1357e47025c1c08f6eef9f6afcc5a7ffafa664595f5d65",
+  "sha256": "ecb59c7f7ea483ae949b545a040ff1785aed5d80b769f51d9376a1055c1da3af",
   "rules": "chinese-ogs",
   "report_analysis_winrates_as": "BLACK",
   "ignore_pre_root_history": false,
   "ignore_all_history": false,
   "max_analysis_threads": 2,
-  "num_search_threads_per_analysis_thread": 16,
+  "num_search_threads_per_analysis_thread": 4,
   "nn_max_batch_size": 64,
   "engine_process_count": 1,
   "max_in_flight": 2,
@@ -658,5 +658,5 @@
   "precision_param": "auto",
   "startup_overrides": {}
  },
- "manifest_sha256": "3580ad5b06dbb405941afa8a85f8453b0db8215b1ed4326f448e4f4d529617b7"
+ "manifest_sha256": "a0563f0ed5e91d456aa31891c7b57a936e4ef3ab319de4268be9e763abab1028"
 }
