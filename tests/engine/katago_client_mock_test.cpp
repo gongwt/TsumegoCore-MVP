@@ -23,6 +23,7 @@
 #include <future>
 #include <functional>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -71,6 +72,9 @@ using namespace std::chrono_literals;
 constexpr std::chrono::milliseconds kLimit{30'000};
 constexpr std::chrono::milliseconds kHardLimit{45'000};
 constexpr std::chrono::milliseconds kWait{15'000};
+// The suite's own limit. A hung engine launch leaves an engine thread that cannot be joined, which no case
+// can end from inside, so a run of this process is ended in main instead of waiting forever.
+constexpr std::chrono::seconds kSuiteLimit{300};
 
 std::filesystem::path g_self;  // this executable, as the mock engine and the orphan host
 
@@ -1022,6 +1026,8 @@ protected:
         add("processes", stats.process_count);
         add("dispatch_samples", stats.dispatch_delays_ms_count);
         add("confirm_samples", stats.stop_confirm_delays_ms_count);
+        add("handover_samples", stats.stop_handover_delays_ms_count);
+        add("stop_to_caller_samples", stats.stop_to_caller_delays_ms_count);
         add("stop_samples_excluded", stats.stop_samples_excluded);
         return text;
     }
@@ -1229,6 +1235,14 @@ TEST_F(KataGoClientMockTest, ControlEchoBeforeTheFinalPackageDoesNotReleaseTheRe
     EXPECT_LT(stats.stop_confirm_delays_ms_p95, 5000.0);
     EXPECT_GE(stats.dispatch_delays_ms_p95, 0.0);
     EXPECT_LT(stats.dispatch_delays_ms_p95, 1000.0);
+    // The two later moments of the same request: from the package arriving and from the terminate being
+    // written up to this coroutine resuming, which is a single sample each, so the whole is at least its part.
+    EXPECT_EQ(stats.stop_handover_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_to_caller_delays_ms_count, 1u);
+    EXPECT_GE(stats.stop_handover_delays_ms_p95, 0.0);
+    EXPECT_LT(stats.stop_handover_delays_ms_p95, 5000.0);
+    EXPECT_GE(stats.stop_to_caller_delays_ms_p95, stats.stop_confirm_delays_ms_p95);
+    EXPECT_LT(stats.stop_to_caller_delays_ms_p95, 10000.0);
     EXPECT_EQ(stats.stop_samples_excluded, 0u);
     EXPECT_EQ(stats.in_flight, 0u);
 }
@@ -1282,6 +1296,8 @@ TEST_F(KataGoClientMockTest, StopBeforeDispatchCompletesAsCancelledWithoutSendin
     // Only the request that had reached the engine needed a terminate.
     EXPECT_EQ(stats.dispatch_delays_ms_count, 1u);
     EXPECT_EQ(stats.stop_confirm_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_handover_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_to_caller_delays_ms_count, 1u);
 }
 
 TEST_F(KataGoClientMockTest, EngineCrashFailsInFlightRequestsAndRestarts) {
@@ -1560,9 +1576,12 @@ TEST_F(KataGoClientMockTest, ThousandConcurrentCancelsCompleteExactlyOnce) {
         EXPECT_EQ(stats.stop_samples_excluded, 0u);
         EXPECT_EQ(stats.in_flight, 0u);
         EXPECT_EQ(stats.queued, 0u);
-        // Each terminate that went out has its dispatch sample and its confirmation.
+        // Each terminate that went out has its dispatch sample, its confirmation, and the handover to the
+        // caller that followed it.
         EXPECT_EQ(stats.dispatch_delays_ms_count, received.size());
         EXPECT_EQ(stats.stop_confirm_delays_ms_count, received.size());
+        EXPECT_EQ(stats.stop_handover_delays_ms_count, received.size());
+        EXPECT_EQ(stats.stop_to_caller_delays_ms_count, received.size());
         EXPECT_EQ(stats.control_echoes, received.size());
     }
 }
@@ -1653,6 +1672,8 @@ TEST_F(KataGoClientMockTest, ACancelThatTheEngineIgnoresTimesOutAndRestartsTheEn
     // The terminate was written, but never confirmed: its sample is left out of the stop statistics.
     EXPECT_EQ(stats.dispatch_delays_ms_count, 1u);
     EXPECT_EQ(stats.stop_confirm_delays_ms_count, 0u);
+    EXPECT_EQ(stats.stop_handover_delays_ms_count, 0u);
+    EXPECT_EQ(stats.stop_to_caller_delays_ms_count, 0u);
     EXPECT_EQ(stats.stop_samples_excluded, 1u);
     EXPECT_EQ(stats.control_echoes, 1u);  // the echo was noted, and changes nothing
 
@@ -1914,6 +1935,80 @@ TEST_F(KataGoClientMockTest, ClosingTheClientFailsPendingRequestsAndStopsTheEngi
     }), 1u) << "the engine should leave by itself when its stdin ends";
 }
 
+TEST_F(KataGoClientMockTest, TwoClientsStartTheirEnginesAtTheSameTime) {
+    // Every client has an engine thread of its own, but starting an engine touches process-wide state too: on
+    // Windows each engine gets three pipes named by one counter for the whole process, and on POSIX each one
+    // is forked, where Boost.Process's fork notice takes a lock that belongs to the whole process (it is off
+    // by the PUBLIC compile definition of tsumego_engine_client, which this target inherits; the mock engine
+    // below starts a helper process through the same launcher). Two clients starting at one signal must both
+    // come up whole, with engines of their own, and both must work after it. Should a launch ever hang again,
+    // no case can end it from inside, since the client waits for its engine thread: the suite's watchdog in
+    // main and the CTest timeout are what bound this one.
+    constexpr std::uint32_t kEngines = 3;
+    for (int round = 0; round < 5; ++round) {
+        const Mock mocks[2] = {NewMock(), NewMock()};
+        for (const Mock& mock : mocks) {
+            WriteScenario(mock, Scenario({}));
+        }
+        const auto options = [&mocks](const std::size_t which) {
+            KataGoClientOptions value = Options(mocks[which]);
+            value.process_count = kEngines;
+            value.max_in_flight = 2 * kEngines;
+            return value;
+        };
+        std::unique_ptr<KataGoClient> clients[2];
+        std::string refusals[2];
+        std::latch together(3);
+        const auto start = [&](const std::size_t which) {
+            together.arrive_and_wait();
+            auto client = KataGoClient::Create(options(which));
+            if (!client.has_value()) {
+                refusals[which] = client.error().message;
+                return;
+            }
+            clients[which] = std::move(*client);
+        };
+        // The two threads call Create() at one signal, so that their launches interleave. The start is
+        // bounded: a client that does not come up says so within its start-up timeout.
+        const Clock::time_point begun = Clock::now();
+        {
+            std::jthread first(start, std::size_t{0});
+            std::jthread second(start, std::size_t{1});
+            together.arrive_and_wait();
+        }
+        EXPECT_LT(Clock::now() - begun, kLimit) << "the two clients did not come up within the limit of one";
+
+        SCOPED_TRACE("round " + std::to_string(round));
+        for (const std::size_t which : {std::size_t{0}, std::size_t{1}}) {
+            ASSERT_NE(clients[which], nullptr) << "client " << which << " did not start: " << refusals[which];
+            const KataGoClientStats stats = clients[which]->Stats();
+            EXPECT_EQ(stats.generations_started, kEngines) << StatsText(stats);
+            EXPECT_EQ(stats.process_count, kEngines) << StatsText(stats);
+            EXPECT_EQ(stats.generation_faults, 0u) << StatsText(stats);
+            EXPECT_EQ(EnginePids(Log(mocks[which])).size(), kEngines) << LogText(mocks[which]);
+        }
+
+        // Both serve at once, and each answer is the one its own client was asked for.
+        Outcome answers[2];
+        const auto ask = [&](const std::size_t which) {
+            answers[which] = RunCoro(Analyze(*clients[which],
+                                             Query("q" + std::to_string(which), static_cast<std::uint32_t>(40 + which)),
+                                             std::stop_source{}));
+        };
+        {
+            std::jthread first(ask, std::size_t{0});
+            std::jthread second(ask, std::size_t{1});
+        }
+        for (const std::size_t which : {std::size_t{0}, std::size_t{1}}) {
+            ASSERT_TRUE(answers[which].ok) << Describe(answers[which]);
+            EXPECT_EQ(answers[which].result.root_visits, 40u + which);
+            const KataGoClientStats stats = clients[which]->Stats();
+            EXPECT_EQ(stats.requests_completed, 1u) << StatsText(stats);
+            EXPECT_EQ(stats.requests_failed, 0u) << StatsText(stats);
+        }
+    }
+}
+
 TEST_F(KataGoClientMockTest, OptionsComeFromTheVerifiedManifest) {
     EngineManifest manifest;
     manifest.engine_version = "1.18.2";
@@ -2093,5 +2188,23 @@ int main(int argc, char** argv) {
         return OrphanHostMain(arguments[1], arguments[2], arguments[3]);
     }
     ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    std::atomic<bool> suite_done{false};
+    std::thread watchdog([&suite_done] {
+        const Clock::time_point deadline = Clock::now() + kSuiteLimit;
+        while (!suite_done.load() && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        if (!suite_done.load()) {
+            std::fprintf(stderr,
+                         "\n*** the suite did not end within %lld s: an engine launch or an engine is stuck;"
+                         " ending the process ***\n",
+                         static_cast<long long>(kSuiteLimit.count()));
+            std::fflush(stderr);
+            std::_Exit(98);
+        }
+    });
+    const int result = RUN_ALL_TESTS();
+    suite_done.store(true);
+    watchdog.join();
+    return result;
 }

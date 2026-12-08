@@ -289,6 +289,15 @@ target_link_libraries(tsumego_engine_client PUBLIC
     Boost::asio
     Boost::process
 )
+if(NOT WIN32)
+    # Boost.Process's launcher tells the launching io_context about the fork, and the forked child answers
+    # that by locking a mutex that belongs to the whole process (asio's signal state). A fork taken while
+    # another thread holds that mutex leaves the child waiting before exec and its parent waiting for the
+    # exec. An engine child only execs and needs no fork notice, so the notice is off. PUBLIC on purpose: the
+    # switch changes a header-only template, so every translation unit of a program that links this library
+    # has to agree on it (boostorg/process#430).
+    target_compile_definitions(tsumego_engine_client PUBLIC BOOST_PROCESS_V2_DISABLE_NOTIFY_FORK)
+endif()
 
 add_executable(katago_client_mock_test
     tests/engine/katago_client_mock_test.cpp
@@ -301,4 +310,6 @@ target_link_libraries(katago_client_mock_test PRIVATE
     tsumego_engine_client
     GTest::gtest
 )
-gtest_discover_tests(katago_client_mock_test)
+# Each case in a process of its own, with a limit: an engine launch that hangs cannot be ended from inside
+# the case (the suite ends its own process after 300 s; CTest ends it here at the latest).
+gtest_discover_tests(katago_client_mock_test PROPERTIES TIMEOUT 600)

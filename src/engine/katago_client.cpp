@@ -17,6 +17,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <boost/asio.hpp>
 #include <boost/process/v2/default_launcher.hpp>
 #include <boost/process/v2/process.hpp>
@@ -67,6 +74,14 @@ double Percentile95(std::vector<double> samples) {
     const std::size_t index = static_cast<std::size_t>(0.95 * static_cast<double>(samples.size() - 1));
     std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(index), samples.end());
     return samples[index];
+}
+
+double Largest(const std::vector<double>& samples) {
+    double largest = 0.0;
+    for (const double sample : samples) {
+        largest = std::max(largest, sample);
+    }
+    return largest;
 }
 
 // The engine prefixes its stderr lines with "2026-12-05 12:54:29+0800: "; drop that.
@@ -157,6 +172,70 @@ struct NoConsoleWindow {
         return {};
     }
 };
+
+// The engine reads and writes its standard streams the way a console program does: synchronously, through the
+// C runtime. The pipes that Boost.Process makes for process_stdio are named pipes whose ends are all opened
+// FILE_FLAG_OVERLAPPED, and a synchronous read on such a handle is not reliable. On the real engine (v1.18.2,
+// CUDA, Windows) getline() on such a handle came back as end-of-file about once in every few hundred stopped
+// searches, and the engine quit ("All cleaned up, quitting", exit code 0); other times a write never completed
+// and it stopped answering. So the three pipes are made in Spawn instead: this process's ends overlapped, for
+// Asio, and the engine's ends without the flag, as CreatePipe gives a console program.
+struct EngineStreamEnds {
+    HANDLE input = INVALID_HANDLE_VALUE;
+    HANDLE output = INVALID_HANDLE_VALUE;
+    HANDLE error = INVALID_HANDLE_VALUE;
+
+    EngineStreamEnds() = default;
+    EngineStreamEnds(const EngineStreamEnds&) = delete;
+    EngineStreamEnds& operator=(const EngineStreamEnds&) = delete;
+
+    // Closes whatever is still held: the ends of a launch that did not happen, or the engine's ends once
+    // Boost.Process has passed them on and needs them no more.
+    ~EngineStreamEnds() {
+        Close(input);
+        Close(output);
+        Close(error);
+    }
+
+    // Another owner has taken this one: the destructor will not close it.
+    static void HandOver(HANDLE& handle) {
+        handle = INVALID_HANDLE_VALUE;
+    }
+
+    static void Close(HANDLE& handle) {
+        if (handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+};
+
+// One named pipe. `parent_end` is for this process and overlapped; `engine_end` goes to the engine and is
+// synchronous. `to_engine` says that this process writes and the engine reads. Engine strand only.
+bool CreateEnginePipe(const bool to_engine, HANDLE& parent_end, HANDLE& engine_end, std::string& error) {
+    // Process-wide and atomic: every client has an engine thread of its own, and two of them may be starting
+    // engines at the same time.
+    static std::atomic<unsigned> counter{0};
+    const std::wstring name = L"\\\\.\\pipe\\tsumego-katago-" + std::to_wstring(::GetCurrentProcessId()) + L"-"
+                              + std::to_wstring(counter.fetch_add(1, std::memory_order_relaxed));
+    parent_end = ::CreateNamedPipeW(name.c_str(),
+                                    (to_engine ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) | FILE_FLAG_OVERLAPPED,
+                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536,
+                                    0, nullptr);
+    if (parent_end == INVALID_HANDLE_VALUE) {
+        error = "cannot create the pipe to the engine (CreateNamedPipe, error " + std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+    engine_end = ::CreateFileW(name.c_str(), to_engine ? GENERIC_READ : GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                               nullptr);
+    if (engine_end == INVALID_HANDLE_VALUE) {
+        error = "cannot open the engine's end of the pipe (CreateFile, error " + std::to_string(::GetLastError()) + ")";
+        ::CloseHandle(parent_end);
+        parent_end = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    return true;
+}
 #endif
 
 } // namespace
@@ -192,6 +271,7 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         bool warmup = false;
         std::optional<Clock::time_point> t_stop;
         std::optional<Clock::time_point> t_terminate_written;
+        std::optional<Clock::time_point> t_final_arrived;  // set with the stop confirmation sample
         std::optional<Expected<KataGoResult, EngineError>> outcome;
         std::atomic<bool> delivered{false};  // `outcome` is stored: written on the strand, read by the caller
         std::optional<net::steady_timer> deadline;  // the queue timeout, then the cancel or drain timeout
@@ -315,6 +395,14 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         stats.stop_confirm_delays_ms_count = confirm_samples_.size();
         stats.dispatch_delays_ms_p95 = Percentile95(dispatch_samples_);
         stats.stop_confirm_delays_ms_p95 = Percentile95(confirm_samples_);
+        stats.dispatch_delays_ms_max = Largest(dispatch_samples_);
+        stats.stop_confirm_delays_ms_max = Largest(confirm_samples_);
+        stats.stop_handover_delays_ms_count = handover_samples_.size();
+        stats.stop_handover_delays_ms_p95 = Percentile95(handover_samples_);
+        stats.stop_handover_delays_ms_max = Largest(handover_samples_);
+        stats.stop_to_caller_delays_ms_count = stop_to_caller_samples_.size();
+        stats.stop_to_caller_delays_ms_p95 = Percentile95(stop_to_caller_samples_);
+        stats.stop_to_caller_delays_ms_max = Largest(stop_to_caller_samples_);
         return stats;
     }
 
@@ -365,6 +453,19 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         }
     }
 
+    // The second half of the stop confirmation, on the caller's side, once its coroutine resumes with the
+    // result: what this host spent after the final package arrived (parsing, delivery, the waking of the
+    // caller), and the whole of the time from the terminate being written. A request that was never stopped
+    // leaves no sample; neither does one whose caller abandoned it.
+    void RecordHandover(const RequestPtr& request) {
+        if (!request->t_final_arrived.has_value()) {
+            return;
+        }
+        const Clock::time_point resumed = Clock::now();
+        Sample(handover_samples_, resumed - *request->t_final_arrived);
+        Sample(stop_to_caller_samples_, resumed - *request->t_terminate_written);
+    }
+
     // The load figures of the statistics follow every change of the queue or the in-flight count.
     void RefreshLoads() {
         Stat([&](KataGoClientStats& stats) {
@@ -400,11 +501,33 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         const boost::filesystem::path start_directory(directory.native());
         try {
 #ifdef _WIN32
+            // Pipes of our own making (see CreateEnginePipe). A parent end belongs to the channel's pipe from
+            // its assign on and is let go of right there, one at a time: should a later assign throw, the ends
+            // taken already are nobody's to close a second time. The engine's ends are closed once the process
+            // has inherited them.
+            EngineStreamEnds engine_ends;
+            EngineStreamEnds parent_ends;
+            if (!CreateEnginePipe(true, parent_ends.input, engine_ends.input, error)
+                || !CreateEnginePipe(false, parent_ends.output, engine_ends.output, error)
+                || !CreateEnginePipe(false, parent_ends.error, engine_ends.error, error)) {
+                return false;
+            }
+            channel.stdin_.assign(parent_ends.input);
+            EngineStreamEnds::HandOver(parent_ends.input);
+            channel.stdout_.assign(parent_ends.output);
+            EngineStreamEnds::HandOver(parent_ends.output);
+            channel.stderr_.assign(parent_ends.error);
+            EngineStreamEnds::HandOver(parent_ends.error);
             channel.process = std::make_unique<Process>(
                 *strand_, executable, options_.arguments,
-                process::process_stdio{channel.stdin_, channel.stdout_, channel.stderr_},
+                process::process_stdio{engine_ends.input, engine_ends.output, engine_ends.error},
                 process::process_start_dir(start_directory), NoConsoleWindow{});
 #else
+            // Boost.Process's fork notice is off here, and in everything that links this library: a child
+            // forked while another thread holds asio's process-wide signal lock would never reach exec. The
+            // switch is the PUBLIC compile definition of tsumego_engine_client in CMakeLists.txt, and it has
+            // to stay with the target: other translation units of a program (the mock engine starts a helper
+            // process) instantiate the same header-only launcher and must agree on it.
             channel.process = std::make_unique<Process>(
                 *strand_, executable, options_.arguments,
                 process::process_stdio{channel.stdin_, channel.stdout_, channel.stderr_},
@@ -609,6 +732,9 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         for (;;) {
             const auto [ec, n] = co_await net::async_read_until(pipe, net::dynamic_buffer(buffer), '\n',
                                                                 net::as_tuple(net::use_awaitable));
+            // Taken before anything else is done with the line: the stop confirmation latency ends when the
+            // final package has arrived, not when this host has parsed it.
+            const Clock::time_point received = Clock::now();
             if (n > 0) {
                 std::string_view line(buffer.data(), n);
                 if (line.back() == '\n') {
@@ -621,7 +747,7 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
                     if (is_stderr) {
                         self->OnStderrLine(index, generation, line);
                     } else {
-                        self->OnStdoutLine(index, generation, line);
+                        self->OnStdoutLine(index, generation, line, received);
                     }
                 }
                 buffer.erase(0, n);
@@ -716,7 +842,9 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         return &request.query;
     }
 
-    void OnStdoutLine(const std::size_t index, const std::uint64_t generation, const std::string_view line) {
+    // `received` is when the line had arrived in full; it is what the latency samples are timed against.
+    void OnStdoutLine(const std::size_t index, const std::uint64_t generation, const std::string_view line,
+                      const Clock::time_point received) {
         Slot& slot = *slots_[index];
         if (slot.generation != generation || slot.faulted || closing_) {
             // A stopped generation may still have lines in the pipe; they belong to no request any more.
@@ -738,7 +866,7 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             if (found == table_.end()) {
                 return;
             }
-            OnPackage(found->second, std::move(*parsed));
+            OnPackage(found->second, std::move(*parsed), received);
             return;
         }
         const EngineError& error = parsed.error();
@@ -811,7 +939,7 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
 
     // An analysis package of a request this generation holds. Only the original (id, turnNumber) with
     // isDuringSearch = false finishes the request, whatever came before it.
-    void OnPackage(const RequestPtr& request, KataGoPackage package) {
+    void OnPackage(const RequestPtr& request, KataGoPackage package, const Clock::time_point received) {
         if (package.is_during_search) {
             Stat([](KataGoClientStats& stats) { ++stats.interim_reports; });
             return;
@@ -830,8 +958,10 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             return;
         }
         if (request->t_terminate_written.has_value()) {
-            // Stop confirmation latency: from the terminate in stdin to the final package.
-            Sample(confirm_samples_, Clock::now() - *request->t_terminate_written);
+            // Stop confirmation latency: from the terminate in stdin to the final package arriving. Parsing
+            // it is this host's own time, which depends on the build and is not the engine's confirmation.
+            Sample(confirm_samples_, received - *request->t_terminate_written);
+            request->t_final_arrived = received;
         }
         KataGoResult result = std::move(package.result);
         result.was_cancelled = request->t_stop.has_value();
@@ -1429,6 +1559,8 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
     KataGoClientStats stats_;
     std::vector<double> dispatch_samples_;
     std::vector<double> confirm_samples_;
+    std::vector<double> handover_samples_;        // final package arrived -> the caller's coroutine resumed
+    std::vector<double> stop_to_caller_samples_;  // terminate written -> the caller's coroutine resumed
     std::vector<std::uint64_t> pids_;
 
     std::mutex start_mutex_;  // the start-up verdict for the constructing thread
@@ -1529,6 +1661,7 @@ boost::asio::awaitable<Expected<KataGoResult, EngineError>> KataGoClient::async_
         // The caller's coroutine was cancelled: asio stops the wait with operation_aborted.
     }
     if (request->delivered.load(std::memory_order_acquire)) {
+        core->RecordHandover(request);
         co_return std::move(*request->outcome);
     }
     // The caller stopped waiting before the engine answered.

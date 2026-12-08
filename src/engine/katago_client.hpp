@@ -77,10 +77,21 @@ struct KataGoClientStats {
     std::size_t queued = 0;                     // 当前排队数
     std::size_t process_count = 0;              // 当前存活且可用的引擎进程数
     std::uint64_t dispatch_delays_ms_count = 0; // stop 请求 → terminate 写入 stdin
-    std::uint64_t stop_confirm_delays_ms_count = 0;  // terminate 写入 → 原查询终包
+    std::uint64_t stop_confirm_delays_ms_count = 0;  // terminate 写入 → 原查询终包到达（不含本机解析时间）
     double dispatch_delays_ms_p95 = 0.0;
     double stop_confirm_delays_ms_p95 = 0.0;
     std::uint64_t stop_samples_excluded = 0;
+    // T3.4：同一批样本的最大值。派发门禁（< 5 ms）对每个样本成立，分位数看不出单个越界样本。
+    double dispatch_delays_ms_max = 0.0;
+    double stop_confirm_delays_ms_max = 0.0;
+    // T3.4：停算确认的后两段，与 stop_confirm 取自同一条请求、逐请求求差。“终包到达”是整行读完的时刻；
+    // 之后是本机解析、投递和调用方协程恢复，不是引擎的确认，但属于调用方实际等到的时间。
+    std::uint64_t stop_handover_delays_ms_count = 0;  // 终包整行读完 → 调用方协程恢复（解析与投递）
+    double stop_handover_delays_ms_p95 = 0.0;
+    double stop_handover_delays_ms_max = 0.0;
+    std::uint64_t stop_to_caller_delays_ms_count = 0;  // terminate 写入 → 调用方协程恢复（以上两段之和）
+    double stop_to_caller_delays_ms_p95 = 0.0;
+    double stop_to_caller_delays_ms_max = 0.0;
 };
 
 // IKataGoClient 的 v1.18.2 实现：Boost.Process v2 + Asio 守护池。
