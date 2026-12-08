@@ -313,3 +313,24 @@ target_link_libraries(katago_client_mock_test PRIVATE
 # Each case in a process of its own, with a limit: an engine launch that hangs cannot be ended from inside
 # the case (the suite ends its own process after 300 s; CTest ends it here at the latest).
 gtest_discover_tests(katago_client_mock_test PROPERTIES TIMEOUT 600)
+
+# T3.4: the smoke test against the real engine. One CTest entry, not one per case: a single run verifies the
+# manifest and starts the engines once, and every case shares them. It is skipped (exit 0, "SKIPPED" in the
+# output) unless TSUMEGO_LIVE_MANIFEST names a platform manifest.
+add_executable(katago_live_smoke_test
+    tests/engine/katago_live_smoke_test.cpp
+)
+target_compile_definitions(katago_live_smoke_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+# The test has its own main: it reports what it measured after the cases.
+target_link_libraries(katago_live_smoke_test PRIVATE
+    tsumego_engine_client
+    GTest::gtest
+)
+add_test(NAME KataGoLiveSmokeTest COMMAND katago_live_smoke_test)
+set_tests_properties(KataGoLiveSmokeTest PROPERTIES
+    LABELS live
+    SKIP_REGULAR_EXPRESSION "SKIPPED"
+    TIMEOUT 1800
+)
