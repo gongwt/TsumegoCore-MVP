@@ -181,6 +181,7 @@ target_link_libraries(original_board_proof_test PRIVATE
 add_library(tsumego_framing STATIC
     src/framing/sente_dame.cpp
     src/framing/ko_threat_bank.cpp
+    src/framing/tsumego_framer.cpp
 )
 target_include_directories(tsumego_framing PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -188,11 +189,25 @@ target_include_directories(tsumego_framing PUBLIC
 target_link_libraries(tsumego_framing PUBLIC
     tsumego_topology
 )
+target_link_libraries(tsumego_framing PRIVATE
+    nlohmann_json::nlohmann_json
+)
 
 add_executable(ko_threat_bank_test
     tests/framing/ko_threat_bank_test.cpp
 )
 target_link_libraries(ko_threat_bank_test PRIVATE
+    tsumego_framing
+    GTest::gtest_main
+)
+
+add_executable(tsumego_framer_test
+    tests/framing/tsumego_framer_test.cpp
+)
+target_compile_definitions(tsumego_framer_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(tsumego_framer_test PRIVATE
     tsumego_framing
     GTest::gtest_main
 )
@@ -206,6 +221,7 @@ gtest_discover_tests(sgf_codec_test)
 gtest_discover_tests(polarity_and_target_test)
 gtest_discover_tests(original_board_proof_test)
 gtest_discover_tests(ko_threat_bank_test)
+gtest_discover_tests(tsumego_framer_test)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC
