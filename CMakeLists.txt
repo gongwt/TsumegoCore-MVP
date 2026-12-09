@@ -215,6 +215,7 @@ target_link_libraries(tsumego_framer_test PRIVATE
 add_library(tsumego_solver STATIC
     src/solver/budget_tracker.cpp
     src/solver/probe_orchestrator.cpp
+    src/solver/subtree_verifier.cpp
 )
 target_include_directories(tsumego_solver PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -239,6 +240,14 @@ target_link_libraries(probe_gate_test PRIVATE
     GTest::gtest_main
 )
 
+add_executable(subtree_and_shortcircuit_test
+    tests/solver/subtree_and_shortcircuit_test.cpp
+)
+target_link_libraries(subtree_and_shortcircuit_test PRIVATE
+    tsumego_solver
+    GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(toolchain_smoke_test)
 gtest_discover_tests(contract_concepts_test)
@@ -251,6 +260,7 @@ gtest_discover_tests(ko_threat_bank_test)
 gtest_discover_tests(tsumego_framer_test)
 gtest_discover_tests(budget_tracker_test)
 gtest_discover_tests(probe_gate_test)
+gtest_discover_tests(subtree_and_shortcircuit_test)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC
