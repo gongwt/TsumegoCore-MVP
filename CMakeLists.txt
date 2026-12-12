@@ -216,6 +216,8 @@ add_library(tsumego_solver STATIC
     src/solver/budget_tracker.cpp
     src/solver/probe_orchestrator.cpp
     src/solver/subtree_verifier.cpp
+    src/solver/seki_checker.cpp
+    src/solver/status_classifier.cpp
 )
 target_include_directories(tsumego_solver PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -248,6 +250,14 @@ target_link_libraries(subtree_and_shortcircuit_test PRIVATE
     GTest::gtest_main
 )
 
+add_executable(seki_and_matrix_test
+    tests/solver/seki_and_matrix_test.cpp
+)
+target_link_libraries(seki_and_matrix_test PRIVATE
+    tsumego_solver
+    GTest::gtest_main
+)
+
 include(GoogleTest)
 gtest_discover_tests(toolchain_smoke_test)
 gtest_discover_tests(contract_concepts_test)
@@ -261,6 +271,7 @@ gtest_discover_tests(tsumego_framer_test)
 gtest_discover_tests(budget_tracker_test)
 gtest_discover_tests(probe_gate_test)
 gtest_discover_tests(subtree_and_shortcircuit_test)
+gtest_discover_tests(seki_and_matrix_test)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC
