@@ -2,7 +2,8 @@
 
 Shows how an exporter turns a problem plus a SolveReport-like summary plus controller diagnostics
 into one consistent TrajectoryRecord: stage counts are derived from the query list, the root ledger
-is derived from the candidate lists, and top-level fields mirror best_moves[0]. Tests use it to build
+is derived from the candidate lists, and top-level fields mirror best_moves[0]. goal_proving_move
+defaults to best_moves[0] and takes another proven candidate for the S4 split. Tests use it to build
 valid records and then corrupt single fields to prove the read-back assertions fire.
 """
 from __future__ import annotations
@@ -164,6 +165,7 @@ def make_trajectory_record(
     target_zone: list[str] | None,
     target_chains: list[str] | None,
     status_goal_achieved: bool = False,
+    goal_proving_move: str = "",
     tiebreak_optimization_completed: bool = False,
     root_optimality_confirmed: bool = False,
     framing_error: str | None = None,
@@ -208,7 +210,8 @@ def make_trajectory_record(
         "acceptable_statuses": sorted(problem.get("acceptable_statuses", [])),  # sorted by enum name: part of the canonical input text
         "best_status": best[0]["status"] if best else "kUnknown",
         "evidence_level": best[0]["evidence_level"] if best else "kUnresolved",
-        "goal_proving_move": best[0]["move"] if (status_goal_achieved and best) else None,
+        # Empty = the recommendation itself proves the goal (rules 1 / 3a); pass another proven candidate for S4.
+        "goal_proving_move": goal_proving_move or (best[0]["move"] if status_goal_achieved and best else None),
         "status_goal_achieved": status_goal_achieved,
         "tiebreak_optimization_completed": tiebreak_optimization_completed,
         "all_candidates_evaluated": bool(best) and not unresolved and not unchecked,

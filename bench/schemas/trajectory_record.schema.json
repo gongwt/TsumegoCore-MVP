@@ -55,8 +55,8 @@
       "description": "达标模式的显式可接受集合；kFindBestStatus 下为空数组。"
     },
     "best_status": { "$ref": "#/$defs/life_status", "description": "镜像主推荐 best_moves[0]；根盘已证时为根盘状态；无推荐为 kUnknown。" },
-    "evidence_level": { "$ref": "#/$defs/evidence_level" },
-    "goal_proving_move": { "type": ["string", "null"], "pattern": "^([a-s]{2}|pass)$", "description": "当且仅当 status_goal_achieved 为 true 时非空，且恒等于 best_moves[0].move。" },
+    "evidence_level": { "$ref": "#/$defs/evidence_level", "description": "镜像主推荐 best_moves[0] 自身的证据等级。有主推荐时，始终镜像主推荐自身的证据等级：S4 中主推荐可为估计着，证明着（goal_proving_move）指向另一手 kRuleProven 候选；S8 等无证明路径中，主推荐亦可为估计着，此时证明着为空。根盘规则终局（kRuleTerminated）无推荐着，证据等级为 kRuleProven；其余无推荐的退出为 kUnresolved。" },
+    "goal_proving_move": { "type": ["string", "null"], "pattern": "^([a-s]{2}|pass)$", "description": "当且仅当 status_goal_achieved 为 true 时非空，指向 best_moves 中的一个 kRuleProven 候选。与主推荐的关系按查询模式核验：kFindSatisfyingMove（规则 1）下它是已证达标着，强制置顶，恒等于 best_moves[0].move；kFindBestStatus 下它是最高已证档中排最前的已证着，关闭同级优选（规则 3a）时恒等于 best_moves[0].move，开启同级优选（规则 2，如 S4）时主推荐可以是档位更高，或同档而先手、局部目数排在前的 kEngineEstimated 候选，此时本字段指向排在其后的已证着法，调用方不得把主推荐误读为已证明着法。记录本身不含 optimize_sente_and_score：语义核验带题目时按题目的开关区分规则 2 与 3a，不带题目时两种形态均允许，发生拆分时须满足规则 2 的排序键；排序键的适用条件（整组跳过、已绑定清单 solver_config 冻结的冲突策略、与排序器 kScoreEps 相同的目差容差）与 F5 规则 2 及排序器一致。" },
     "status_goal_achieved": { "type": "boolean" },
     "tiebreak_optimization_completed": { "type": "boolean" },
     "all_candidates_evaluated": { "type": "boolean", "description": "U 已完整建立且非空、已定性集合等于 U、未决与未查均为空时为 true。" },

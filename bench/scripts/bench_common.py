@@ -35,9 +35,15 @@ FRAMING_ERRORS = ("kRoiTooLarge", "kOpenLadderEscapeRisk", "kKoBankInfeasible", 
 HISTORY_ORIGINS = ("kSetupPosition", "kGameHistory", "kKoOnlyWithoutHistory")
 HISTORY_ASSUMPTIONS = ("kFreshSetup", "kVerifiedHistory", "kIncompleteKoOnly")
 POLARITIES = ("kAuto", "kLive", "kKill")
+RESOLVED_POLARITIES = POLARITIES[1:]
 OBJECTIVE_MODES = ("kFindBestStatus", "kFindSatisfyingMove")
 SURVIVAL_SEMANTICS = ("kLiveInZone", "kKeepOriginalChain")
 PREFERENCE_ORDERS = ("kFavorableKoOverSeki", "kSekiOverKo")
+# Leads within this of a score run's first entry compare equal in the ranker (kScoreEps in
+# src/solver/ranker.cpp); bench/scripts/tests pins the two values to each other.
+SCORE_LEAD_EPS = 1e-9
+# solver_config.roi_tiebreak_conflict_policy as a pre_blind engine manifest freezes it.
+ROI_TIEBREAK_CONFLICT_POLICIES = ("kUseMean", "kSkipScoreKeyOnConflict")
 
 # Mirrors QueryBudgetConfig defaults (include/tsumego/v1/problem_report.hpp); a frozen manifest's
 # solver_config.default_budget replaces these for dataset validation and export.
@@ -811,13 +817,168 @@ def _check_stage_counts(t: dict[str, Any], errors: list[str]) -> None:
         errors.append("query_diagnostics: duplicate query_id")
 
 
-def _check_candidates(t: dict[str, Any], errors: list[str]) -> None:
+def _candidate_rank(t: dict[str, Any], c: dict[str, Any]) -> int | None:
+    """Solver-facing StatusRank of one candidate; None for an undetermined status."""
+    if c["status"] == "kUnknown" or t["resolved_polarity"] not in RESOLVED_POLARITIES:
+        return None
+    return status_rank(c["status"], t["resolved_polarity"], t["preference_order"])
+
+
+def _has_probe_order_conflict(candidates: list[dict[str, Any]]) -> bool:
+    """ranker.cpp SubgroupHasProbeOrderConflict: some two candidates of the subgroup that carry both probe
+    scores are ordered one way by the strict probe and the other way by the lenient probe."""
+    scored = [c for c in candidates
+              if c["roi_score_strict_solver"] is not None and c["roi_score_lenient_solver"] is not None]
+    for i, a in enumerate(scored):
+        for b in scored[i + 1:]:
+            strict_a_first = a["roi_score_strict_solver"] > b["roi_score_strict_solver"] + SCORE_LEAD_EPS
+            strict_b_first = b["roi_score_strict_solver"] > a["roi_score_strict_solver"] + SCORE_LEAD_EPS
+            lenient_a_first = a["roi_score_lenient_solver"] > b["roi_score_lenient_solver"] + SCORE_LEAD_EPS
+            lenient_b_first = b["roi_score_lenient_solver"] > a["roi_score_lenient_solver"] + SCORE_LEAD_EPS
+            if (strict_a_first and lenient_b_first) or (strict_b_first and lenient_a_first):
+                return True
+    return False
+
+
+def _score_runs(candidates: list[dict[str, Any]]) -> dict[float, int]:
+    """The ranker's epsilon tie runs: the subgroup's score leads from the top, cut wherever the next lead lies
+    more than SCORE_LEAD_EPS below the first lead of the current run. Returns lead -> index of its run."""
+    leads = sorted((c["roi_score_lead_solver"] for c in candidates), reverse=True)
+    runs: dict[float, int] = {}
+    start = 0
+    while start < len(leads):
+        end = start + 1
+        while end < len(leads) and abs(leads[end] - leads[start]) <= SCORE_LEAD_EPS:
+            end += 1
+        for lead in leads[start:end]:
+            runs[lead] = start
+        start = end
+    return runs
+
+
+def _leads_on_optimization_keys(
+    ahead: dict[str, Any],
+    prover: dict[str, Any],
+    tier: list[dict[str, Any]],
+    conflict_policy: str | None,
+) -> bool:
+    """Rule 2 of the F5 recommendation order as ranker.cpp applies it, for two candidates of one status tier.
+
+    Inside a tier the sente key applies only when every candidate of the tier has a value, and the score
+    lead only when every candidate of the sente subgroup has one and the frozen conflict policy does not
+    skip it there. The ranker then sorts the subgroup by exact score lead and re-orders each run of leads
+    within SCORE_LEAD_EPS of its first entry by evidence, so the proven move precedes every estimate of its
+    own run: an estimate can rank ahead of it only by leading on sente, or with a strictly larger lead in
+    another run. ``conflict_policy`` is None when the manifest at hand freezes none (engine stage, or no
+    manifest): the score key is then never skipped.
+    """
+    sente_applies = all(c["is_sente_solver"] is not None for c in tier)
+    if sente_applies and ahead["is_sente_solver"] != prover["is_sente_solver"]:
+        return ahead["is_sente_solver"] is True
+    subgroup = [c for c in tier if not sente_applies or c["is_sente_solver"] == ahead["is_sente_solver"]]
+    if not all(c["roi_score_lead_solver"] is not None for c in subgroup):
+        return False
+    if conflict_policy == "kSkipScoreKeyOnConflict" and _has_probe_order_conflict(subgroup):
+        return False
+    ahead_lead, prover_lead = ahead["roi_score_lead_solver"], prover["roi_score_lead_solver"]
+    if not ahead_lead > prover_lead:
+        return False
+    runs = _score_runs(subgroup)
+    return runs[ahead_lead] != runs[prover_lead]
+
+
+def _check_proving_move(
+    t: dict[str, Any],
+    best: list[dict[str, Any]],
+    proving: str,
+    optimize: bool | None,
+    conflict_policy: str | None,
+    errors: list[str],
+) -> None:
+    """Relate goal_proving_move to best_moves per query mode (F4 strict definition, F5 rules 1 / 2 / 3a).
+
+    ``optimize`` is the problem's optimize_sente_and_score and ``conflict_policy`` the manifest's frozen
+    roi_tiebreak_conflict_policy; either is None when that input is not at hand.
+    kFindSatisfyingMove (rule 1): the proven achieving moves are forced to the front, so the proving move is
+    best_moves[0]. kFindBestStatus with the same-level optimization off (rule 3a): the proving move heads
+    best_moves as well. kFindBestStatus with it on (rule 2, S4): the proving move is the first candidate of
+    the highest proven tier in F5 order, and only a candidate leading on status, sente or score lead may be
+    recommended ahead of it. A record read back without its problem cannot tell rule 2 from rule 3a, so both
+    shapes pass there as long as the split obeys the rule-2 keys.
+    """
+    index = next((i for i, c in enumerate(best) if c["move"] == proving), None)
+    if index is None:
+        errors.append("goal_proving_move must be one of best_moves")
+        return
+    prover = best[index]
+    if prover["evidence_level"] != "kRuleProven":
+        errors.append("goal_proving_move must be a kRuleProven candidate")
+    # Before anything that returns early: a split recommendation never confirms root optimality, and a
+    # proving move was ranked by a resolved polarity.
+    if t["resolved_polarity"] not in RESOLVED_POLARITIES:
+        errors.append("goal_proving_move requires resolved_polarity to be kLive or kKill")
+    if index and t["root_optimality_confirmed"]:
+        errors.append("root_optimality_confirmed=true requires best_moves[0] to be the kRuleProven goal_proving_move")
+    if t["objective_mode"] == "kFindSatisfyingMove":
+        if prover["status"] not in t["acceptable_statuses"]:
+            errors.append("goal_proving_move must reach one of acceptable_statuses")
+        if index:
+            errors.append("goal_proving_move must equal best_moves[0].move")
+        return
+    if index and optimize is False:
+        errors.append("goal_proving_move must equal best_moves[0].move")
+        return
+    prover_rank = _candidate_rank(t, prover)
+    if prover_rank is None:
+        return
+    for c in best:
+        rank = _candidate_rank(t, c)
+        if c["evidence_level"] == "kRuleProven" and rank is not None and rank > prover_rank:
+            errors.append(f"kRuleProven candidate {c['move']} holds a higher status than goal_proving_move {proving}")
+    tier = [c for c in best if _candidate_rank(t, c) == prover_rank]
+    for c in best[:index]:
+        rank = _candidate_rank(t, c)
+        if rank is None or rank > prover_rank:
+            continue  # a higher status leads on the first key
+        if rank < prover_rank:
+            errors.append(f"candidate {c['move']} of a lower status ranks above goal_proving_move {proving}")
+        elif c["evidence_level"] == "kRuleProven":
+            errors.append(f"kRuleProven candidate {c['move']} of the proven tier ranks above goal_proving_move {proving}")
+        elif not _leads_on_optimization_keys(c, prover, tier, conflict_policy):
+            errors.append(f"kEngineEstimated candidate {c['move']} precedes goal_proving_move {proving} "
+                          "without leading on sente or score lead")
+
+
+def _check_candidates(
+    t: dict[str, Any], errors: list[str], optimize: bool | None, conflict_policy: str | None
+) -> None:
     best = t["best_moves"]
     unresolved = t["unresolved_moves"]
     unchecked = t["unchecked_candidates"]
     if not t["entered_move_selection"]:
         if best or unresolved or unchecked or t["legal_root_candidate_count"] or t["root_candidates_enumerated"]:
             errors.append("entered_move_selection=false but a candidate ledger is present")
+        # Nothing was ranked, so nothing is proved: the rule-terminated root and every early failure report
+        # leave the proving move empty and the ranking flags false (benson.cpp BuildVerifiedRootTerminalReport).
+        if t["goal_proving_move"] is not None:
+            errors.append("entered_move_selection=false requires goal_proving_move to be null")
+        for flag in ("status_goal_achieved", "tiebreak_optimization_completed", "all_candidates_evaluated",
+                     "root_optimality_confirmed"):
+            if t[flag]:
+                errors.append(f"entered_move_selection=false requires {flag} to be false")
+        # Design doc line 141: a settled root reports the rule-proven status of the position itself, and every
+        # other exit from before move selection recommends nothing (kUnknown / kUnresolved). The kRuleTerminated
+        # of a proving candidate's short-circuit is not among these reports: it comes with a ranked ledger.
+        if t["stop_reason"] == "kRuleTerminated":
+            if t["best_status"] not in DEFINED_LIFE_STATUSES:
+                errors.append("entered_move_selection=false with stop_reason=kRuleTerminated requires "
+                              "best_status to be a defined status")
+            if t["evidence_level"] != "kRuleProven":
+                errors.append("entered_move_selection=false with stop_reason=kRuleTerminated requires "
+                              "evidence_level=kRuleProven")
+        elif t["best_status"] != "kUnknown" or t["evidence_level"] != "kUnresolved":
+            errors.append(f"entered_move_selection=false with stop_reason={t['stop_reason']} requires "
+                          "best_status=kUnknown and evidence_level=kUnresolved")
         return
     if not t["root_candidates_enumerated"]:
         errors.append("entered_move_selection=true requires root_candidates_enumerated=true")
@@ -849,10 +1010,7 @@ def _check_candidates(t: dict[str, Any], errors: list[str]) -> None:
     if (proving is not None) != t["status_goal_achieved"]:
         errors.append("goal_proving_move must be non-null exactly when status_goal_achieved is true")
     if proving is not None:
-        if not best or best[0]["move"] != proving:
-            errors.append("goal_proving_move must equal best_moves[0].move")
-        elif best[0]["evidence_level"] != "kRuleProven":
-            errors.append("goal_proving_move must be a kRuleProven candidate")
+        _check_proving_move(t, best, proving, optimize, conflict_policy, errors)
     if t["root_optimality_confirmed"] and proving is None:
         errors.append("root_optimality_confirmed=true requires status_goal_achieved")
     for c in best + unresolved:
@@ -889,12 +1047,18 @@ def verify_trajectory_record(
     """Semantic read-back assertions for one TrajectoryRecord (schema validation is separate).
 
     Returns a list of human-readable violations (empty when consistent). With ``problem`` the record's
-    identity hash, effective budget and history prefixes are checked against the input; with
-    ``manifest`` the manifest_sha256 is checked against the manifest's self hash.
+    identity hash, effective budget, history prefixes and goal-proving move (per query mode) are checked
+    against the input; with ``manifest`` the manifest_sha256 is checked against the manifest's self hash and
+    a frozen solver_config supplies the conflict policy of the score-lead key.
     """
     errors: list[str] = []
+    # The record itself carries neither optimize_sente_and_score nor the conflict policy: the problem's
+    # optimization flag (default on) picks rule 2 or 3a, and a pre_blind manifest freezes the policy.
+    optimize = problem.get("optimize_sente_and_score", True) if problem is not None else None
+    policy = ((manifest or {}).get("solver_config") or {}).get("roi_tiebreak_conflict_policy")
+    conflict_policy = policy if policy in ROI_TIEBREAK_CONFLICT_POLICIES else None
     _check_stage_counts(t, errors)
-    _check_candidates(t, errors)
+    _check_candidates(t, errors, optimize, conflict_policy)
     if t["history_assumption"] == "kFreshSetup" and t["framing_error"] == "kHistoryFrameConflict":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:

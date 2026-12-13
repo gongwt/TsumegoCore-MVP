@@ -7,6 +7,7 @@ dual-probe ROI scores (strict / lenient / lead) on the ranked candidate.
 import copy
 import json
 import pathlib
+import re
 import sys
 import unittest
 
@@ -213,6 +214,430 @@ class TamperDetectionTest(unittest.TestCase):
         swapped["pre_moves"] = [PRE_MOVES[1], PRE_MOVES[0]]
         with self.assertRaises(bc.DataError):
             bc.input_sha256(swapped)  # colors no longer start with the base side to move
+
+
+# Query modes for the goal_proving_move relation: the sample problem is kFindBestStatus with the optimization on.
+BEST_STATUS_PROBLEM = dict(PROBLEM, problem_id="best-status-sample-001")
+NO_OPTIMIZATION_PROBLEM = dict(BEST_STATUS_PROBLEM, optimize_sente_and_score=False)
+SATISFYING_PROBLEM = dict(PROBLEM, problem_id="satisfying-sample-001", objective_mode="kFindSatisfyingMove",
+                          acceptable_statuses=["kUnconditionalAlive", "kSeki"])
+KILL_PROBLEM = dict(BEST_STATUS_PROBLEM, problem_id="kill-sample-001", polarity="kKill")
+ALIVE = "kUnconditionalAlive"
+
+
+def manifest_with_policy(policy: str) -> dict:
+    """A pre_blind manifest whose solver_config freezes the ROI tie-break conflict ``policy``."""
+    manifest = tf.sample_manifest(with_solver_config=True)
+    manifest["solver_config"]["roi_tiebreak_conflict_policy"] = policy
+    manifest["manifest_sha256"] = bc.manifest_self_hash(manifest)
+    return manifest
+
+
+SKIP_CONFLICT_MANIFEST = manifest_with_policy("kSkipScoreKeyOnConflict")
+MEAN_CONFLICT_MANIFEST = manifest_with_policy("kUseMean")
+
+
+AS_LEAD = object()  # ranked(): no probe score was given for this candidate, so it defaults to the lead
+
+
+def ranked(
+    move: str, status: str, evidence_level: str, *, sente: bool | None = True, lead: float | None = 0.0,
+    strict: float | None | object = AS_LEAD, lenient: float | None | object = AS_LEAD,
+    satisfying: bool | None = None, missing_reason: str | None = None,
+) -> dict:
+    """A classified candidate of one status tier with its optimization metrics (None = value missing).
+
+    Both probe scores default to the lead; pass None for a probe score the candidate is missing.
+    ``satisfying`` defaults to what the ranker derives for kLive.
+    """
+    return tf.candidate(
+        move, status, evidence_level,
+        satisfies_target=(status == ALIVE) if satisfying is None else satisfying,
+        source="benson_original_board" if evidence_level == "kRuleProven" else "strict+lenient",
+        is_sente_solver=sente, roi_strict=lead if strict is AS_LEAD else strict,
+        roi_lenient=lead if lenient is AS_LEAD else lenient, roi_lead=lead,
+        missing_metric_reason=missing_reason)
+
+
+PROVEN_ZERO = ranked("bb", ALIVE, "kRuleProven", lead=0.0)
+ESTIMATED_ONE = ranked("bc", ALIVE, "kEngineEstimated", lead=1.0)
+
+
+def achieved_record(
+    problem: dict, best: list[dict], *, proving: str = "", polarity: str | None = "auto",
+    manifest: dict | None = MANIFEST, **flags,
+) -> dict:
+    """A round-tripped record whose goal is achieved over the given ranked candidates.
+
+    ``polarity`` defaults to the problem's; pass None for a record that leaves it unresolved.
+    """
+    return round_trip(tf.make_trajectory_record(
+        problem, resolved_polarity=problem.get("polarity", "kLive") if polarity == "auto" else polarity,
+        stop_reason="kSearchConverged", history_assumption="kVerifiedHistory",
+        best=best, unresolved=[], unchecked=[],
+        queries=[tf.query("q_strict", "root_probe", "strict", history_path=PRE_MOVES)],
+        target_zone=list(PROBLEM["target_zone"]), target_chains=["bb", "bc", "cb", "db"],
+        status_goal_achieved=True, goal_proving_move=proving,
+        manifest_sha256=manifest["manifest_sha256"] if manifest else "0" * 64, **flags))
+
+
+# What RankCandidates returns for these candidates, in F5 order: name -> problem, best_moves, proving move
+# ("" = best_moves[0]), tiebreak_optimization_completed, root_optimality_confirmed.
+RANKER_OUTPUTS = {
+    "s4": (BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], "bb", True, False),
+    "s4_on_sente": (BEST_STATUS_PROBLEM, [ranked("bc", ALIVE, "kEngineEstimated", lead=0.0),
+                                          ranked("bb", ALIVE, "kRuleProven", sente=False, lead=2.0)], "bb", True, False),
+    "s4_sente_key_skipped": (BEST_STATUS_PROBLEM, [ranked("bc", ALIVE, "kEngineEstimated", sente=False, lead=1.0),
+                                                   ranked("ca", ALIVE, "kEngineEstimated", sente=None, lead=0.5),
+                                                   PROVEN_ZERO], "bb", False, False),
+    "s4_score_key_kept_in_its_subgroup": (
+        BEST_STATUS_PROBLEM,
+        [ESTIMATED_ONE, PROVEN_ZERO, ranked("ca", ALIVE, "kEngineEstimated", sente=False, lead=None)], "bb", True, False),
+    "s1": (SATISFYING_PROBLEM, [PROVEN_ZERO, ESTIMATED_ONE], "", True, False),
+    "s2a": (dict(SATISFYING_PROBLEM, optimize_sente_and_score=False), [PROVEN_ZERO, ESTIMATED_ONE], "", False, True),
+    "kill": (KILL_PROBLEM, [ranked("bb", "kDead", "kRuleProven", satisfying=True),
+                            ranked("bc", "kUnconditionalAlive", "kEngineEstimated", lead=5.0, satisfying=False)],
+             "", True, False),
+}
+
+
+class ProvingMoveRelationTest(unittest.TestCase):
+    """goal_proving_move against best_moves[0] per query mode: F4 strict definition, F5 rules 1 / 2 / 3a."""
+
+    def read_back(self, record: dict, problem: dict | None, manifest: dict | None = MANIFEST) -> list[str]:
+        # problem=None is the scoring path: the record is read without the problem it was produced from.
+        errors = [str(e) for e in TRAJECTORY.validate(record)]
+        return errors + bc.verify_trajectory_record(record, problem=problem, manifest=manifest)
+
+    def assert_accepted(self, record: dict, problem: dict | None = BEST_STATUS_PROBLEM,
+                        manifest: dict | None = MANIFEST) -> None:
+        self.assertEqual(self.read_back(record, problem, manifest), [])
+
+    def assert_rejected(self, record: dict, *fragments: str, problem: dict | None = BEST_STATUS_PROBLEM,
+                        manifest: dict | None = MANIFEST) -> None:
+        errors = self.read_back(record, problem, manifest)
+        self.assertTrue(errors, "expected a violation")
+        for fragment in fragments:
+            self.assertIn(fragment, "\n".join(errors))
+
+    def test_the_ranker_outputs_are_accepted(self):
+        # T4.5 review P2-1: the design's S4 output was rejected as "must equal best_moves[0].move".
+        for name in RANKER_OUTPUTS:
+            with self.subTest(case=name):
+                problem, best, proving, tiebreak, root_optimal = RANKER_OUTPUTS[name]
+                record = achieved_record(problem, best, proving=proving, tiebreak_optimization_completed=tiebreak,
+                                         root_optimality_confirmed=root_optimal)
+                self.assert_accepted(record, problem)
+                self.assert_accepted(record, None)  # the scoring path reads the record without its problem
+
+    def test_an_estimate_only_recommendation_proves_nothing(self):
+        # S8 (F5 rule 2 without a rule proof): the ranker recommends the sente estimate and proves nothing, so
+        # evidence_level mirrors that estimate and the proving move stays empty.
+        sente_estimate = ranked("bc", ALIVE, "kEngineEstimated", lead=1.0)
+        gote_estimate = ranked("bb", ALIVE, "kEngineEstimated", sente=False, lead=0.0)
+        record = round_trip(tf.make_trajectory_record(
+            BEST_STATUS_PROBLEM, resolved_polarity="kLive", stop_reason="kSearchConverged",
+            history_assumption="kVerifiedHistory", best=[sente_estimate, gote_estimate], unresolved=[], unchecked=[],
+            queries=[tf.query("q_strict", "root_probe", "strict", history_path=PRE_MOVES)],
+            target_zone=list(PROBLEM["target_zone"]), target_chains=["bb", "bc", "cb", "db"],
+            tiebreak_optimization_completed=True, manifest_sha256=MANIFEST_SHA))
+        self.assertEqual((record["status_goal_achieved"], record["goal_proving_move"], record["evidence_level"]),
+                         (False, None, "kEngineEstimated"))
+        self.assert_accepted(record)
+        self.assert_accepted(record, None)
+
+    def test_estimate_without_a_leading_key_cannot_head_the_proven_move(self):
+        # Same status, sente and score: the evidence key keeps the proven move first.
+        for sente in (True, False):
+            with self.subTest(sente=sente):
+                tied = ranked("bc", ALIVE, "kEngineEstimated", sente=sente, lead=0.0)
+                self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [tied, PROVEN_ZERO], proving="bb"),
+                                     "without leading on sente or score lead")
+        # F5: the sente key applies to a tier only when every candidate of the tier has a value, so an
+        # estimate's sente advantage is void while a third candidate of the tier has none.
+        sente_estimate = ranked("bc", ALIVE, "kEngineEstimated", sente=True, lead=0.5)
+        gote_proven = ranked("bb", ALIVE, "kRuleProven", sente=False, lead=1.0)
+        no_sente = ranked("ca", ALIVE, "kEngineEstimated", sente=None, lead=0.5)
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [sente_estimate, gote_proven, no_sente], proving="bb"),
+                             "without leading on sente or score lead")
+        # The score key applies to a sente subgroup only when every candidate of the subgroup has a value.
+        no_score = ranked("ca", ALIVE, "kEngineEstimated", lead=None)
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO, no_score], proving="bb"),
+                             "without leading on sente or score lead")
+
+    def test_no_unjustified_candidate_ranks_above_the_proving_move(self):
+        lower_status = ranked("bc", "kSeki", "kEngineEstimated", lead=5.0, satisfying=False)
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [lower_status, PROVEN_ZERO], proving="bb"),
+                             "of a lower status ranks above")
+        same_tier_proven = ranked("ca", ALIVE, "kRuleProven", lead=2.0)
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [same_tier_proven, PROVEN_ZERO], proving="bb"),
+                             "of the proven tier ranks above")
+        seki_proven = ranked("ba", "kSeki", "kRuleProven", satisfying=False)
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [seki_proven, PROVEN_ZERO], proving="ba"),
+                             "holds a higher status than goal_proving_move")
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [PROVEN_ZERO], proving="bc"),
+                             "goal_proving_move must be one of best_moves")
+
+    def test_s4_split_cannot_confirm_root_optimality(self):
+        # Truth table A: best_moves[0] itself must be the kRuleProven move of the top status.
+        split = achieved_record(BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb",
+                                root_optimality_confirmed=True)
+        self.assert_rejected(split, "root_optimality_confirmed=true requires best_moves[0]")
+        # Positive controls, both ranker outputs: with the optimization off nothing outranks the proven move
+        # (S5a), and the single legal candidate that proves the top status needs no same-level comparison.
+        # With the optimization on and an estimate of the same tier present, the ranker recommends the estimate.
+        self.assert_accepted(achieved_record(NO_OPTIMIZATION_PROBLEM, [PROVEN_ZERO, ESTIMATED_ONE],
+                                             root_optimality_confirmed=True), NO_OPTIMIZATION_PROBLEM)
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [PROVEN_ZERO], tiebreak_optimization_completed=True,
+                                             root_optimality_confirmed=True))
+
+    def test_best_status_without_optimization_keeps_the_proving_move_at_the_top(self):
+        # Rule 3a: sente and score are not compared, so an estimate never displaces the proven move.
+        self.assert_accepted(achieved_record(NO_OPTIMIZATION_PROBLEM, [PROVEN_ZERO, ESTIMATED_ONE],
+                                             root_optimality_confirmed=True), NO_OPTIMIZATION_PROBLEM)
+        self.assert_rejected(achieved_record(NO_OPTIMIZATION_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb"),
+                             "goal_proving_move must equal best_moves[0].move", problem=NO_OPTIMIZATION_PROBLEM)
+
+    def test_record_alone_cannot_tell_rule_2_from_rule_3a(self):
+        # The record carries no optimize_sente_and_score: without the problem only the rule-2 keys gate the split.
+        s4 = achieved_record(BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb")
+        self.assert_accepted(s4, None)
+        self.assert_rejected(achieved_record(NO_OPTIMIZATION_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb"),
+                             "goal_proving_move must equal best_moves[0].move", problem=NO_OPTIMIZATION_PROBLEM)
+
+    def test_satisfying_mode_keeps_the_proving_move_at_the_top(self):
+        # Rule 1 / S1, S2a: the better-scoring estimate stays behind the proven achieving move.
+        for optimize, flags in ((True, {"tiebreak_optimization_completed": True}),
+                                (False, {"root_optimality_confirmed": True})):
+            problem = dict(SATISFYING_PROBLEM, optimize_sente_and_score=optimize)
+            with self.subTest(optimize=optimize):
+                self.assert_accepted(achieved_record(problem, [PROVEN_ZERO, ESTIMATED_ONE], **flags), problem)
+                self.assert_rejected(achieved_record(problem, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb"),
+                                     "goal_proving_move must equal best_moves[0].move", problem=problem)
+        seki_only = dict(SATISFYING_PROBLEM, acceptable_statuses=["kSeki"])  # S7b: proven alive is not an accepted status
+        self.assert_rejected(achieved_record(seki_only, [ranked("bb", ALIVE, "kRuleProven", satisfying=False)]),
+                             "must reach one of acceptable_statuses", problem=seki_only)
+
+    def test_status_tiers_follow_the_record_polarity_and_preference(self):
+        kill = KILL_PROBLEM
+        dead = ranked("bb", "kDead", "kRuleProven", satisfying=True)
+        alive_estimate = ranked("bc", "kUnconditionalAlive", "kEngineEstimated", lead=5.0, satisfying=False)
+        self.assert_accepted(achieved_record(kill, [dead, alive_estimate], polarity="kKill",
+                                             tiebreak_optimization_completed=True), kill)
+        self.assert_rejected(achieved_record(kill, [alive_estimate, dead], proving="bb", polarity="kKill"),
+                             "of a lower status ranks above", problem=kill)
+        # kKill + kSekiOverKo ranks kSeki below kDefenderFavorableKo; the default order ranks it above. The
+        # accepted record is a ranker output once the higher statuses are strictly excluded.
+        seki_proven = ranked("bb", "kSeki", "kRuleProven", satisfying=False)
+        ko_estimate = ranked("bc", "kDefenderFavorableKo", "kEngineEstimated", satisfying=False)
+        seki_first = dict(kill, problem_id="kill-seki-first-001", preference_order="kSekiOverKo")
+        self.assert_accepted(achieved_record(seki_first, [ko_estimate, seki_proven], proving="bb", polarity="kKill",
+                                             tiebreak_optimization_completed=True), seki_first)
+        self.assert_rejected(achieved_record(kill, [ko_estimate, seki_proven], proving="bb", polarity="kKill"),
+                             "of a lower status ranks above", problem=kill)
+
+    def test_a_proving_move_needs_a_resolved_polarity(self):
+        # P2-1a: a null polarity used to leave every rank-based assertion, with the problem given or not.
+        for problem in (BEST_STATUS_PROBLEM, None):
+            with self.subTest(problem="given" if problem else "absent"):
+                split = achieved_record(BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb",
+                                        polarity=None, root_optimality_confirmed=True)
+                self.assert_rejected(split, "requires resolved_polarity",
+                                     "root_optimality_confirmed=true requires best_moves[0]", problem=problem)
+                tied = achieved_record(BEST_STATUS_PROBLEM, [ranked("bc", ALIVE, "kEngineEstimated", lead=0.0),
+                                                             PROVEN_ZERO], proving="bb", polarity=None)
+                self.assert_rejected(tied, "requires resolved_polarity", problem=problem)
+                equal = achieved_record(BEST_STATUS_PROBLEM, [PROVEN_ZERO, ESTIMATED_ONE], polarity=None)
+                self.assert_rejected(equal, "requires resolved_polarity", problem=problem)
+
+    def test_a_report_from_before_move_selection_may_leave_the_polarity_unresolved(self):
+        # Nothing was ranked yet, so no polarity is needed: an early failure, and a rule-terminated root that
+        # has no recommended move but a kRuleProven root status.
+        for stop_reason, status, evidence, polarity in (("kEngineError", "kUnknown", "kUnresolved", None),
+                                                        ("kRuleTerminated", ALIVE, "kRuleProven", "kLive")):
+            with self.subTest(stop_reason=stop_reason):
+                report = round_trip(tf.make_trajectory_record(
+                    PROBLEM, resolved_polarity=polarity, stop_reason=stop_reason,
+                    history_assumption="kVerifiedHistory", best=[], unresolved=[], unchecked=[], queries=[],
+                    entered_move_selection=False, target_zone=None, target_chains=None, manifest_sha256=MANIFEST_SHA))
+                report["best_status"], report["evidence_level"] = status, evidence
+                self.assertEqual(violations(report), [])
+
+    def test_a_report_from_before_move_selection_proves_nothing(self):
+        # Third review P2: the early return after the ledger check let such a report carry a proving move and
+        # any ranking flag. Nothing was ranked, so every report of this kind leaves them empty and false.
+        early = (
+            ("kEngineError", "kUnknown", "kUnresolved", None, None),
+            ("kFramingUnsupported", "kUnknown", "kUnresolved", "kLive", "kFrameInvariantFailed"),
+            ("kRuleTerminated", ALIVE, "kRuleProven", "kLive", None),
+        )
+        claims = {"goal_proving_move": "bb", "status_goal_achieved": True, "tiebreak_optimization_completed": True,
+                  "all_candidates_evaluated": True, "root_optimality_confirmed": True}
+        for stop_reason, status, evidence, polarity, framing_error in early:
+            with self.subTest(stop_reason=stop_reason):
+                report = round_trip(tf.make_trajectory_record(
+                    PROBLEM, resolved_polarity=polarity, stop_reason=stop_reason, framing_error=framing_error,
+                    history_assumption="kVerifiedHistory", best=[], unresolved=[], unchecked=[], queries=[],
+                    entered_move_selection=False, target_zone=None, target_chains=None, manifest_sha256=MANIFEST_SHA))
+                report["best_status"], report["evidence_level"] = status, evidence
+                self.assert_accepted(report, PROBLEM)
+                self.assert_accepted(report, None)  # the scoring path reads the record without its problem
+                # The reviewer's counterexample: only the fields named are added to the legal report.
+                for field in claims:
+                    forged = dict(report, **{field: claims[field]})
+                    for problem in (PROBLEM, None):
+                        self.assert_rejected(forged, f"entered_move_selection=false requires {field}", problem=problem)
+                self.assert_rejected(dict(report, **claims),
+                                     *(f"entered_move_selection=false requires {field}" for field in claims),
+                                     problem=PROBLEM)
+
+    def test_a_report_from_before_move_selection_has_the_status_of_its_exit(self):
+        # Fourth review: all 6 statuses x 3 evidence levels passed on a report from before move selection.
+        # Design doc line 141: a settled root names its rule-proven status, every other such exit recommends
+        # nothing. 198 combinations over every stop reason, each read with the problem and without it.
+        prefix = "entered_move_selection=false with stop_reason="
+        legal = 0
+        for stop_reason in bc.STOP_REASONS:
+            for status in bc.LIFE_STATUSES:
+                for evidence in bc.EVIDENCE_LEVELS:
+                    if stop_reason == "kRuleTerminated":
+                        expected = [] if status in bc.DEFINED_LIFE_STATUSES else [
+                            prefix + "kRuleTerminated requires best_status to be a defined status"]
+                        expected += [] if evidence == "kRuleProven" else [
+                            prefix + "kRuleTerminated requires evidence_level=kRuleProven"]
+                    elif status == "kUnknown" and evidence == "kUnresolved":
+                        expected = []
+                    else:
+                        expected = [prefix + f"{stop_reason} requires best_status=kUnknown and evidence_level=kUnresolved"]
+                    with self.subTest(stop_reason=stop_reason, status=status, evidence=evidence):
+                        report = round_trip(tf.make_trajectory_record(
+                            PROBLEM, resolved_polarity="kLive", stop_reason=stop_reason,
+                            history_assumption="kVerifiedHistory",
+                            framing_error="kFrameInvariantFailed" if stop_reason == "kFramingUnsupported" else None,
+                            best=[], unresolved=[], unchecked=[], queries=[], entered_move_selection=False,
+                            target_zone=None, target_chains=None, manifest_sha256=MANIFEST_SHA))
+                        report["best_status"], report["evidence_level"] = status, evidence
+                        for problem in (PROBLEM, None):
+                            self.assertEqual(self.read_back(report, problem), expected)
+                        legal += not expected
+        # Five defined statuses on a rule-terminated root, and one shape for each of the ten other stop reasons.
+        self.assertEqual(legal, len(bc.DEFINED_LIFE_STATUSES) + len(bc.STOP_REASONS) - 1)
+
+    def test_a_rule_terminated_stop_after_move_selection_keeps_its_ranked_report(self):
+        # problem_report.hpp: kRuleTerminated also ends a solve in which a proving candidate short-circuited
+        # the search. That report entered move selection and keeps its ranked candidates, so the rule above
+        # is for reports from before move selection only: with the optimization on, the ranker still puts the
+        # better-scoring estimate ahead of the proven move.
+        single = achieved_record(BEST_STATUS_PROBLEM, [PROVEN_ZERO], tiebreak_optimization_completed=True,
+                                 root_optimality_confirmed=True)
+        single["stop_reason"] = "kRuleTerminated"
+        split = achieved_record(BEST_STATUS_PROBLEM, [ESTIMATED_ONE, PROVEN_ZERO], proving="bb",
+                                tiebreak_optimization_completed=True)
+        split["stop_reason"] = "kRuleTerminated"
+        for record in (single, split):
+            self.assert_accepted(record)
+            self.assert_accepted(record, None)  # the scoring path reads the record without its problem
+
+    def test_the_frozen_conflict_policy_decides_whether_a_reversed_estimate_may_lead(self):
+        # P2-1b: the strict probe orders B above A, the lenient probe A above B. Under
+        # kSkipScoreKeyOnConflict the ranker skips the score key and keeps the proven A first, so a record
+        # that recommends B is inconsistent; under kUseMean the leads are compared and B is recommended.
+        a = PROVEN_ZERO
+        b = ranked("bc", ALIVE, "kEngineEstimated", lead=1.0, strict=3.0, lenient=-1.0)
+        skip, mean = SKIP_CONFLICT_MANIFEST, MEAN_CONFLICT_MANIFEST
+        self.assertEqual([bc.check_manifest_semantics(m) for m in (skip, mean)], [[], []])
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [b, a], proving="bb", manifest=skip),
+                             "without leading on sente or score lead", manifest=skip)
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [a, b], manifest=skip), manifest=skip)
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [b, a], proving="bb", manifest=mean,
+                                             tiebreak_optimization_completed=True), manifest=mean)
+        # An engine-stage manifest or none at all freezes no policy: both shapes pass there.
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [b, a], proving="bb", tiebreak_optimization_completed=True))
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [b, a], proving="bb", manifest=None,
+                                             tiebreak_optimization_completed=True), None, None)
+
+    def test_only_a_reversal_inside_the_leading_subgroup_skips_its_score_key(self):
+        # The ranker looks for reversed probe orders in the sente subgroup whose score key is at stake.
+        skip = SKIP_CONFLICT_MANIFEST
+        b = ESTIMATED_ONE
+        other_subgroup = ranked("ca", ALIVE, "kEngineEstimated", sente=False, lead=0.0, lenient=2.0)
+        split = achieved_record(BEST_STATUS_PROBLEM, [b, PROVEN_ZERO, other_subgroup], proving="bb", manifest=skip,
+                                tiebreak_optimization_completed=True)
+        self.assert_accepted(split, manifest=skip)  # B against C is reversed, but C is a gote subgroup of its own
+        # The same C in the sente subgroup reverses B (the strict probe puts B first, the lenient one C first),
+        # so the ranker skips the score key and the proven move stays ahead of the estimate.
+        with_probes = ranked("ca", ALIVE, "kEngineEstimated", lead=0.5, strict=0.0, lenient=2.0)
+        self.assertTrue(bc._has_probe_order_conflict([b, with_probes, PROVEN_ZERO]))
+        split = achieved_record(BEST_STATUS_PROBLEM, [b, PROVEN_ZERO, with_probes], proving="bb", manifest=skip,
+                                tiebreak_optimization_completed=True)
+        self.assert_rejected(split, "without leading on sente or score lead", manifest=skip)
+        # A candidate that lacks one probe score or both takes part in no pair at all, so this C reverses
+        # nothing and the score key compares the leads again. The reasons are the ranker's own names.
+        for missing, reason in (({"strict": None, "lenient": None}, "missing_strict_roi_score"),
+                                ({"strict": None}, "missing_strict_roi_score"),
+                                ({"lenient": None}, "missing_lenient_roi_score")):
+            with self.subTest(missing=sorted(missing)):
+                without = ranked("ca", ALIVE, "kEngineEstimated", lead=0.5, missing_reason=reason,
+                                 **{"strict": 0.0, "lenient": 2.0, **missing})
+                # The fixture first: it really lacks that probe score and names the reason.
+                self.assertEqual([without[k] for k in ("roi_score_strict_solver", "roi_score_lenient_solver",
+                                                       "roi_score_lead_solver")],
+                                 [missing.get("strict", 0.0), missing.get("lenient", 2.0), 0.5])
+                self.assertEqual(without["missing_metric_reason"], reason)
+                self.assertFalse(bc._has_probe_order_conflict([b, without, PROVEN_ZERO]))
+                split = achieved_record(BEST_STATUS_PROBLEM, [b, without, PROVEN_ZERO], proving="bb", manifest=skip,
+                                        tiebreak_optimization_completed=True)
+                self.assert_accepted(split, manifest=skip)
+
+    def test_score_leads_compare_equal_within_the_ranker_tolerance(self):
+        # P2-1c: the ranker's kScoreEps, so a lead advantage up to and including it changes nothing.
+        eps = bc.SCORE_LEAD_EPS
+        for advantage, leads in ((0.0, False), (eps / 10, False), (eps, False), (2 * eps, True), (10 * eps, True)):
+            with self.subTest(advantage=advantage):
+                b = ranked("bc", ALIVE, "kEngineEstimated", lead=advantage)
+                record = achieved_record(BEST_STATUS_PROBLEM, [b, PROVEN_ZERO], proving="bb",
+                                         tiebreak_optimization_completed=leads)
+                if leads:
+                    self.assert_accepted(record)
+                else:
+                    self.assert_rejected(record, "without leading on sente or score lead")
+        # The ranker sorts by exact lead and then re-orders each run of leads that lie within the tolerance
+        # of the run's first entry by evidence. A third estimate one tolerance up therefore splits the
+        # proven move off into a run of its own; half a tolerance up keeps all three in one run.
+        above, middle = ranked("bb", ALIVE, "kEngineEstimated", lead=eps), ranked("bc", ALIVE, "kEngineEstimated")
+        proven = ranked("ca", ALIVE, "kRuleProven", lead=-eps)
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [above, middle, proven], proving="ca",
+                                             tiebreak_optimization_completed=True))
+        close = ranked("bb", ALIVE, "kEngineEstimated", lead=eps / 2)
+        closer = ranked("ca", ALIVE, "kRuleProven", lead=-eps / 2)
+        self.assert_accepted(achieved_record(BEST_STATUS_PROBLEM, [closer, close, middle],
+                                             tiebreak_optimization_completed=True))
+        self.assert_rejected(achieved_record(BEST_STATUS_PROBLEM, [close, middle, closer], proving="ca"),
+                             "without leading on sente or score lead")
+        # The reversed-order test of the conflict policy uses the same tolerance on both probes.
+        skip = SKIP_CONFLICT_MANIFEST
+        for strict_gap, reversed_orders in ((eps / 10, False), (eps, False), (2 * eps, True)):
+            with self.subTest(strict_gap=strict_gap):
+                b = ranked("bc", ALIVE, "kEngineEstimated", lead=1.0, strict=strict_gap, lenient=-1.0)
+                split = achieved_record(BEST_STATUS_PROBLEM, [b, PROVEN_ZERO], proving="bb", manifest=skip,
+                                        tiebreak_optimization_completed=True)
+                if reversed_orders:
+                    self.assert_rejected(split, "without leading on sente or score lead", manifest=skip)
+                else:
+                    self.assert_accepted(split, manifest=skip)
+
+
+class RankerMirrorTest(unittest.TestCase):
+    """The read-back mirrors the ranker's score tolerance; the two must not drift apart unnoticed."""
+
+    def test_score_tolerance_equals_the_ranker_s(self):
+        # T4.5 review P2-1c: the ranker's tolerance changed while this validator was being written.
+        source = bc.REPO_ROOT / "src" / "solver" / "ranker.cpp"
+        if not source.is_file():
+            self.skipTest("src/solver/ranker.cpp is not in this tree")
+        definition = re.search(r"\bkScoreEps\s*=\s*([0-9.eE+-]+)\s*;", source.read_text(encoding="utf-8"))
+        self.assertIsNotNone(definition, "kScoreEps is no longer defined in ranker.cpp")
+        self.assertEqual(float(definition.group(1)), bc.SCORE_LEAD_EPS)
 
 
 class BudgetMergeTest(unittest.TestCase):
