@@ -54,6 +54,23 @@ class KeywordTest(unittest.TestCase):
         self.assertTrue(self.validate({"type": "number"}, True))
         self.assertEqual(self.validate({"type": ["string", "null"]}, None), [])
 
+    def test_messages_name_an_integer_too_long_to_print(self):
+        # Python limits the decimal string of an integer (4300 digits by default). A message that would
+        # carry such an integer names its size instead of raising out of the validation.
+        def messages(schema, value):
+            return [(e.path, e.message) for e in self.validate(schema, value)]
+
+        huge = 10 ** 5000
+        self.assertEqual(messages({"minimum": 0}, -huge),
+                         [("$", "an integer of 5001 digits is less than minimum 0")])
+        self.assertEqual(messages({"const": 1}, huge), [("$", "expected const 1, got an integer of 5001 digits")])
+        self.assertEqual(messages({"enum": [1, 2]}, -huge), [("$", "an integer of 5001 digits is not one of [1, 2]")])
+        # What Python can print is printed as before.
+        self.assertEqual(messages({"minimum": 0}, -12), [("$", "-12 is less than minimum 0")])
+        self.assertEqual(messages({"minimum": 0}, -0.5), [("$", "-0.5 is less than minimum 0")])
+        self.assertEqual(messages({"enum": [1, 2]}, 3), [("$", "3 is not one of [1, 2]")])
+        self.assertEqual(messages({"const": 1}, 1.5), [("$", "expected const 1, got 1.5")])
+
     def test_enum_const_and_unique_items(self):
         schema = {"enum": ["a", 1, None]}
         self.assertEqual(self.validate(schema, None), [])

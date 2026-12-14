@@ -112,6 +112,278 @@ class SampleRecordTest(unittest.TestCase):
         self.assertIsNone(top["missing_metric_reason"])
 
 
+SETUP_PROBLEM = {
+    "problem_id": "setup-sample-001",
+    "sgf": "(;FF[4]GM[1]SZ[19]PL[B]AB[bb][cb][bc][db]AW[cc])",
+    "history_origin": "kSetupPosition",
+    "target_coord": "bb",
+    "target_zone": ["bb", "cb", "bc", "db", "ab", "ca", "dc", "bd"],
+}
+KO_ONLY_PROBLEM = dict(SETUP_PROBLEM, problem_id="ko-only-sample-001", history_origin="kKoOnlyWithoutHistory",
+                       initial_ko_point="ss")
+STOP_REASONS = ("kRuleTerminated", "kSearchConverged", "kBudgetExhausted", "kTimeout", "kCancelled",
+                "kFramingUnsupported", "kEngineError", "kIncompleteHistory", "kInvalidHistory",
+                "kAmbiguousGoal", "kInvalidProblemConfig")
+
+
+def fault(field: str, reason: str) -> dict:
+    """An `error_detail` as the exporter writes it."""
+    return {"field": field, "reason": reason, "query_id": None, "actual_rules": None}
+
+
+# The solver's own words for the ways a solve ends around its history (seventh review of T4.5).
+REPLAY_FAULT = fault("pre_moves", "Replayed pre_moves stone layout does not match problem.initial_board.")
+FRAMING_FAULT = fault("framing_config", "ko_swing_alpha must be finite in [1.0, 100.0].")
+POLARITY_FAULT = fault("polarity", "Explicit polarity contradicts target defender_color and problem to_play.")
+GOAL_FAULT = fault("polarity", "Cannot identify a unique enclosed target group on the board without target_coord.")
+KO_FAULT = fault("history_origin", "kKoOnlyWithoutHistory lacks full PSK pre-move history under chinese-ogs.")
+
+# The same position as PROBLEM, stated with a ko point alone: its solve ends before any query with the
+# conclusion open.
+KO_POINT_PROBLEM = dict(({key: value for key, value in PROBLEM.items()
+                          if key not in ("history_base_board", "pre_moves")}),
+                         history_origin="kKoOnlyWithoutHistory", initial_ko_point="ss")
+
+
+def problem_of(stop_reason: str) -> dict:
+    """The problem whose solve ends with this stop reason: the conclusion stays open over a ko point alone."""
+    return KO_POINT_PROBLEM if stop_reason == "kIncompleteHistory" else PROBLEM
+
+
+def history_fields(stop_reason: str) -> dict:
+    """The history fields the solver writes next to a stop reason: the history is verified unless the
+    replay failed, a configuration failure names the check that failed, and a ko point alone leaves the
+    conclusion open."""
+    if stop_reason == "kInvalidHistory":
+        return {"history_assumption": "kFreshSetup", "error_detail": REPLAY_FAULT}
+    if stop_reason == "kInvalidProblemConfig":
+        return {"history_assumption": "kVerifiedHistory", "error_detail": POLARITY_FAULT}
+    if stop_reason == "kIncompleteHistory":
+        return {"history_assumption": "kIncompleteKoOnly", "error_detail": KO_FAULT}
+    return {"history_assumption": "kVerifiedHistory"}
+
+
+def read_back(problem, assumption, stop, *, queries=(), entered=False, detail=None, drop_detail=False,
+              **record_options) -> list[str]:
+    """The read-back's errors for a report with these history fields: nothing was selected, and only the
+    query records given were made. Without `detail` the report's `error_detail` is null."""
+    record = tf.make_trajectory_record(
+        problem, resolved_polarity=None, stop_reason=stop, history_assumption=assumption,
+        best=[], unresolved=[], unchecked=[], entered_move_selection=entered, queries=list(queries),
+        target_zone=list(problem["target_zone"]), target_chains=["bb", "bc", "cb", "db"],
+        error_detail=detail, **record_options)
+    if drop_detail:
+        del record["error_detail"]
+    return bc.verify_trajectory_record(record, problem=problem)
+
+
+class HistoryContractTest(unittest.TestCase):
+    """`history_assumption` against the problem's `history_origin`, the stop reason and how far the solve got:
+    the three history origins of the design document, reported as the solver reports them."""
+
+    NOT_EXPORTED = "must not be exported with history_assumption="
+    NO_QUERY = "requires no query_diagnostics"
+    NOT_ENTERED = "requires entered_move_selection=false"
+    NAMES_FAULT = "requires error_detail naming the fault"
+
+    def assert_accepted(self, problem, assumption, stop, **options):
+        with self.subTest(origin=problem["history_origin"], assumption=assumption, stop=stop):
+            # The status a rule-terminated report must name is the fourth review's table, not the history's.
+            table = "entered_move_selection=false with stop_reason=kRuleTerminated requires"
+            self.assertEqual([error for error in read_back(problem, assumption, stop, **options)
+                              if not error.startswith(table)], [])
+
+    def assert_refused_because(self, problem, assumption, stop, reason, **options):
+        with self.subTest(origin=problem["history_origin"], assumption=assumption, stop=stop, reason=reason):
+            errors = read_back(problem, assumption, stop, **options)
+            self.assertTrue(any(reason in error for error in errors), errors)
+
+    def test_a_setup_position_always_assumes_a_fresh_setup(self):
+        for stop in STOP_REASONS:
+            if stop in ("kInvalidHistory", "kIncompleteHistory"):
+                # There are no pre_moves to replay, and the conclusion is not open over a ko point.
+                self.assert_refused_because(SETUP_PROBLEM, "kFreshSetup", stop, "must not be exported with stop_reason=" + stop)
+                continue
+            self.assert_accepted(SETUP_PROBLEM, "kFreshSetup", stop)
+            for foreign in ("kVerifiedHistory", "kIncompleteKoOnly"):
+                self.assert_refused_because(SETUP_PROBLEM, foreign, stop, self.NOT_EXPORTED + foreign)
+
+    def test_a_game_history_is_verified_unless_the_replay_failed(self):
+        # A failed replay leaves nothing verified, so kInvalidHistory goes with the default kFreshSetup alone.
+        # kIncompleteKoOnly is the assumption of a problem without history, kIncompleteHistory its stop. A
+        # configuration failure is the one other exit that may keep the default, as an early failure.
+        for stop in STOP_REASONS:
+            detail = POLARITY_FAULT if stop == "kInvalidProblemConfig" else None
+            if stop == "kInvalidHistory":
+                self.assert_refused_because(PROBLEM, "kVerifiedHistory", stop,
+                                            self.NOT_EXPORTED + "kVerifiedHistory", detail=REPLAY_FAULT)
+            elif stop == "kIncompleteHistory":
+                self.assert_refused_because(PROBLEM, "kVerifiedHistory", stop,
+                                            "must not be exported with stop_reason=kIncompleteHistory")
+            else:
+                self.assert_accepted(PROBLEM, "kVerifiedHistory", stop, detail=detail)
+                if stop == "kInvalidProblemConfig":
+                    self.assert_refused_because(PROBLEM, "kFreshSetup", stop, self.NAMES_FAULT)
+                else:
+                    self.assert_refused_because(PROBLEM, "kFreshSetup", stop, self.NOT_EXPORTED + "kFreshSetup")
+            self.assert_refused_because(PROBLEM, "kIncompleteKoOnly", stop,
+                                        self.NOT_EXPORTED + "kIncompleteKoOnly", detail=detail)
+
+    def test_the_default_of_an_unverified_history_belongs_to_an_early_failure(self):
+        # Seventh review: a report that has queried or selected moves has read its history, whatever its stop
+        # reason says. The default kFreshSetup is for an early failure that names its fault, and for nothing else.
+        real = ((PROBLEM, "kInvalidHistory", REPLAY_FAULT),          # the replay failed
+                (PROBLEM, "kInvalidProblemConfig", POLARITY_FAULT),  # a failed replay and a polarity conflict
+                (PROBLEM, "kInvalidProblemConfig", FRAMING_FAULT),   # a check that runs before the history
+                (KO_ONLY_PROBLEM, "kInvalidProblemConfig", FRAMING_FAULT))
+        for problem, stop, detail in real:
+            path = PRE_MOVES if problem["history_origin"] == "kGameHistory" else []
+            query = tf.query("q_root", "root_probe", "strict", history_path=path)
+            self.assert_accepted(problem, "kFreshSetup", stop, detail=detail)
+            self.assert_refused_because(problem, "kFreshSetup", stop, self.NO_QUERY, detail=detail, queries=[query])
+            self.assert_refused_because(problem, "kFreshSetup", stop, self.NOT_ENTERED, detail=detail, entered=True)
+            self.assert_refused_because(problem, "kFreshSetup", stop, self.NAMES_FAULT)
+            self.assert_refused_because(problem, "kFreshSetup", stop, self.NAMES_FAULT, drop_detail=True)
+            for broken in ({"field": "pre_moves"}, fault("pre_moves", ""), fault("", "replayed"), "pre_moves", []):
+                self.assert_refused_because(problem, "kFreshSetup", stop, self.NAMES_FAULT, detail=broken)
+
+    def test_a_configuration_check_that_runs_before_the_history_forbids_a_verified_one(self):
+        # The solver validates the budget, the framing configuration and the acceptable statuses before it
+        # reads the history: a report that ended there knows nothing about the history, whichever way the
+        # problem states it.
+        for field in ("budget", "framing_config", "acceptable_statuses"):
+            detail = fault(field, "out of range")
+            self.assert_accepted(PROBLEM, "kFreshSetup", "kInvalidProblemConfig", detail=detail)
+            self.assert_refused_because(PROBLEM, "kVerifiedHistory", "kInvalidProblemConfig",
+                                        self.NOT_EXPORTED + "kVerifiedHistory", detail=detail)
+            self.assert_accepted(KO_ONLY_PROBLEM, "kFreshSetup", "kInvalidProblemConfig", detail=detail)
+            self.assert_refused_because(KO_ONLY_PROBLEM, "kIncompleteKoOnly", "kInvalidProblemConfig",
+                                        self.NOT_EXPORTED + "kIncompleteKoOnly", detail=detail)
+        # Later checks come with the history the problem states, and a failed replay can end on the same
+        # one: the field does not tell the two reports apart, so both stay legal.
+        for field in ("polarity", "root_candidates", "tier1"):
+            detail = fault(field, "failed")
+            self.assert_accepted(PROBLEM, "kVerifiedHistory", "kInvalidProblemConfig", detail=detail)
+            self.assert_accepted(PROBLEM, "kFreshSetup", "kInvalidProblemConfig", detail=detail)
+            self.assert_accepted(KO_ONLY_PROBLEM, "kIncompleteKoOnly", "kInvalidProblemConfig", detail=detail)
+        # Without the check named, no assumption can be told from a check that ran first.
+        for problem, assumption in ((PROBLEM, "kVerifiedHistory"), (KO_ONLY_PROBLEM, "kIncompleteKoOnly")):
+            self.assert_refused_because(problem, assumption, "kInvalidProblemConfig", self.NAMES_FAULT)
+            self.assert_refused_because(problem, assumption, "kInvalidProblemConfig", self.NAMES_FAULT,
+                                        drop_detail=True)
+
+    def test_the_four_exports_of_the_seventh_review_stay_legal(self):
+        # Real solves and real exports: two configuration failures with one field and different histories,
+        # and the two other ways a problem that only knows its ko point ends.
+        for problem, assumption, stop, detail in (
+                (PROBLEM, "kVerifiedHistory", "kInvalidProblemConfig", POLARITY_FAULT),  # verified, then a polarity conflict
+                (PROBLEM, "kFreshSetup", "kInvalidProblemConfig", POLARITY_FAULT),       # replay failed and a polarity conflict
+                (KO_ONLY_PROBLEM, "kIncompleteKoOnly", "kAmbiguousGoal", GOAL_FAULT),    # ko point only, ambiguous goal
+                (KO_ONLY_PROBLEM, "kFreshSetup", "kInvalidProblemConfig", FRAMING_FAULT)):  # ko point only, framing configuration
+            self.assert_accepted(problem, assumption, stop, detail=detail)
+
+    KO_EXITS = (("kIncompleteHistory", None), ("kAmbiguousGoal", GOAL_FAULT), ("kInvalidProblemConfig", POLARITY_FAULT))
+
+    def test_a_ko_point_alone_ends_its_solve_before_any_query(self):
+        # Eighth review: the solver returns such a problem at its first look, so its report ends with the open
+        # conclusion or with what outranks it (a goal it cannot resolve, a configuration error), has not
+        # entered move selection, has queried nothing and recommends nothing. Only the configuration error
+        # may keep the default, as the early failure it is.
+        for stop in STOP_REASONS:
+            detail = next((fault_of for exit_stop, fault_of in self.KO_EXITS if exit_stop == stop), None)
+            if any(exit_stop == stop for exit_stop, _ in self.KO_EXITS):
+                self.assert_accepted(KO_ONLY_PROBLEM, "kIncompleteKoOnly", stop, detail=detail)
+            else:
+                self.assert_refused_because(KO_ONLY_PROBLEM, "kIncompleteKoOnly", stop,
+                                            "must not be exported with stop_reason=" + stop)
+            self.assert_refused_because(KO_ONLY_PROBLEM, "kVerifiedHistory", stop,
+                                        self.NOT_EXPORTED + "kVerifiedHistory")
+            if stop != "kInvalidProblemConfig":
+                self.assert_refused_because(KO_ONLY_PROBLEM, "kFreshSetup", stop, self.NOT_EXPORTED + "kFreshSetup")
+        self.assert_refused_because(KO_ONLY_PROBLEM, "kFreshSetup", "kInvalidProblemConfig", self.NAMES_FAULT)
+        self.assert_refused_because(KO_ONLY_PROBLEM, "kFreshSetup", "kInvalidProblemConfig", self.NO_QUERY,
+                                    detail=FRAMING_FAULT, queries=[tf.query("q_root", "root_probe", "strict")])
+        self.assert_refused_because(KO_ONLY_PROBLEM, "kIncompleteKoOnly", "kIncompleteHistory", self.NO_QUERY,
+                                    detail=KO_FAULT, queries=[tf.query("q_root", "root_probe", "strict")])
+        self.assert_refused_because(KO_ONLY_PROBLEM, "kIncompleteKoOnly", "kIncompleteHistory", self.NOT_ENTERED,
+                                    detail=KO_FAULT, entered=True)
+
+    def test_the_six_counterexamples_of_the_eighth_review(self):
+        # On real exports: a stop reason that needs what the problem does not state, a rule-proven status on
+        # a ko point alone, and two queries on a solve that returns before any query.
+        self.assert_refused_because(SETUP_PROBLEM, "kFreshSetup", "kInvalidHistory",
+                                    "must not be exported with stop_reason=kInvalidHistory", detail=GOAL_FAULT)
+        solved = round_trip(sample_record())
+        solved["stop_reason"] = "kIncompleteHistory"
+        self.assertIn("kGameHistory problem must not be exported with stop_reason=kIncompleteHistory", violations(solved))
+
+        def ko_report(**options):
+            options.setdefault("queries", [])
+            record = tf.make_trajectory_record(
+                KO_ONLY_PROBLEM, resolved_polarity=None, history_assumption="kIncompleteKoOnly",
+                best=[], unresolved=[], unchecked=[], entered_move_selection=False,
+                target_zone=list(KO_ONLY_PROBLEM["target_zone"]), target_chains=["bb", "bc", "cb", "db"],
+                error_detail=KO_FAULT, **options)
+            return round_trip(record)
+
+        for stop, status, evidence in (("kSearchConverged", "kUnknown", "kUnresolved"),
+                                       ("kInvalidHistory", "kUnknown", "kUnresolved"),
+                                       ("kRuleTerminated", "kUnconditionalAlive", "kRuleProven")):
+            with self.subTest(stop=stop, status=status, evidence=evidence):
+                record = ko_report(stop_reason=stop)
+                record["best_status"], record["evidence_level"] = status, evidence
+                self.assertIn(f"kKoOnlyWithoutHistory problem must not be exported with stop_reason={stop}",
+                              violations(record, KO_ONLY_PROBLEM))
+                if stop == "kRuleTerminated":
+                    for name, wanted in (("best_status", "kUnknown"), ("evidence_level", "kUnresolved")):
+                        self.assertIn(f"kKoOnlyWithoutHistory problem requires {name}={wanted}",
+                                      violations(record, KO_ONLY_PROBLEM))
+        record = ko_report(stop_reason="kIncompleteHistory", queries=[
+            tf.query("q_strict", "root_probe", "strict"), tf.query("q_lenient", "root_probe", "lenient")])
+        self.assertEqual(record["budget_stats"]["root_probe_queries"], 2)  # the budget was synced, as in the counterexample
+        self.assertIn("kKoOnlyWithoutHistory problem requires no query_diagnostics", violations(record, KO_ONLY_PROBLEM))
+
+    def test_a_verified_history_needs_the_pre_moves_on_every_query_path(self):
+        for stop in ("kSearchConverged", "kInvalidProblemConfig", "kAmbiguousGoal"):
+            detail = POLARITY_FAULT if stop == "kInvalidProblemConfig" else None
+            for path in (PRE_MOVES, PRE_MOVES + [["B", "ba"]]):
+                self.assert_accepted(PROBLEM, "kVerifiedHistory", stop, detail=detail,
+                                     queries=[tf.query("q_root", "root_probe", "strict", history_path=path)])
+            for path in ([], PRE_MOVES[1:], PRE_MOVES[:1]):
+                self.assert_refused_because(PROBLEM, "kVerifiedHistory", stop, "does not start with the problem's pre_moves",
+                                            detail=detail,
+                                            queries=[tf.query("q_root", "root_probe", "strict", history_path=path)])
+
+    def test_a_history_frame_conflict_needs_a_verified_history(self):
+        # The framed probes could not replay the pre_moves, so the history itself was verified.
+        conflict = "kHistoryFrameConflict requires history_assumption=kVerifiedHistory"
+        self.assert_accepted(PROBLEM, "kVerifiedHistory", "kFramingUnsupported", framing_error="kHistoryFrameConflict")
+        for problem, assumption in ((PROBLEM, "kFreshSetup"), (PROBLEM, "kIncompleteKoOnly"),
+                                    (SETUP_PROBLEM, "kFreshSetup"), (KO_ONLY_PROBLEM, "kIncompleteKoOnly")):
+            self.assert_refused_because(problem, assumption, "kFramingUnsupported", conflict,
+                                        framing_error="kHistoryFrameConflict")
+
+    def test_a_report_that_queried_cannot_fall_back_to_the_default(self):
+        # Seventh review: a new stop reason and the default assumption dropped the prefix check from a report
+        # that had entered move selection and kept its queries. Such a report has read its history.
+        solved = round_trip(sample_record())
+        self.assertEqual(violations(solved), [])
+        changes = (
+            {"stop_reason": "kInvalidProblemConfig", "history_assumption": "kFreshSetup"},
+            {"stop_reason": "kInvalidProblemConfig", "history_assumption": "kFreshSetup", "error_detail": POLARITY_FAULT},
+            {"stop_reason": "kInvalidHistory", "history_assumption": "kFreshSetup", "error_detail": REPLAY_FAULT},
+            {"stop_reason": "kInvalidProblemConfig", "history_assumption": "kFreshSetup",
+             "entered_move_selection": False, "error_detail": FRAMING_FAULT},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                forged = copy.deepcopy(solved)
+                forged.update(change)
+                forged["query_diagnostics"][0]["history_path"] = []
+                self.assertIn("history_assumption=kFreshSetup on a kGameHistory problem requires no query_diagnostics",
+                              violations(forged))
+
+
 class TamperDetectionTest(unittest.TestCase):
     """Deleting a required reason, swapping history or forging usage must produce an assertion error."""
 
@@ -495,9 +767,13 @@ class ProvingMoveRelationTest(unittest.TestCase):
         # Fourth review: all 6 statuses x 3 evidence levels passed on a report from before move selection.
         # Design doc line 141: a settled root names its rule-proven status, every other such exit recommends
         # nothing. 198 combinations over every stop reason, each read with the problem and without it.
+        # Seventh review: the fixture writes the history the solver writes next to each stop reason
+        # (`history_fields`); the table of statuses and evidence is the fourth review's, unchanged.
+        # Eighth review: the row of kIncompleteHistory reads a problem that states a ko point alone.
         prefix = "entered_move_selection=false with stop_reason="
         legal = 0
         for stop_reason in bc.STOP_REASONS:
+            problem = problem_of(stop_reason)
             for status in bc.LIFE_STATUSES:
                 for evidence in bc.EVIDENCE_LEVELS:
                     if stop_reason == "kRuleTerminated":
@@ -511,14 +787,14 @@ class ProvingMoveRelationTest(unittest.TestCase):
                         expected = [prefix + f"{stop_reason} requires best_status=kUnknown and evidence_level=kUnresolved"]
                     with self.subTest(stop_reason=stop_reason, status=status, evidence=evidence):
                         report = round_trip(tf.make_trajectory_record(
-                            PROBLEM, resolved_polarity="kLive", stop_reason=stop_reason,
-                            history_assumption="kVerifiedHistory",
+                            problem, resolved_polarity="kLive", stop_reason=stop_reason,
                             framing_error="kFrameInvariantFailed" if stop_reason == "kFramingUnsupported" else None,
                             best=[], unresolved=[], unchecked=[], queries=[], entered_move_selection=False,
-                            target_zone=None, target_chains=None, manifest_sha256=MANIFEST_SHA))
+                            target_zone=None, target_chains=None, manifest_sha256=MANIFEST_SHA,
+                            **history_fields(stop_reason)))
                         report["best_status"], report["evidence_level"] = status, evidence
-                        for problem in (PROBLEM, None):
-                            self.assertEqual(self.read_back(report, problem), expected)
+                        for read_with in (problem, None):
+                            self.assertEqual(self.read_back(report, read_with), expected)
                         legal += not expected
         # Five defined statuses on a rule-terminated root, and one shape for each of the ten other stop reasons.
         self.assertEqual(legal, len(bc.DEFINED_LIFE_STATUSES) + len(bc.STOP_REASONS) - 1)

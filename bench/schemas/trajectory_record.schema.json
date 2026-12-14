@@ -149,12 +149,17 @@
       }
     },
     {
-      "$comment": "取消收尾的查询必须带两阶段延迟样本",
+      "$comment": "两段取消延迟成对为有限非负数或成对为 null：取消收尾的查询带同一次请求的样本，没有有效样本（排队期间取消、终包先于 terminate 写完即到达）时同为 null；其他收尾原因同为 null。缺值不得回填为零。有限性无法用本 Schema 表达，由 JSONL 加载器与读回断言拒绝。",
       "properties": {
         "query_diagnostics": {
           "items": {
             "if": { "properties": { "completion_reason": { "const": "cancelled" } }, "required": ["completion_reason"] },
-            "then": { "properties": { "cancel_dispatch_ms": { "type": "number" }, "stop_confirm_ms": { "type": "number" } } }
+            "then": {
+              "if": { "properties": { "cancel_dispatch_ms": { "type": "number" } }, "required": ["cancel_dispatch_ms"] },
+              "then": { "properties": { "stop_confirm_ms": { "type": "number" } } },
+              "else": { "properties": { "stop_confirm_ms": { "type": "null" } } }
+            },
+            "else": { "properties": { "cancel_dispatch_ms": { "type": "null" }, "stop_confirm_ms": { "type": "null" } } }
           }
         }
       }
@@ -290,8 +295,8 @@
         "queue_ms": { "type": ["integer", "null"], "minimum": 0, "description": "排队耗时；未排队为 0，未记录为 null。" },
         "completion_reason": { "enum": ["converged", "max_visits", "cancelled", "timeout", "budget_exhausted", "rules_overridden", "engine_error", "no_results"] },
         "rules_overridden": { "type": "boolean" },
-        "cancel_dispatch_ms": { "type": ["number", "null"], "minimum": 0, "description": "request_stop 至写入 stdin 的延迟；仅取消收尾的查询非空。" },
-        "stop_confirm_ms": { "type": ["number", "null"], "minimum": 0, "description": "发出 terminate 至收到原查询终包的延迟；仅取消收尾的查询非空。" }
+        "cancel_dispatch_ms": { "type": ["number", "null"], "minimum": 0, "description": "request_stop 至 terminate 完整写入引擎 stdin 的延迟（有限非负数）；取消收尾的查询带同一次请求的样本，没有有效样本时与 stop_confirm_ms 同为 null。" },
+        "stop_confirm_ms": { "type": ["number", "null"], "minimum": 0, "description": "terminate 写入至原查询终包整行读完的延迟（有限非负数，不含本机解析）；取消收尾的查询带同一次请求的样本，没有有效样本时与 cancel_dispatch_ms 同为 null。" }
       }
     }
   }

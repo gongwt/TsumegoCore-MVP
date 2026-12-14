@@ -17,6 +17,7 @@ $comment are accepted and ignored.
 """
 from __future__ import annotations
 
+import decimal
 import json
 import re
 import urllib.parse
@@ -60,6 +61,15 @@ def format_path(path: tuple[Any, ...]) -> str:
         else:
             out += f"[{json.dumps(part, ensure_ascii=False)}]"
     return out
+
+
+def _shown(value: Any, as_json: bool = False) -> str:
+    """A value for a message, as `str` or `json.dumps` gives it. Python refuses to print an integer with more
+    digits than its limit; such an integer is named by its size instead of raising out of the validation."""
+    try:
+        return json.dumps(value, ensure_ascii=False) if as_json else str(value)
+    except ValueError:
+        return f"an integer of {len(decimal.Decimal(abs(value)).as_tuple().digits)} digits"
 
 
 def is_json_number(value: Any) -> bool:
@@ -256,9 +266,9 @@ class Validator:
 
         if "enum" in schema and not any(json_equal(value, e) for e in schema["enum"]):
             allowed = ", ".join(json.dumps(e, ensure_ascii=False) for e in schema["enum"])
-            errors.append(ValidationError(format_path(path), f"{json.dumps(value, ensure_ascii=False)} is not one of [{allowed}]"))
+            errors.append(ValidationError(format_path(path), f"{_shown(value, as_json=True)} is not one of [{allowed}]"))
         if "const" in schema and not json_equal(value, schema["const"]):
-            errors.append(ValidationError(format_path(path), f"expected const {json.dumps(schema['const'])}, got {json.dumps(value, ensure_ascii=False)}"))
+            errors.append(ValidationError(format_path(path), f"expected const {json.dumps(schema['const'])}, got {_shown(value, as_json=True)}"))
 
         if isinstance(value, dict):
             self._validate_object(schema, value, path, errors)
@@ -354,17 +364,17 @@ class Validator:
 
     def _validate_number(self, schema: dict, value: int | float, path: tuple[Any, ...], errors: list[ValidationError]) -> None:
         if "minimum" in schema and value < schema["minimum"]:
-            errors.append(ValidationError(format_path(path), f"{value} is less than minimum {schema['minimum']}"))
+            errors.append(ValidationError(format_path(path), f"{_shown(value)} is less than minimum {schema['minimum']}"))
         if "maximum" in schema and value > schema["maximum"]:
-            errors.append(ValidationError(format_path(path), f"{value} is greater than maximum {schema['maximum']}"))
+            errors.append(ValidationError(format_path(path), f"{_shown(value)} is greater than maximum {schema['maximum']}"))
         if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
-            errors.append(ValidationError(format_path(path), f"{value} is not greater than {schema['exclusiveMinimum']}"))
+            errors.append(ValidationError(format_path(path), f"{_shown(value)} is not greater than {schema['exclusiveMinimum']}"))
         if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
-            errors.append(ValidationError(format_path(path), f"{value} is not less than {schema['exclusiveMaximum']}"))
+            errors.append(ValidationError(format_path(path), f"{_shown(value)} is not less than {schema['exclusiveMaximum']}"))
         if "multipleOf" in schema:
             quotient = value / schema["multipleOf"]
             if abs(quotient - round(quotient)) > 1e-9:
-                errors.append(ValidationError(format_path(path), f"{value} is not a multiple of {schema['multipleOf']}"))
+                errors.append(ValidationError(format_path(path), f"{_shown(value)} is not a multiple of {schema['multipleOf']}"))
 
 
 def validate(instance: Any, schema: dict[str, Any]) -> list[ValidationError]:

@@ -681,8 +681,20 @@ def _reject_constant(name: str) -> Any:
     raise DataError(f"non-finite JSON constant {name} is not allowed")
 
 
+def _finite_float(text: str) -> Any:
+    """json.loads calls this for every number written with a fraction or an exponent. One that overflows the
+    range of a double (1e999) is not a finite number either, and is refused where it stands."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"number {text} is not finite")
+    return value
+
+
 def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
-    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines."""
+    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines.
+
+    Refuses the non-finite constants and any number that overflows to an infinity: nothing downstream may
+    count such a value, and a percentile does not look at every sample."""
     data = Path(path).read_bytes()
     if data.startswith(b"\xef\xbb\xbf"):
         raise DataError(f"{path}: UTF-8 BOM is not allowed")
@@ -698,9 +710,11 @@ def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
         if not line.strip():
             raise DataError(f"{path}:{number}: blank line")
         try:
-            obj = json.loads(line, parse_constant=_reject_constant)
+            obj = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except json.JSONDecodeError as exc:
             raise DataError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+        except ValueError as exc:  # _finite_float: the constant is a DataError already
+            raise DataError(f"{path}:{number}: {exc}") from exc
         if not isinstance(obj, dict):
             raise DataError(f"{path}:{number}: each line must be a JSON object")
         yield number, line, obj
@@ -815,6 +829,124 @@ def _check_stage_counts(t: dict[str, Any], errors: list[str]) -> None:
     ids = [q["query_id"] for q in t["query_diagnostics"]]
     if len(ids) != len(set(ids)):
         errors.append("query_diagnostics: duplicate query_id")
+
+
+def _finite_number(value: Any) -> bool:
+    """A JSON number a double can hold: not a bool, not NaN or an infinity, not an integer beyond the range
+    of a double."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _digit_count(value: int) -> int:
+    """The number of decimal digits of an integer, whatever its size. `str` refuses an integer with more
+    digits than Python's limit; a decimal is built from the integer itself, and is not refused."""
+    return len(decimal.Decimal(abs(value)).as_tuple().digits)
+
+
+def _check_cancel_samples(t: dict[str, Any], errors: list[str]) -> None:
+    """The two cancel latencies, where present, are finite numbers.
+
+    The schema says number or null, and an infinity passes it as a number that is not below zero. Of twenty
+    samples the 95th percentile is the nineteenth smallest, so one such sample among nineteen ordinary ones
+    took no part in the gate and let the run through. This covers a record handed over without a file, and
+    an integer too large for a double, which no loader can tell from its text.
+    """
+    for q in t["query_diagnostics"]:
+        for name in ("cancel_dispatch_ms", "stop_confirm_ms"):
+            value = q.get(name)
+            if value is not None and not _finite_number(value):
+                # Not the decimal string of the value: of an integer with more digits than Python's limit
+                # there is none to be had without raising, and the error list would become an exception.
+                an_integer = isinstance(value, int) and not isinstance(value, bool)
+                shown = f"an integer of {_digit_count(value)} digits" if an_integer else repr(value)
+                errors.append(f"query {q.get('query_id', '?')}: {name} must be a finite number or null, got {shown}")
+
+
+def _check_history_contract(t: dict[str, Any], view: ProblemView, errors: list[str]) -> None:
+    """`history_assumption` and the stop reason follow the problem's `history_origin` and how far the solve got.
+
+    The three origins of the design document: kSetupPosition starts a new history (kFreshSetup);
+    kGameHistory has replayed and verified the pre_moves (kVerifiedHistory); kKoOnlyWithoutHistory has no
+    history to verify (kIncompleteKoOnly). A stop reason that needs what the problem does not state is
+    refused: a failed replay (kInvalidHistory) needs pre_moves, an open conclusion (kIncompleteHistory)
+    needs a ko point alone. Where the solve ended before the history was read, the report still carries
+    the default kFreshSetup: the replay failed, or a configuration error ended the solve first
+    (kInvalidProblemConfig). Such a report is an early failure, and only one may say kFreshSetup: it has
+    not entered move selection, has no query record, and names its fault in `error_detail`. A
+    configuration failure on a problem whose history needs reading names its check: one of the checks the
+    solver runs before it reads the history leaves kVerifiedHistory and kIncompleteKoOnly no room, while a
+    later one may come with either assumption, because a failed replay and a verified one can end on the
+    same check. A problem that states a ko point alone never gets past it in the solver of this MVP: its
+    report ends with the open conclusion or with what outranks it (kAmbiguousGoal,
+    kInvalidProblemConfig), has not entered move selection, has queried nothing and recommends nothing. A
+    record that says kVerifiedHistory has every query's path starting with the problem's pre_moves.
+    """
+    # The checks of katago_framed_solver.cpp that end the solve before EvaluateRootProblem reads the history.
+    checks_before_history = ("budget", "framing_config", "acceptable_statuses")
+    # Where the solver ends a solve that states a ko point alone: StopReasonPriority lets a configuration
+    # error and an unresolved goal outrank the open conclusion.
+    ko_point_exits = ("kInvalidProblemConfig", "kAmbiguousGoal", "kIncompleteHistory")
+    origin, assumption, stop = view.history_origin, t["history_assumption"], t["stop_reason"]
+    detail = t.get("error_detail")
+    names_fault = isinstance(detail, dict) and bool(detail.get("field")) and bool(detail.get("reason"))
+    field = detail.get("field") if isinstance(detail, dict) else None
+    if origin == "kSetupPosition":
+        allowed = ("kFreshSetup",)
+    elif origin not in ("kGameHistory", "kKoOnlyWithoutHistory"):
+        return
+    elif stop == "kInvalidProblemConfig" and field in checks_before_history:
+        allowed = ("kFreshSetup",)  # the check that failed runs before the solver reads the history
+    elif origin == "kGameHistory":
+        allowed = ("kVerifiedHistory",) + (("kFreshSetup",) if stop == "kInvalidProblemConfig" else ())
+        if stop == "kInvalidHistory":
+            allowed = ("kFreshSetup",)  # the replay failed, so nothing was verified
+    else:
+        allowed = ("kIncompleteKoOnly",) + (("kFreshSetup",) if stop == "kInvalidProblemConfig" else ())
+    if assumption not in allowed:
+        errors.append(f"{origin} problem with stop_reason={stop} must not be exported with "
+                      f"history_assumption={assumption}")
+    if stop == "kInvalidHistory" and origin == "kSetupPosition":
+        errors.append("kSetupPosition problem must not be exported with stop_reason=kInvalidHistory")
+    if stop == "kIncompleteHistory" and origin != "kKoOnlyWithoutHistory":
+        errors.append(f"{origin} problem must not be exported with stop_reason=kIncompleteHistory")
+    if origin == "kKoOnlyWithoutHistory":
+        entered = t["entered_move_selection"]
+        if stop not in ko_point_exits:
+            errors.append(f"kKoOnlyWithoutHistory problem must not be exported with stop_reason={stop}")
+        if entered is not False:
+            errors.append("kKoOnlyWithoutHistory problem requires entered_move_selection=false")
+        if t["query_diagnostics"]:
+            errors.append("kKoOnlyWithoutHistory problem requires no query_diagnostics")
+        # A report from before move selection already owes kUnknown and kUnresolved for every one of these
+        # stops; the two are asked for again only where that table is silent.
+        if entered is not False or stop == "kRuleTerminated":
+            for name, wanted in (("best_status", "kUnknown"), ("evidence_level", "kUnresolved")):
+                if t[name] != wanted:
+                    errors.append(f"kKoOnlyWithoutHistory problem requires {name}={wanted}")
+    # kFreshSetup is the default only where the problem's history still had to be read.
+    placeholder = assumption == "kFreshSetup" and origin != "kSetupPosition"
+    if placeholder:
+        # The default of a history that was not read stands on an early failure and on nothing else: a report
+        # that has queried or selected moves has read its history, and owes its pre_moves on every path.
+        if t["entered_move_selection"] is not False:
+            errors.append(f"history_assumption=kFreshSetup on a {origin} problem requires "
+                          "entered_move_selection=false")
+        if t["query_diagnostics"]:
+            errors.append(f"history_assumption=kFreshSetup on a {origin} problem requires no query_diagnostics")
+    # A configuration failure of a problem whose history needs reading names its check (see above).
+    if (placeholder or (origin != "kSetupPosition" and stop == "kInvalidProblemConfig")) and not names_fault:
+        errors.append(f"{origin} problem with stop_reason={stop} requires error_detail naming the fault "
+                      "(a field and a reason)")
+    if assumption == "kVerifiedHistory":
+        prefix = [list(m) for m in view.pre_moves]
+        for q in t["query_diagnostics"]:
+            if [list(m) for m in q["history_path"][:len(prefix)]] != prefix:
+                errors.append(f"query {q['query_id']}: history_path does not start with the problem's pre_moves")
 
 
 def _candidate_rank(t: dict[str, Any], c: dict[str, Any]) -> int | None:
@@ -1058,8 +1190,9 @@ def verify_trajectory_record(
     policy = ((manifest or {}).get("solver_config") or {}).get("roi_tiebreak_conflict_policy")
     conflict_policy = policy if policy in ROI_TIEBREAK_CONFLICT_POLICIES else None
     _check_stage_counts(t, errors)
+    _check_cancel_samples(t, errors)
     _check_candidates(t, errors, optimize, conflict_policy)
-    if t["history_assumption"] == "kFreshSetup" and t["framing_error"] == "kHistoryFrameConflict":
+    if t["framing_error"] == "kHistoryFrameConflict" and t["history_assumption"] != "kVerifiedHistory":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:
         expected_input = input_sha256(problem, defaults)
@@ -1083,16 +1216,7 @@ def verify_trajectory_record(
             errors.append("acceptable_statuses differ from the problem")
         if view.target_coord is not None and t["target_coord"] != coord_to_sgf(*view.target_coord):
             errors.append("target_coord differs from the problem")
-        if view.history_origin == "kGameHistory":
-            if t["history_assumption"] == "kFreshSetup":
-                errors.append("kGameHistory problem exported with history_assumption=kFreshSetup")
-            if t["history_assumption"] == "kVerifiedHistory":
-                for q in t["query_diagnostics"]:
-                    prefix = [list(m) for m in view.pre_moves]
-                    if [list(m) for m in q["history_path"][:len(prefix)]] != prefix:
-                        errors.append(f"query {q['query_id']}: history_path does not start with the problem's pre_moves")
-        elif t["history_assumption"] != "kFreshSetup" and view.history_origin == "kSetupPosition":
-            errors.append("kSetupPosition problem exported with history_assumption != kFreshSetup")
+        _check_history_contract(t, view, errors)
     if manifest is not None:
         expected_manifest = manifest.get("manifest_sha256")
         if expected_manifest is None or t["manifest_sha256"] != expected_manifest:
