@@ -427,6 +427,8 @@ void ExpectOwnership(const std::optional<std::array<float, 361>>& ownership, con
 void ExpectAnswer(const KataGoResult& result, const KataGoQuery& query) {
     EXPECT_FALSE(result.no_results) << query.query_id;
     EXPECT_FALSE(result.was_cancelled) << query.query_id;
+    // A request that was never stopped carries no cancel latencies.
+    EXPECT_FALSE(result.cancel_timing.has_value()) << query.query_id;
     EXPECT_GE(result.root_visits, query.max_visits) << query.query_id;
     EXPECT_LE(result.root_visits, 2 * query.max_visits + 256u) << query.query_id;
     EXPECT_GE(result.root_winrate_defender, 0.0) << query.query_id;
@@ -472,6 +474,10 @@ struct CancelSample {
     std::size_t moves = 0;
     std::size_t in_flight_at_stop = 0;
     double stop_to_done_ms = 0.0;  // request_stop() to this caller resuming, measured here
+    // The two latencies the result carried on its own; none when the result came without them.
+    bool has_timing = false;
+    double dispatch_ms = 0.0;      // request_stop() to the terminate written
+    double confirm_ms = 0.0;       // the terminate written to the final package read
     EngineErrorCode code = EngineErrorCode::kProtocolError;
     std::string message;
 };
@@ -511,6 +517,11 @@ net::awaitable<bool> CancelAfter(KataGoClient& client, CancelSample& sample, con
     sample.no_results = outcome.value().no_results;
     sample.visits = outcome.value().root_visits;
     sample.moves = outcome.value().move_infos.size();
+    if (outcome.value().cancel_timing.has_value()) {
+        sample.has_timing = true;
+        sample.dispatch_ms = outcome.value().cancel_timing->cancel_dispatch_ms;
+        sample.confirm_ms = outcome.value().cancel_timing->stop_confirm_ms;
+    }
     co_return true;
 }
 
@@ -521,10 +532,13 @@ struct CancelRun {
     std::size_t cancelled = 0;
     std::size_t no_results = 0;
     std::size_t searching_at_stop = 0;  // requests that were in flight when stopped
+    std::size_t with_timing = 0;        // ... whose result carried the two latencies
     std::uint32_t least_visits = 0;
     std::uint32_t most_visits = 0;
     std::size_t most_moves = 0;
     std::vector<double> stop_to_done_ms;
+    std::vector<double> dispatch_ms;    // the latencies as each result carried them
+    std::vector<double> confirm_ms;
 };
 
 CancelRun RunCancels(KataGoClient& engine, const std::function<KataGoQuery()>& make,
@@ -562,6 +576,21 @@ CancelRun RunCancels(KataGoClient& engine, const std::function<KataGoQuery()>& m
         run.most_visits = std::max(run.most_visits, sample.visits);
         run.most_moves = std::max(run.most_moves, sample.moves);
         run.stop_to_done_ms.push_back(sample.stop_to_done_ms);
+        // A request that was in the engine when it was stopped was confirmed by its final package, and so
+        // was timed from the stop to that package: its result carries both latencies. One that was still
+        // waiting for a slot was never sent, and carries none.
+        if (sample.cancelled && sample.in_flight_at_stop == 1) {
+            EXPECT_TRUE(sample.has_timing) << "cancel " << index << ": a request that was searching when it was "
+                                              "stopped came back without its two latencies";
+        } else {
+            EXPECT_FALSE(sample.has_timing) << "cancel " << index << ": a request that was not in the engine when "
+                                                                        "it was stopped carries latencies";
+        }
+        run.with_timing += sample.has_timing ? 1 : 0;
+        if (sample.has_timing) {
+            run.dispatch_ms.push_back(sample.dispatch_ms);
+            run.confirm_ms.push_back(sample.confirm_ms);
+        }
         // The slot is given back before the next request of the solver could need it.
         EXPECT_TRUE(WaitForIdle(engine, std::chrono::seconds(5)))
             << "cancel " << index << ": the engine slot was not given back within 5 s";
@@ -577,6 +606,7 @@ std::uint64_t Since(const std::uint64_t after, const std::uint64_t before) {
 std::string SamplesText(const CancelRun& run) {
     std::string text = "valid=" + std::to_string(Since(run.after.stop_confirm_delays_ms_count,
                                                        run.before.stop_confirm_delays_ms_count));
+    text += " carrying_theirs=" + std::to_string(run.with_timing);
     text += " searching_at_stop=" + std::to_string(run.searching_at_stop);
     text += " noResults=" + std::to_string(run.no_results);
     text += " withResults=" + std::to_string(run.cancelled - run.no_results);
@@ -875,6 +905,17 @@ TEST_F(KataGoLiveSmokeTest, ActiveCancelsAreConfirmedOnceAndFreeTheSlot) {
     EXPECT_EQ(framed.after.queued, std::size_t{0});
     EXPECT_EQ(framed.after.process_count, framed.before.process_count);
 
+    // Each request carried its own two latencies, and those are the very samples the client counted: as many
+    // of them as the aggregate's, the same largest, and the same 95th percentile, digit for digit.
+    EXPECT_EQ(framed.with_timing, kCancels);
+    ASSERT_EQ(framed.dispatch_ms.size(), kCancels);
+    ASSERT_EQ(framed.confirm_ms.size(), kCancels);
+    EXPECT_EQ(*std::max_element(framed.dispatch_ms.begin(), framed.dispatch_ms.end()),
+              framed.after.dispatch_delays_ms_max);
+    EXPECT_EQ(*std::max_element(framed.confirm_ms.begin(), framed.confirm_ms.end()),
+              framed.after.stop_confirm_delays_ms_max);
+    EXPECT_EQ(Percentile(framed.confirm_ms, 0.95), framed.after.stop_confirm_delays_ms_p95);
+
     // The gates of the design document. The client keeps its samples for its whole life, and no request was
     // stopped before this run, so its figures are this run's own.
     const bool dispatch_within_gate = framed.after.dispatch_delays_ms_max < kDispatchGateMs;
@@ -933,6 +974,9 @@ TEST_F(KataGoLiveSmokeTest, ActiveCancelsAreConfirmedOnceAndFreeTheSlot) {
     EXPECT_EQ(wide.answered, kCancels);
     EXPECT_EQ(wide.cancelled, kCancels);
     EXPECT_EQ(Since(wide.after.requests_cancelled, wide.before.requests_cancelled), hundred);
+    EXPECT_EQ(Since(wide.after.dispatch_delays_ms_count, wide.before.dispatch_delays_ms_count), hundred);
+    EXPECT_EQ(Since(wide.after.stop_confirm_delays_ms_count, wide.before.stop_confirm_delays_ms_count), hundred);
+    EXPECT_EQ(wide.with_timing, kCancels);
     EXPECT_EQ(Since(wide.after.requests_failed, wide.before.requests_failed), std::uint64_t{0});
     EXPECT_EQ(Since(wide.after.stop_samples_excluded, wide.before.stop_samples_excluded), std::uint64_t{0});
     EXPECT_EQ(Since(wide.after.cancel_timeouts, wide.before.cancel_timeouts), std::uint64_t{0});
@@ -942,6 +986,14 @@ TEST_F(KataGoLiveSmokeTest, ActiveCancelsAreConfirmedOnceAndFreeTheSlot) {
     const bool wide_dispatch_within_gate = wide.after.dispatch_delays_ms_max < kDispatchGateMs;
     EXPECT_TRUE(wide_dispatch_within_gate) << "dispatch latency gate over both runs, largest "
                                            << Decimals(wide.after.dispatch_delays_ms_max);
+    // The client's figures now cover both runs, and so do the latencies the results of both runs carried.
+    std::vector<double> both_dispatch = framed.dispatch_ms;
+    std::vector<double> both_confirm = framed.confirm_ms;
+    both_dispatch.insert(both_dispatch.end(), wide.dispatch_ms.begin(), wide.dispatch_ms.end());
+    both_confirm.insert(both_confirm.end(), wide.confirm_ms.begin(), wide.confirm_ms.end());
+    EXPECT_EQ(*std::max_element(both_dispatch.begin(), both_dispatch.end()), wide.after.dispatch_delays_ms_max);
+    EXPECT_EQ(*std::max_element(both_confirm.begin(), both_confirm.end()), wide.after.stop_confirm_delays_ms_max);
+    EXPECT_EQ(Percentile(both_confirm, 0.95), wide.after.stop_confirm_delays_ms_p95);
 
     row = "cancels, wide-open root (recorded, not gated): " + SamplesText(wide);
     row += " | final package up to " + std::to_string(wide.most_moves) + " moves";

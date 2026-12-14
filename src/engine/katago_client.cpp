@@ -32,6 +32,7 @@
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
 
+#include "engine/cancel_timing.hpp"
 #include "engine/protocol_codec.hpp"
 #include "engine/win_job_guard.hpp"
 
@@ -61,10 +62,6 @@ EngineError MakeError(const EngineErrorCode code, std::string message,
                       std::optional<std::string> query_id = std::nullopt,
                       std::optional<std::string> actual_rules = std::nullopt) {
     return EngineError{code, std::move(message), std::move(query_id), std::move(actual_rules)};
-}
-
-double Milliseconds(const Clock::duration duration) {
-    return std::chrono::duration<double, std::milli>(duration).count();
 }
 
 double Percentile95(std::vector<double> samples) {
@@ -449,7 +446,7 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
     void Sample(std::vector<double>& samples, const Clock::duration duration) {
         std::lock_guard<std::mutex> lock(data_mutex_);
         if (samples.size() < kMaxSamples) {
-            samples.push_back(Milliseconds(duration));
+            samples.push_back(engine_detail::Milliseconds(duration));
         }
     }
 
@@ -958,13 +955,17 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             return;
         }
         if (request->t_terminate_written.has_value()) {
-            // Stop confirmation latency: from the terminate in stdin to the final package arriving. Parsing
-            // it is this host's own time, which depends on the build and is not the engine's confirmation.
-            Sample(confirm_samples_, received - *request->t_terminate_written);
+            // Stop confirmation latency: from the terminate in stdin to the final package arriving, which is
+            // the moment its whole line was read. Parsing it is this host's own time, which depends on the
+            // build and is not the engine's confirmation.
             request->t_final_arrived = received;
+            Sample(confirm_samples_, received - *request->t_terminate_written);
         }
         KataGoResult result = std::move(package.result);
         result.was_cancelled = request->t_stop.has_value();
+        // The request's own two latencies: the same differences of the same three readings, or nothing.
+        result.cancel_timing = engine_detail::CancelTimingOf(
+            engine_detail::StopMoments{request->t_stop, request->t_terminate_written, request->t_final_arrived});
         Complete(request, std::move(result));
         Dispatch();
     }
@@ -1132,9 +1133,12 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         if (!request->t_stop.has_value()) {
             return;
         }
-        // Cancel dispatch latency: from request_stop() to the terminate being in the engine's stdin.
-        Sample(dispatch_samples_, Clock::now() - *request->t_stop);
-        request->t_terminate_written = Clock::now();
+        // Cancel dispatch latency: from request_stop() to the terminate being in the engine's stdin. One
+        // reading of the clock is that moment for the timestamp, the aggregate sample and the request's own
+        // value alike; a second reading would add whatever lay between the two, the statistics lock included.
+        const Clock::time_point written = Clock::now();
+        request->t_terminate_written = written;
+        Sample(dispatch_samples_, written - *request->t_stop);
     }
 
     void OnStop(const std::uint64_t sequence, const Clock::time_point requested) {

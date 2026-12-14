@@ -49,6 +49,14 @@ struct MoveEvalInfo {
     std::optional<std::array<float, 361>> ownership_defender;
 };
 
+// 一条已发出的查询被取消时的两段停算延迟（毫秒），取自同一次请求；与 KataGoClientStats 聚合统计计入的是
+// 同两个时间差。cancel_dispatch_ms：request_stop() 至 terminate 完整写入引擎 stdin；stop_confirm_ms：
+// terminate 写入至原查询正确 turnNumber 的终包整行读完（不含本机解析）。
+struct KataGoCancelTiming {
+    double cancel_dispatch_ms = 0.0;
+    double stop_confirm_ms = 0.0;
+};
+
 struct KataGoResult {
     uint32_t root_visits = 0;                   // 来自 KataGo rootInfo.visits（补查单步子查询时直接绑定为该候选 m 在探针 p 上的实际 visits）
     double root_winrate_defender = 0.0;
@@ -57,6 +65,9 @@ struct KataGoResult {
     std::vector<MoveEvalInfo> move_infos;
     bool no_results = false;                    // KataGo 返回 noResults=true（含合法取消提前终止）
     bool was_cancelled = false;                 // 本次查询由 std::stop_token 取消并以终包收尾
+    // 仅当本请求经 stop_token 取消、terminate 已完整写入、且原查询终包已到达时存在：排队期间取消、终包先于
+    // terminate 写完即到达、完成之后才取消时为空；取消排空超时与进程故障以 EngineError 收尾，不返回结果。
+    std::optional<KataGoCancelTiming> cancel_timing;
 };
 
 enum class EngineErrorCode : uint8_t {

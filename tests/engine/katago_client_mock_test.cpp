@@ -56,6 +56,7 @@
 #include <unistd.h>
 #endif
 
+#include "engine/cancel_timing.hpp"
 #include "engine/katago_client.hpp"
 
 namespace {
@@ -66,6 +67,7 @@ using json = nlohmann::json;
 using namespace tsumego::v1;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
 
 // Any one coroutine of a test must finish within this; a process that is stuck past the hard limit is ended,
 // so a hang shows up as a failure instead of blocking the test run.
@@ -889,6 +891,17 @@ json Rule(const std::string& match, const json& fields = json::object()) {
     return rule;
 }
 
+// The client's own 95th percentile of its samples, figured the same way from the requests' own values, so
+// that the two can be compared digit for digit.
+double SamePercentile95(std::vector<double> samples) {
+    if (samples.empty()) {
+        return 0.0;
+    }
+    const std::size_t index = static_cast<std::size_t>(0.95 * static_cast<double>(samples.size() - 1));
+    std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(index), samples.end());
+    return samples[index];
+}
+
 } // namespace
 
 // Every case shares this fixture so that the suite has one name for the acceptance command's -R filter.
@@ -1245,6 +1258,14 @@ TEST_F(KataGoClientMockTest, ControlEchoBeforeTheFinalPackageDoesNotReleaseTheRe
     EXPECT_LT(stats.stop_to_caller_delays_ms_p95, 10000.0);
     EXPECT_EQ(stats.stop_samples_excluded, 0u);
     EXPECT_EQ(stats.in_flight, 0u);
+    // The request's own pair. The confirmation runs to the final package, not to the echo the engine sent
+    // as soon as it had the terminate.
+    ASSERT_TRUE(first.result.cancel_timing.has_value());
+    EXPECT_GE(first.result.cancel_timing->stop_confirm_ms, 200.0);
+    EXPECT_LT(first.result.cancel_timing->stop_confirm_ms, 5000.0);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_p95, first.result.cancel_timing->stop_confirm_ms);
+    EXPECT_EQ(stats.dispatch_delays_ms_p95, first.result.cancel_timing->cancel_dispatch_ms);
+    EXPECT_FALSE(second.result.cancel_timing.has_value()) << "nobody stopped this request";
 }
 
 TEST_F(KataGoClientMockTest, StopBeforeDispatchCompletesAsCancelledWithoutSending) {
@@ -1274,6 +1295,9 @@ TEST_F(KataGoClientMockTest, StopBeforeDispatchCompletesAsCancelledWithoutSendin
     EXPECT_TRUE(outcome.result.move_infos.empty());
     EXPECT_EQ(outcome.result.root_visits, 0u);
     EXPECT_LT(Clock::now() - stop_at, std::chrono::seconds(2));
+    // Never sent, so no terminate was written and no package confirmed one: it has no latencies, and none
+    // may be made up for it.
+    EXPECT_FALSE(outcome.result.cancel_timing.has_value());
     EXPECT_FALSE(outcome.error.query_id.has_value());
 
     const Events events = Log(mock);
@@ -1290,6 +1314,8 @@ TEST_F(KataGoClientMockTest, StopBeforeDispatchCompletesAsCancelledWithoutSendin
     ASSERT_TRUE(first.ok) << Describe(first);
     EXPECT_TRUE(first.result.was_cancelled);
     EXPECT_TRUE(first.result.no_results);
+    // The request that was at the engine was terminated and confirmed: it carries both latencies.
+    ASSERT_TRUE(first.result.cancel_timing.has_value());
     stats = client->Stats();
     EXPECT_EQ(stats.requests_cancelled, 2u);
     EXPECT_EQ(stats.requests_failed, 0u);
@@ -1298,6 +1324,8 @@ TEST_F(KataGoClientMockTest, StopBeforeDispatchCompletesAsCancelledWithoutSendin
     EXPECT_EQ(stats.stop_confirm_delays_ms_count, 1u);
     EXPECT_EQ(stats.stop_handover_delays_ms_count, 1u);
     EXPECT_EQ(stats.stop_to_caller_delays_ms_count, 1u);
+    EXPECT_EQ(stats.dispatch_delays_ms_max, first.result.cancel_timing->cancel_dispatch_ms);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_max, first.result.cancel_timing->stop_confirm_ms);
 }
 
 TEST_F(KataGoClientMockTest, EngineCrashFailsInFlightRequestsAndRestarts) {
@@ -1537,11 +1565,17 @@ TEST_F(KataGoClientMockTest, ThousandConcurrentCancelsCompleteExactlyOnce) {
         }, std::chrono::seconds(60));
         std::size_t cancelled = 0;
         std::size_t without_results = 0;
+        std::vector<double> dispatch;  // the latencies the requests report themselves
+        std::vector<double> confirm;
         for (const Outcome& outcome : outcomes) {
             EXPECT_TRUE(outcome.ok) << Describe(outcome);
             if (outcome.ok) {
                 cancelled += outcome.result.was_cancelled ? 1 : 0;
                 without_results += outcome.result.no_results ? 1 : 0;
+                if (outcome.result.cancel_timing.has_value()) {
+                    dispatch.push_back(outcome.result.cancel_timing->cancel_dispatch_ms);
+                    confirm.push_back(outcome.result.cancel_timing->stop_confirm_ms);
+                }
             }
         }
         EXPECT_EQ(cancelled, 1000u);
@@ -1583,6 +1617,16 @@ TEST_F(KataGoClientMockTest, ThousandConcurrentCancelsCompleteExactlyOnce) {
         EXPECT_EQ(stats.stop_handover_delays_ms_count, received.size());
         EXPECT_EQ(stats.stop_to_caller_delays_ms_count, received.size());
         EXPECT_EQ(stats.control_echoes, received.size());
+        // Every request the engines terminated reports its own pair, and the statistics are made of exactly
+        // those pairs: the same count, and the same extremes and 95th percentiles, digit for digit. The
+        // requests stopped before they were sent report none, and no number stands in for them.
+        EXPECT_EQ(dispatch.size(), received.size());
+        EXPECT_EQ(confirm.size(), received.size());
+        ASSERT_FALSE(dispatch.empty());
+        EXPECT_EQ(stats.dispatch_delays_ms_max, *std::max_element(dispatch.begin(), dispatch.end()));
+        EXPECT_EQ(stats.stop_confirm_delays_ms_max, *std::max_element(confirm.begin(), confirm.end()));
+        EXPECT_EQ(stats.dispatch_delays_ms_p95, SamePercentile95(dispatch));
+        EXPECT_EQ(stats.stop_confirm_delays_ms_p95, SamePercentile95(confirm));
     }
 }
 
@@ -1643,7 +1687,9 @@ TEST_F(KataGoClientMockTest, QueueBackpressureRejectsBeyondTheBoundAndTimesOutTh
 
 TEST_F(KataGoClientMockTest, ACancelThatTheEngineIgnoresTimesOutAndRestartsTheEngine) {
     const Mock mock = NewMock();
-    WriteScenario(mock, Scenario({Rule("ignore", json{{"final_delay_ms", -1}, {"ignore_terminate", true}})}));
+    WriteScenario(mock, Scenario({Rule("ignore", json{{"final_delay_ms", -1}, {"ignore_terminate", true}}),
+                                  Rule("after-restart", json{{"final_delay_ms", -1},
+                                                             {"terminate_final_delay_ms", 120}})}));
     KataGoClientOptions options = Options(mock);
     options.cancel_drain_timeout = std::chrono::milliseconds(300);
     Session session;  // declared before the client, so that the client is destroyed first
@@ -1686,6 +1732,194 @@ TEST_F(KataGoClientMockTest, ACancelThatTheEngineIgnoresTimesOutAndRestartsTheEn
     const Outcome recovered = RunCoro(Analyze(*client, Query("recovered", 42), std::stop_source{}));
     ASSERT_TRUE(recovered.ok) << Describe(recovered);
     EXPECT_EQ(recovered.result.root_visits, 42u);
+    EXPECT_FALSE(recovered.result.cancel_timing.has_value()) << "nobody stopped this request";
+
+    // The request the wedged engine never confirmed returned an error, so it has no result to carry latencies
+    // in. A request stopped on the replacement engine reports its own pair, the only confirmation the
+    // statistics hold.
+    std::stop_source later_stop;
+    std::future<Outcome> later = session.Start(Analyze(*client, Query("after-restart", 43), later_stop));
+    ASSERT_TRUE(WaitFor(mock, [](const Events& events) {
+        return IndexOf(events, [](const LogEvent& event) { return Received(event, ":after-restart"); }) != kNone;
+    })) << "the engine never saw the request";
+    later_stop.request_stop();
+    const Outcome confirmed = Get(later);
+    ASSERT_TRUE(confirmed.ok) << Describe(confirmed);
+    ASSERT_TRUE(confirmed.result.cancel_timing.has_value());
+    stats = client->Stats();
+    EXPECT_EQ(stats.dispatch_delays_ms_count, 2u);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_p95, confirmed.result.cancel_timing->stop_confirm_ms);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_max, confirmed.result.cancel_timing->stop_confirm_ms);
+    EXPECT_EQ(stats.stop_samples_excluded, 1u);
+}
+
+TEST_F(KataGoClientMockTest, AStoppedRequestCarriesTheLatenciesTheStatisticsSampled) {
+    // The two latencies of a stopped request ride on its own result, and they are the very numbers the
+    // statistics counted: one reading of the clock at each of the three moments, differenced the same way.
+    const Mock mock = NewMock();
+    WriteScenario(mock, Scenario({Rule("held", json{{"final_delay_ms", -1},
+                                                   {"terminate_final_delay_ms", 250}})}));
+    Session session;  // declared before the client, so that the client is destroyed first
+    std::unique_ptr<KataGoClient> client = Start(Options(mock));
+    ASSERT_NE(client, nullptr);
+    std::stop_source stop;
+    std::future<Outcome> held = session.Start(Analyze(*client, Query("held", 77), stop));
+    ASSERT_TRUE(WaitFor(mock, [](const Events& events) {
+        return IndexOf(events, [](const LogEvent& event) { return Received(event, ":held"); }) != kNone;
+    })) << "the engine never saw the request";
+
+    stop.request_stop();
+    const Outcome outcome = Get(held);
+    ASSERT_TRUE(outcome.ok) << Describe(outcome);
+    ASSERT_TRUE(outcome.result.was_cancelled);
+    ASSERT_TRUE(outcome.result.cancel_timing.has_value());
+    const KataGoCancelTiming timing = *outcome.result.cancel_timing;
+    EXPECT_GE(timing.cancel_dispatch_ms, 0.0);
+    EXPECT_LT(timing.cancel_dispatch_ms, 1000.0);
+    EXPECT_GE(timing.stop_confirm_ms, 200.0) << "the confirmation ended before the engine's final package";
+    EXPECT_LT(timing.stop_confirm_ms, 5000.0);
+
+    // One sample of each: what the statistics report is this request's own pair, digit for digit.
+    const KataGoClientStats stats = client->Stats();
+    EXPECT_EQ(stats.dispatch_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_count, 1u);
+    EXPECT_EQ(stats.dispatch_delays_ms_p95, timing.cancel_dispatch_ms);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_p95, timing.stop_confirm_ms);
+    EXPECT_EQ(stats.dispatch_delays_ms_max, timing.cancel_dispatch_ms);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_max, timing.stop_confirm_ms);
+    EXPECT_EQ(stats.stop_samples_excluded, 0u);
+}
+
+TEST_F(KataGoClientMockTest, EachOfTwoStoppedRequestsKeepsItsOwnLatencies) {
+    // Two requests are stopped together; the engine confirms one after 60 ms and the other after 600 ms.
+    // Each result names its own confirmation: the pair is carried by the request, not looked up by its id.
+    const Mock mock = NewMock();
+    WriteScenario(mock, Scenario({Rule("quick", json{{"final_delay_ms", -1}, {"terminate_final_delay_ms", 60}}),
+                                  Rule("slow", json{{"final_delay_ms", -1}, {"terminate_final_delay_ms", 600}})}));
+    Session session;  // declared before the client, so that the client is destroyed first
+    std::unique_ptr<KataGoClient> client = Start(Options(mock));
+    ASSERT_NE(client, nullptr);
+    std::stop_source both;
+    std::future<Outcome> quick = session.Start(Analyze(*client, Query("quick", 100), both));
+    std::future<Outcome> slow = session.Start(Analyze(*client, Query("slow", 200), both));
+    ASSERT_TRUE(WaitFor(mock, [](const Events& events) {
+        return Count(events, [](const LogEvent& event) {
+            return Received(event, ":quick") || Received(event, ":slow");
+        }) == 2;
+    })) << "the engine never saw both requests";
+
+    both.request_stop();
+    const Outcome first = Get(quick);
+    const Outcome second = Get(slow);
+    ASSERT_TRUE(first.ok) << Describe(first);
+    ASSERT_TRUE(second.ok) << Describe(second);
+    ASSERT_TRUE(first.result.cancel_timing.has_value());
+    ASSERT_TRUE(second.result.cancel_timing.has_value());
+    EXPECT_LT(first.result.cancel_timing->stop_confirm_ms, 400.0)
+        << "the quickly confirmed request was given another request's confirmation";
+    EXPECT_GE(second.result.cancel_timing->stop_confirm_ms, 500.0)
+        << "the slowly confirmed request was given another request's confirmation";
+    const KataGoClientStats stats = client->Stats();
+    EXPECT_EQ(stats.stop_confirm_delays_ms_count, 2u);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_max,
+              std::max(first.result.cancel_timing->stop_confirm_ms, second.result.cancel_timing->stop_confirm_ms));
+}
+
+TEST_F(KataGoClientMockTest, TwoRequestsWithOneIdEachKeepTheirOwnCancelTiming) {
+    // The caller's id is "twice" for both requests. One is at the engine; the other waits in the queue behind
+    // it and is stopped first. It never reaches the engine, so it has no latencies, and none may be made up
+    // for it or taken from the other request.
+    const Mock mock = NewMock();
+    WriteScenario(mock, Scenario({Rule("twice", json{{"final_delay_ms", -1},
+                                                    {"terminate_final_delay_ms", 250}})}));
+    KataGoClientOptions options = Options(mock);
+    options.max_in_flight = 1;
+    Session session;  // declared before the client, so that the client is destroyed first
+    std::unique_ptr<KataGoClient> client = Start(std::move(options));
+    ASSERT_NE(client, nullptr);
+    std::stop_source first_stop;
+    std::stop_source second_stop;
+    std::future<Outcome> at_engine = session.Start(Analyze(*client, Query("twice", 100), first_stop));
+    ASSERT_TRUE(WaitFor(mock, [](const Events& events) {
+        return IndexOf(events, [](const LogEvent& event) { return Received(event, ":twice"); }) != kNone;
+    })) << "the engine never saw the request";
+    std::future<Outcome> queued = session.Start(Analyze(*client, Query("twice", 200), second_stop));
+    ASSERT_TRUE(WaitForStats(*client, [](const KataGoClientStats& stats) { return stats.queued == 1; }))
+        << "the request was not queued";
+
+    second_stop.request_stop();
+    const Outcome second = Get(queued);
+    ASSERT_TRUE(second.ok) << Describe(second);
+    EXPECT_TRUE(second.result.was_cancelled);
+    EXPECT_FALSE(second.result.cancel_timing.has_value()) << "a request stopped before it was sent has no latencies";
+
+    first_stop.request_stop();
+    const Outcome first = Get(at_engine);
+    ASSERT_TRUE(first.ok) << Describe(first);
+    ASSERT_TRUE(first.result.cancel_timing.has_value()) << "the request that was at the engine lost its latencies";
+    EXPECT_GE(first.result.cancel_timing->stop_confirm_ms, 200.0);
+    const KataGoClientStats stats = client->Stats();
+    EXPECT_EQ(stats.dispatch_delays_ms_count, 1u);
+    EXPECT_EQ(stats.stop_confirm_delays_ms_count, 1u);
+}
+
+TEST_F(KataGoClientMockTest, ARequestThatEndedByItselfCarriesNoCancelTiming) {
+    // Nothing stopped this request, so it has no cancel to time. A stop that comes once its result is in
+    // hand dispatches nothing and is confirmed by nothing.
+    const Mock mock = NewMock();
+    WriteScenario(mock, Scenario({Rule("plain", json{{"final_delay_ms", 20}})}));
+    std::stop_source late;
+    std::unique_ptr<KataGoClient> client = Start(Options(mock));
+    ASSERT_NE(client, nullptr);
+    const Outcome outcome = RunCoro(Analyze(*client, Query("plain", 55), late));
+    ASSERT_TRUE(outcome.ok) << Describe(outcome);
+    EXPECT_FALSE(outcome.result.was_cancelled);
+    EXPECT_FALSE(outcome.result.cancel_timing.has_value());
+
+    late.request_stop();
+    EXPECT_FALSE(WaitForStats(*client, [](const KataGoClientStats& stats) {
+        return stats.dispatch_delays_ms_count != 0 || stats.stop_confirm_delays_ms_count != 0;
+    }, std::chrono::milliseconds(200))) << "a stop after the result was timed as a cancellation";
+    EXPECT_EQ(client->Stats().requests_cancelled, 0u);
+}
+
+TEST_F(KataGoClientMockTest, ACancelTimingNeedsAllThreeMoments) {
+    // The rule behind KataGoResult::cancel_timing, decided from the three moments alone. It guards a race
+    // that cannot be staged here: the final package of a stopped request may arrive before its terminate is
+    // written. The request then ends with only the stop on record, and no latencies may be made up for it.
+    using engine_detail::CancelTimingOf;
+    using engine_detail::Milliseconds;
+    using engine_detail::StopMoments;
+    const Clock::time_point origin{};
+    const Clock::time_point stop = origin + std::chrono::milliseconds(10);
+    const Clock::time_point written = origin + std::chrono::milliseconds(13);
+    const Clock::time_point arrived = origin + std::chrono::milliseconds(33);
+
+    std::size_t with_sample = 0;
+    for (std::uint32_t mask = 0; mask < 8; ++mask) {
+        StopMoments moments;
+        moments.stop = (mask & 1U) != 0U ? std::optional<Clock::time_point>(stop) : std::nullopt;
+        moments.terminate_written = (mask & 2U) != 0U ? std::optional<Clock::time_point>(written) : std::nullopt;
+        moments.final_arrived = (mask & 4U) != 0U ? std::optional<Clock::time_point>(arrived) : std::nullopt;
+        const std::optional<KataGoCancelTiming> timing = CancelTimingOf(moments);
+        EXPECT_EQ(timing.has_value(), mask == 7U) << "moments on record: mask " << mask;
+        with_sample += timing.has_value() ? 1 : 0;
+    }
+    EXPECT_EQ(with_sample, 1u);
+
+    // With all three on record the pair is the differences of the adjacent moments, nothing else.
+    const std::optional<KataGoCancelTiming> timing = CancelTimingOf(StopMoments{stop, written, arrived});
+    ASSERT_TRUE(timing.has_value());
+    EXPECT_EQ(timing->cancel_dispatch_ms, Milliseconds(written - stop));
+    EXPECT_EQ(timing->stop_confirm_ms, Milliseconds(arrived - written));
+    EXPECT_DOUBLE_EQ(timing->cancel_dispatch_ms, 3.0);
+    EXPECT_DOUBLE_EQ(timing->stop_confirm_ms, 20.0);
+
+    // The two ways a stopped request ends without a sample: stopped before it was sent, and ended by its own
+    // final package before the terminate was written.
+    EXPECT_FALSE(CancelTimingOf(StopMoments{stop, std::nullopt, std::nullopt}).has_value());
+    EXPECT_FALSE(CancelTimingOf(StopMoments{stop, std::nullopt, arrived}).has_value());
 }
 
 TEST_F(KataGoClientMockTest, StartupRefusesAnEngineThatIsNotThePinnedOne) {

@@ -91,7 +91,10 @@ struct EnginePlatform {
     std::optional<std::string> hostname;
 };
 
-struct FramingConfig {
+// 清单 solver_config 里的两项构框参数。名字带 EngineManifest：tsumego::v1::FramingConfig 是构框模块的完整
+// 配置（framing/tsumego_framer.hpp），两者曾在同一命名空间同名，同时包含引擎与求解器头文件的翻译单元因此
+// 无法编译。
+struct EngineManifestFramingConfig {
     std::uint32_t max_roi_area = 64;
     double komi_alpha = 0.55;
 };
@@ -118,7 +121,7 @@ struct EngineManifest {
     EngineAnalysisConfig analysis_config;
     // freeze_stage = pre_blind 时存在：完整求解与构框配置。
     std::optional<SolverConfig> solver_config;
-    FramingConfig framing;
+    EngineManifestFramingConfig framing;
     KataGoOverrideSettings override_settings;  // solver_config.override_settings
     std::string ko_threat_template_set_version;
     BudgetPresets budget_presets;

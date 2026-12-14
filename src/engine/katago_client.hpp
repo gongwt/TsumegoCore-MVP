@@ -107,6 +107,11 @@ struct KataGoClientStats {
 // 才以 was_cancelled = true 的结果收尾，每个请求只收尾一次。调用方若在收尾前停止等待，客户端同样
 // 发 terminate 回收引擎算力。
 //
+// 停算延迟（KataGoResult::cancel_timing）：已发出的请求被取消后，它的结果带两段逐请求的延迟——
+// request_stop() 至 terminate 完整写入引擎 stdin、terminate 写入至原查询终包整行读完——与下面的聚合
+// 统计取自同样的三个时刻、同两个时间差。三个时刻缺任何一个（排队期间取消、终包先于 terminate 写完即
+// 到达、完成之后才取消）时为空，不以零代替；以 EngineError 收尾的请求没有结果可带。
+//
 // 错误：查询不合法在发送前以 kProtocolError 拒绝；队列已满或排队超时为 kQueueBackpressureTimeout；
 // 规则替换告警为 kRulesOverridden（带 actual_rules），该查询的后续终包排空后丢弃；带 ID 的引擎 error
 // 归属原请求（kProtocolError）；无 ID 的 error 结清该进程代次全部在途请求，随后热重启该进程，排队

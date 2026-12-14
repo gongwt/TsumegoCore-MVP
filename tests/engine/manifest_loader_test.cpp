@@ -11,13 +11,17 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include "engine/canonical_json.hpp"
+#include "engine/katago_client.hpp"
 #include "engine/manifest_loader.hpp"
+// The framing module's header, in this translation unit on purpose: HeaderCoexistenceTest.
+#include "framing/tsumego_framer.hpp"
 #include "picosha2.h"
 
 namespace {
@@ -539,6 +543,28 @@ TEST_F(ManifestLoaderTest, SolverConfigIsMappedAndRangeChecked) {
     document_["solver_config"]["allow_until_depth"] = 1000000001;
     Seal();
     EXPECT_NE(ErrorOf(Load()).find("allow_until_depth is not an integer in range"), std::string::npos);
+}
+
+// ---- the engine's headers and the framing module's in one translation unit ---------------------------
+// The manifest and the framer each defined a struct called FramingConfig in tsumego::v1, so a translation
+// unit that needed the real engine and the solver together did not compile: the solver's header includes
+// the framer's. The manifest's is EngineManifestFramingConfig now. The includes at the top of this file
+// bring the two definitions together with committed headers only, and are the regression: a clash again is
+// a compile error before there is anything to run.
+TEST(HeaderCoexistenceTest, TheManifestAndTheFramerKeepADifferentFramingConfigEach) {
+    static_assert(!std::is_same_v<EngineManifestFramingConfig, FramingConfig>);
+    // The manifest's holds the two figures of its framing section, with the defaults the loader gives them.
+    EngineManifestFramingConfig from_manifest;
+    EXPECT_EQ(from_manifest.max_roi_area, 64u);
+    EXPECT_EQ(from_manifest.komi_alpha, 0.55);
+    // The framer's is the whole configuration its functions take, the same two figures among ten members.
+    FramingConfig for_framing{};
+    EXPECT_GT(sizeof(for_framing), sizeof(from_manifest));
+    EXPECT_EQ(for_framing.max_roi_area, kDefaultMaxRoiArea);
+    EXPECT_EQ(for_framing.komi_alpha, kDefaultKomiAlpha);
+    // A manifest carries its own, under the member's name as before.
+    EngineManifest manifest;
+    EXPECT_EQ(manifest.framing.max_roi_area, 64u);
 }
 
 // ---- the committed Windows manifest ---------------------------------------------------------------
