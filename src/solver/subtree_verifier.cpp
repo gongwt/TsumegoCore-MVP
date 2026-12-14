@@ -17,6 +17,7 @@
 
 #include "common/board_state.hpp"
 #include "common/zobrist.hpp"
+#include "solver/tree_distiller.hpp"
 
 namespace tsumego::v1 {
 namespace {
@@ -1154,14 +1155,20 @@ RunTier2SubtreeVerification(
     };
 
     std::atomic<uint64_t> query_seq{0};
-    auto make_query_id = [&](MoveOrPass root_cand, ProbeVariant pv, uint32_t ply, uint64_t res_id) {
+    auto make_query_id = [&](MoveOrPass root_cand,
+                             ProbeVariant pv,
+                             uint32_t ply,
+                             uint64_t res_id,
+                             uint32_t max_visits,
+                             std::span<const ColoredMove> full_moves) {
         const uint64_t seq = query_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
         return "g" + std::to_string(tracker.framing_generation()) +
                "_t2_" + ProbeIdString(pv) +
                "_c" + std::to_string(root_cand.index) +
                "_p" + std::to_string(ply) +
                "_s" + std::to_string(seq) +
-               "_r" + std::to_string(res_id);
+               "_r" + std::to_string(res_id) +
+               FormatQueryBindingSuffix(max_visits, full_moves);
     };
 
     std::optional<uint64_t> last_valid_res_id;
@@ -1217,11 +1224,22 @@ RunTier2SubtreeVerification(
             co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kEngineError};
         }
 
+        std::vector<ColoredMove> wire_moves;
+        if (problem.history_origin == HistoryOrigin::kGameHistory) {
+            wire_moves = probe.pre_moves;
+        }
+        wire_moves.insert(wire_moves.end(), branch_moves.begin(), branch_moves.end());
         auto query = BuildTier2ProbeKataGoQuery(
             problem,
             ctx,
             probe,
-            make_query_id(root_cand, pv, ply, res->id),
+            make_query_id(
+                root_cand,
+                pv,
+                ply,
+                res->id,
+                options.solver_config.default_max_visits,
+                wire_moves),
             options.solver_config.default_max_visits,
             options.override_settings,
             branch_moves);
@@ -1436,6 +1454,8 @@ RunTier2SubtreeVerification(
         std::optional<ProbeSampleEvidence>,
         std::optional<ProbeSampleEvidence>,
         std::optional<ProbeSampleEvidence>,
+        std::span<const MoveEvalInfo>,
+        std::span<const MoveOrPass>,
         std::stop_token,
         std::optional<BudgetTrackerError>&)>
         expand_subtree;
@@ -1448,6 +1468,8 @@ RunTier2SubtreeVerification(
             std::optional<ProbeSampleEvidence> pre_strict,
             std::optional<ProbeSampleEvidence> pre_lenient,
             std::optional<ProbeSampleEvidence> pre_equal,
+            std::span<const MoveEvalInfo> root_extra_infos,
+            std::span<const MoveOrPass> root_extra_required,
             std::stop_token branch_stop_token,
             std::optional<BudgetTrackerError>& fatal_err)
             -> boost::asio::awaitable<SubtreeNodeOutcome> {
@@ -1607,6 +1629,27 @@ RunTier2SubtreeVerification(
         push_required_pv(pre_lenient);
         if (tt_constraint.supplied_observes_ko_flip) {
             push_required_pv(pre_equal);
+        }
+        auto push_extra_req = [&](MoveOrPass req_mv) {
+            if (!req_mv.is_valid() || !node_tracker.is_legal(req_mv)) {
+                return;
+            }
+            if (!req_mv.is_pass() &&
+                (artificial_mask.test(req_mv.to_coord()) || !clean_roi.test(req_mv.to_coord()))) {
+                return;
+            }
+            if (std::find(required_replies.begin(), required_replies.end(), req_mv) ==
+                required_replies.end()) {
+                required_replies.push_back(req_mv);
+            }
+        };
+        for (const MoveOrPass mv : root_extra_required) {
+            push_extra_req(mv);
+        }
+        for (const MoveEvalInfo& info : root_extra_infos) {
+            if (info.visits >= options.min_reply_visits) {
+                push_extra_req(info.move);
+            }
         }
         if (const auto cached = tt_ptr->lookup(
                 tt_key,
@@ -1780,6 +1823,8 @@ RunTier2SubtreeVerification(
         if (local_eval.ko_flip) {
             merge_probe_infos(equal_infos);
         }
+        merge_probe_infos(
+            std::vector<MoveEvalInfo>(root_extra_infos.begin(), root_extra_infos.end()));
         std::erase_if(merged_infos, [&](const MoveEvalInfo& info) {
             return info.visits < options.min_reply_visits;
         });
@@ -1799,7 +1844,11 @@ RunTier2SubtreeVerification(
                 : (lenient_pv_reply.has_value() ? lenient_pv_reply : equal_pv_reply);
 
         auto inject_pv_continuation = [&](const std::optional<MoveOrPass>& pv_mv) {
-            if (!pv_mv.has_value()) {
+            if (!pv_mv.has_value() || !pv_mv->is_valid() || !node_tracker.is_legal(*pv_mv)) {
+                return;
+            }
+            if (!pv_mv->is_pass() &&
+                (artificial_mask.test(pv_mv->to_coord()) || !clean_roi.test(pv_mv->to_coord()))) {
                 return;
             }
             const bool already_present = std::any_of(
@@ -1816,6 +1865,9 @@ RunTier2SubtreeVerification(
         inject_pv_continuation(strict_pv_reply);
         inject_pv_continuation(lenient_pv_reply);
         inject_pv_continuation(equal_pv_reply);
+        for (const MoveOrPass extra_req : root_extra_required) {
+            inject_pv_continuation(extra_req);
+        }
 
         const OrderedTier2Replies ordered_replies = OrderTier2RepliesDetailed(
             node_tracker,
@@ -1959,6 +2011,8 @@ RunTier2SubtreeVerification(
                     std::nullopt,
                     std::nullopt,
                     std::nullopt,
+                    std::span<const MoveEvalInfo>{},
+                    std::span<const MoveOrPass>{},
                     effective_child_token,
                     fatal_err);
                 if (!is_or_node && c_out.settled && c_out.rule_proven_at_deep_node) {
@@ -2430,6 +2484,8 @@ RunTier2SubtreeVerification(
             inp.strict_evidence,
             inp.lenient_evidence,
             inp.equal_evidence,
+            inp.extra_root_reply_infos,
+            inp.extra_required_replies,
             or_stop_source.get_token(),
             fatal_err);
         if (fatal_err.has_value()) {

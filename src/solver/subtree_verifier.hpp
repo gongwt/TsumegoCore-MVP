@@ -204,6 +204,8 @@ struct Tier2CandidateInput {
     std::optional<ProbeSampleEvidence> strict_evidence;
     std::optional<ProbeSampleEvidence> lenient_evidence;
     std::optional<ProbeSampleEvidence> equal_evidence;
+    std::vector<MoveEvalInfo> extra_root_reply_infos;
+    std::vector<MoveOrPass> extra_required_replies;
 };
 
 struct Tier2CandidateOutcome {

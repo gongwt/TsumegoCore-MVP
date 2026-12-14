@@ -15,6 +15,7 @@
 
 #include "common/board_state.hpp"
 #include "common/zobrist.hpp"
+#include "solver/tree_distiller.hpp"
 
 namespace tsumego::v1 {
 namespace {
@@ -787,11 +788,16 @@ RunTier1ProbeOrchestration(
         }
 
         const FramedProbe& fp = framed.probe(pv);
+        std::vector<ColoredMove> wire_moves;
+        if (problem.history_origin == HistoryOrigin::kGameHistory) {
+            wire_moves = fp.pre_moves;
+        }
         auto q = BuildProbeKataGoQuery(
             problem,
             ctx,
             fp,
-            make_query_id("root", pv, std::nullopt) + "_r" + std::to_string(res->id),
+            make_query_id("root", pv, std::nullopt) + "_r" + std::to_string(res->id) +
+                FormatQueryBindingSuffix(options.solver_config.default_max_visits, wire_moves),
             options.solver_config.default_max_visits,
             options.override_settings,
             std::nullopt);
@@ -927,12 +933,17 @@ RunTier1ProbeOrchestration(
             co_return Expected<void, BudgetTrackerError>{};
         }
 
+        std::vector<ColoredMove> eq_wire_moves;
+        if (problem.history_origin == HistoryOrigin::kGameHistory) {
+            eq_wire_moves = equal_probe.pre_moves;
+        }
         auto eq_q = BuildProbeKataGoQuery(
             problem,
             ctx,
             equal_probe,
             make_query_id("root", ProbeVariant::kEqual, std::nullopt) +
-                "_r" + std::to_string(eq_res->id),
+                "_r" + std::to_string(eq_res->id) +
+                FormatQueryBindingSuffix(options.solver_config.default_max_visits, eq_wire_moves),
             options.solver_config.default_max_visits,
             options.override_settings,
             std::nullopt);
@@ -1029,11 +1040,21 @@ RunTier1ProbeOrchestration(
             co_return tl::unexpected(std::move(res.error()));
         }
 
+        std::vector<ColoredMove> refill_wire_moves;
+        if (problem.history_origin == HistoryOrigin::kGameHistory) {
+            refill_wire_moves = probe.pre_moves;
+        }
+        refill_wire_moves.push_back(ColoredMove{
+            .color = ctx.survival_tracker.to_play(),
+            .move = bundle.move,
+        });
         auto query = BuildProbeKataGoQuery(
             problem,
             ctx,
             probe,
-            make_query_id("refill", pv, bundle.move) + "_r" + std::to_string(res->id),
+            make_query_id("refill", pv, bundle.move) + "_r" + std::to_string(res->id) +
+                FormatQueryBindingSuffix(
+                    options.solver_config.default_max_visits, refill_wire_moves),
             options.solver_config.default_max_visits,
             options.override_settings,
             bundle.move);

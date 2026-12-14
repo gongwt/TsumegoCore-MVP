@@ -1,0 +1,146 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+#include <boost/asio/awaitable.hpp>
+
+#include "framing/tsumego_framer.hpp"
+#include "solver/ranker.hpp"
+#include "solver/subtree_verifier.hpp"
+#include "solver/tree_distiller.hpp"
+#include "tsumego/v1/engine_client.hpp"
+#include "tsumego/v1/problem_report.hpp"
+#include "tsumego/v1/solver_config.hpp"
+#include "tsumego/v1/types.hpp"
+
+namespace tsumego::v1 {
+
+struct PerQueryCancelTimings {
+    std::optional<double> cancel_dispatch_ms;
+    std::optional<double> stop_confirm_ms;
+};
+
+struct KataGoFramedSolverOptions {
+    SolverConfig solver_config;
+    FramingConfig framing_config;
+    KataGoOverrideSettings override_settings;
+    std::string problem_id = "problem";
+    std::string manifest_sha256 = std::string(64U, '0');
+    bool run_tier2_verification = true;
+    bool run_fallback_sweep = true;
+    uint32_t tier2_max_replies_per_ply = 2U;
+    uint32_t tier2_max_concurrent_or_candidates = 1U;
+    uint32_t tier2_max_concurrent_and_replies = 1U;
+    uint32_t tier2_min_reply_visits = 1U;
+    std::function<uint32_t()> elapsed_ms_clock;
+    std::function<std::optional<PerQueryCancelTimings>(const std::string& query_id)>
+        query_cancel_timing_provider;
+};
+
+/// Non-blocking single-slot latest-wins adapter bridging synchronous `on_progress`
+/// callbacks on the solver strand to a slower external consumer thread without ever
+/// blocking the solver or dropping terminal `SolveStage::kCompleted`.
+class LatestWinsProgressSinkAdapter final : public ISolveProgressSink {
+public:
+    void on_progress(const SolveProgressEvent& event) noexcept override;
+
+    /// Waits up to `timeout` (or until `kCompleted` / stop request) and atomically swaps out
+    /// the latest unconsumed event (`out_event`). Returns false on timeout with empty slot.
+    template <typename Rep, typename Period>
+    bool wait_consume_latest(
+        SolveProgressEvent& out_event,
+        std::chrono::duration<Rep, Period> timeout);
+
+    bool try_consume_latest(SolveProgressEvent& out_event);
+
+    void mark_shutdown();
+
+    [[nodiscard]] uint64_t total_callbacks() const noexcept {
+        return total_callbacks_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t completed_callbacks() const noexcept {
+        return completed_callbacks_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool completed_delivered() const noexcept {
+        return completed_delivered_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::optional<SolveProgressEvent> slot_;
+    std::optional<SolveProgressEvent> terminal_event_;
+    bool shutdown_ = false;
+    std::atomic<uint64_t> total_callbacks_{0};
+    std::atomic<uint64_t> completed_callbacks_{0};
+    std::atomic<bool> completed_delivered_{false};
+};
+
+template <typename Rep, typename Period>
+bool LatestWinsProgressSinkAdapter::wait_consume_latest(
+    SolveProgressEvent& out_event,
+    std::chrono::duration<Rep, Period> timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, timeout, [&]() {
+        return slot_.has_value() || terminal_event_.has_value() || shutdown_;
+    });
+    if (slot_.has_value()) {
+        out_event = *slot_;
+        slot_.reset();
+        return true;
+    }
+    if (terminal_event_.has_value()) {
+        out_event = *terminal_event_;
+        terminal_event_.reset();
+        completed_delivered_.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+/// Top-level Phase 1 solver orchestrating:
+/// F1 rule check -> F2 dynamic framing -> Tier-1 dual/equal probes & 1-ply kRuleProven ->
+/// root short-circuit gate -> bounded Tier-2 subtree verification -> F5 seki/ko/status matrix ->
+/// optional fallback sweep -> LexicographicRanker (S1-S9) -> TreeDistiller + flywheel record,
+/// while honoring the read-only synchronous `ISolveProgressSink` lifecycle contract.
+class KataGoFramedSolver {
+public:
+    explicit KataGoFramedSolver(
+        IKataGoClient& engine_client,
+        KataGoFramedSolverOptions options = {});
+
+    [[nodiscard]] boost::asio::awaitable<SolveReport> async_solve(
+        const TsumegoProblem& problem,
+        std::stop_token st);
+
+    [[nodiscard]] boost::asio::awaitable<SolveReport> async_solve(
+        const TsumegoProblem& problem,
+        std::stop_token st,
+        ISolveProgressSink* sink);
+
+    [[nodiscard]] boost::asio::awaitable<SolveWithExportResult> async_solve_with_export(
+        const TsumegoProblem& problem,
+        std::stop_token st);
+
+    [[nodiscard]] boost::asio::awaitable<SolveWithExportResult> async_solve_with_export(
+        const TsumegoProblem& problem,
+        std::stop_token st,
+        ISolveProgressSink* sink);
+
+private:
+    IKataGoClient& engine_client_;
+    KataGoFramedSolverOptions options_;
+};
+
+static_assert(TsumegoSolverBackend<KataGoFramedSolver>);
+
+} // namespace tsumego::v1

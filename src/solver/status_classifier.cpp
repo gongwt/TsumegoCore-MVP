@@ -1,5 +1,7 @@
 #include "solver/status_classifier.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -355,6 +357,8 @@ struct PvTerminalAudit {
 }
 
 [[nodiscard]] bool VerifySingleKoExchangeReplay(
+    const TsumegoProblem* problem,
+    const FramedProbeSet* framed,
     const ResolvedProblemContext& fresh_ctx,
     MoveOrPass candidate_move,
     const KoExchangeWitnessInput& kw,
@@ -438,6 +442,344 @@ struct PvTerminalAudit {
         return false;
     }
 
+    auto validate_branch_terminal =
+        [&](const KoBranchSummary& branch,
+            const SurvivalTracker& terminal_tracker,
+            const char* branch_name) -> bool {
+        const auto proof = EvaluateOriginalBoardProof(terminal_tracker);
+        if (!proof.has_value()) {
+            *out_error = std::string(branch_name) + "_terminal_proof_evaluation_failed";
+            return false;
+        }
+        const SurvivalSnapshot snap = terminal_tracker.snapshot();
+        const bool keep_orig =
+            (fresh_ctx.target.survival_semantics == SurvivalSemantics::kKeepOriginalChain);
+        const bool proven_dead =
+            (proof->proven && proof->status == LifeStatus::kDead) ||
+            (keep_orig && snap.all_original_chains_captured);
+        const bool proven_alive =
+            (proof->proven && proof->status == LifeStatus::kUnconditionalAlive);
+        if (proven_dead && branch.favorable_to_defender) {
+            *out_error =
+                std::string(branch_name) + "_claims_defender_favorable_despite_dead_target";
+            return false;
+        }
+        if (proven_alive && !branch.favorable_to_defender) {
+            *out_error =
+                std::string(branch_name) + "_claims_attacker_favorable_despite_alive_target";
+            return false;
+        }
+        if (!keep_orig && branch.favorable_to_defender &&
+            snap.attributed_zone_witness_stones.empty()) {
+            *out_error =
+                std::string(branch_name) + "_claims_defender_favorable_with_no_zone_witness";
+            return false;
+        }
+        return true;
+    };
+
+    if (kw.framed_template_exchange.has_value()) {
+        if (problem == nullptr || framed == nullptr || !has_valid_roi) {
+            *out_error = "missing_framed_probe_context_for_ko_template_exchange";
+            return false;
+        }
+        const FramedKoTemplateExchangeWitness& ft = *kw.framed_template_exchange;
+        const FramedProbe& eq_probe = framed->probe(ProbeVariant::kEqual);
+        if (ft.equal_bank_slot_index >= eq_probe.ko_bank.slots.size()) {
+            *out_error = "framed_ko_template_slot_index_out_of_range";
+            return false;
+        }
+        const KoThreatSlot& slot = eq_probe.ko_bank.slots[ft.equal_bank_slot_index];
+        if (slot.template_id.empty() || slot.template_id != ft.template_id ||
+            slot.owner != *kw.first_threat_side) {
+            *out_error = "framed_ko_template_slot_identity_mismatch";
+            return false;
+        }
+        bool slot_verified = false;
+        for (const KoThreatVerificationRecord& rec : eq_probe.ko_bank.verification_records) {
+            if (rec.slot_index == ft.equal_bank_slot_index &&
+                rec.template_id == slot.template_id && rec.passed &&
+                rec.response_branch.settled && rec.ignore_branch.settled &&
+                rec.actual_threat_swing > 0) {
+                slot_verified = true;
+                break;
+            }
+        }
+        if (!slot_verified) {
+            *out_error = "framed_ko_template_slot_not_f3_verified";
+            return false;
+        }
+
+        const auto base_q = BuildProbeKataGoQuery(
+            *problem,
+            fresh_ctx,
+            eq_probe,
+            "ko_exchange_verify",
+            1U,
+            KataGoOverrideSettings{},
+            std::nullopt);
+        if (!base_q.has_value()) {
+            *out_error = "framed_ko_query_init_failed";
+            return false;
+        }
+        auto fh_res = BoardHistory::from_setup(base_q->initial_framed_board, base_q->initial_player);
+        if (!fh_res.has_value()) {
+            *out_error = "framed_ko_history_init_failed";
+            return false;
+        }
+        BoardHistory framed_ko_hist = *fh_res;
+        for (const ColoredMove& pre : base_q->moves) {
+            if (pre.color != framed_ko_hist.to_play() || !framed_ko_hist.play(pre.move).has_value()) {
+                *out_error = "framed_ko_pre_moves_replay_failed";
+                return false;
+            }
+        }
+        auto is_allowed_eq = [&](Color side, MoveOrPass mv) noexcept -> bool {
+            if (mv.is_pass()) {
+                return (side == Color::kBlack) ? eq_probe.allow_moves.allow_pass_black
+                                               : eq_probe.allow_moves.allow_pass_white;
+            }
+            if (!mv.is_valid()) {
+                return false;
+            }
+            const BitMask361& allow =
+                (side == Color::kBlack) ? eq_probe.allow_moves.black_coords
+                                        : eq_probe.allow_moves.white_coords;
+            return allow.test(mv.index);
+        };
+        for (const MoveOrPass mv : kw.ko_replay_moves) {
+            const Color side = framed_ko_hist.to_play();
+            if (!is_allowed_eq(side, mv) || !framed_ko_hist.play(mv).has_value()) {
+                *out_error = "framed_ko_prefix_replay_failed";
+                return false;
+            }
+        }
+
+        const BitMask361 clean_roi = SanitizeMask(roi_mask);
+        auto roi_matches_unframed = [&](const BoardState& framed_b,
+                                        const BoardState& unframed_b) noexcept -> bool {
+            return (SanitizeMask(framed_b.black_stones) & clean_roi) ==
+                       (SanitizeMask(unframed_b.black_stones) & clean_roi) &&
+                   (SanitizeMask(framed_b.white_stones) & clean_roi) ==
+                       (SanitizeMask(unframed_b.white_stones) & clean_roi);
+        };
+        if (framed_ko_hist.to_play() != ko_tracker.to_play() ||
+            !roi_matches_unframed(framed_ko_hist.board(), ko_tracker.board())) {
+            *out_error = "framed_ko_prefix_roi_projection_mismatch";
+            return false;
+        }
+
+        // Exact expected F3 answered and ignored branches.
+        const std::array<MoveOrPass, 3> expected_ans{
+            MoveOrPass::from_coord(slot.trigger_move),
+            MoveOrPass::from_coord(slot.response_move),
+            MoveOrPass::from_coord(actual_ko_coord),
+        };
+        if (kw.answered_branch.replay_moves.size() != 3U ||
+            kw.answered_branch.replay_moves[0] != expected_ans[0] ||
+            kw.answered_branch.replay_moves[1] != expected_ans[1] ||
+            kw.answered_branch.replay_moves[2] != expected_ans[2]) {
+            *out_error = "ko_answered_branch_does_not_match_f3_slot";
+            return false;
+        }
+        if (ft.ko_resolve_move.is_pass() || !ft.ko_resolve_move.is_valid() ||
+            artificial_mask.test(ft.ko_resolve_move.index) ||
+            !clean_roi.test(ft.ko_resolve_move.index)) {
+            *out_error = "ko_resolve_move_invalid_or_outside_roi";
+            return false;
+        }
+        const std::array<MoveOrPass, 3> expected_ign{
+            MoveOrPass::from_coord(slot.trigger_move),
+            ft.ko_resolve_move,
+            MoveOrPass::from_coord(slot.ignore_cashin_move),
+        };
+        if (kw.ignored_branch.replay_moves.size() != 3U ||
+            kw.ignored_branch.replay_moves[0] != expected_ign[0] ||
+            kw.ignored_branch.replay_moves[1] != expected_ign[1] ||
+            kw.ignored_branch.replay_moves[2] != expected_ign[2]) {
+            *out_error = "ko_ignored_branch_does_not_match_f3_slot";
+            return false;
+        }
+
+        // 1) Framed answered branch replay + unframed ROI projection check.
+        BoardHistory framed_ans = framed_ko_hist;
+        for (std::size_t i = 0; i < 3U; ++i) {
+            const Color mover = framed_ans.to_play();
+            const MoveOrPass mv = expected_ans[i];
+            if (!is_allowed_eq(mover, mv)) {
+                *out_error = "ko_answered_branch_move_not_in_allow_moves";
+                return false;
+            }
+            const auto tr = framed_ans.play(mv);
+            if (!tr.has_value()) {
+                *out_error = "ko_answered_branch_framed_replay_failed";
+                return false;
+            }
+            if (i < 2U && !roi_matches_unframed(framed_ans.board(), ko_tracker.board())) {
+                *out_error = "ko_answered_branch_template_mutated_roi";
+                return false;
+            }
+            if (i == 2U) {
+                if (mover != *kw.first_threat_side || tr->captured_count != 1U ||
+                    !tr->next_state.simple_ko_point.has_value()) {
+                    *out_error = "ko_answered_branch_failed_ko_recapture";
+                    return false;
+                }
+                const BitMask361 pair = SinglePointMask(actual_ko_coord) |
+                                        SinglePointMask(*tr->next_state.simple_ko_point);
+                if (pair != *primary_ko_pair) {
+                    *out_error = "ko_answered_branch_recaptured_different_ko";
+                    return false;
+                }
+            }
+        }
+
+        BoardState proj_ans_pre = ko_tracker.board();
+        proj_ans_pre.simple_ko_point.reset();
+        const auto proj_recap = PlayMoveWithInfo(
+            proj_ans_pre, *kw.first_threat_side, MoveOrPass::from_coord(actual_ko_coord));
+        if (!proj_recap.has_value() || proj_recap->captured_count != 1U ||
+            !proj_recap->next_state.simple_ko_point.has_value()) {
+            *out_error = "ko_answered_branch_unframed_projection_failed";
+            return false;
+        }
+        const BitMask361 proj_pair =
+            SinglePointMask(actual_ko_coord) |
+            SinglePointMask(*proj_recap->next_state.simple_ko_point);
+        if (proj_pair != *primary_ko_pair ||
+            !roi_matches_unframed(framed_ans.board(), proj_recap->next_state)) {
+            *out_error = "ko_answered_branch_roi_projection_mismatch";
+            return false;
+        }
+
+        const SurvivalSnapshot ko_snap = ko_tracker.snapshot();
+        const bool keep_orig =
+            (fresh_ctx.target.survival_semantics == SurvivalSemantics::kKeepOriginalChain);
+        const auto ans_benson = ComputeBensonPassAlive(
+            proj_recap->next_state, fresh_ctx.target.defender_color);
+        if (!ans_benson.has_value()) {
+            *out_error = "ko_answered_branch_terminal_proof_evaluation_failed";
+            return false;
+        }
+        bool ans_proven_dead = false;
+        bool ans_proven_alive = false;
+        BitMask361 ans_zone_witness;
+        if (keep_orig) {
+            const BitMask361 surv_orig =
+                SanitizeMask(ko_snap.surviving_original_stones) & ~proj_recap->captured_stones;
+            if (surv_orig.empty()) {
+                ans_proven_dead = true;
+            } else {
+                bool all_orig_surviving = !fresh_ctx.target.original_target_chain_masks.empty();
+                for (const BitMask361& cm : fresh_ctx.target.original_target_chain_masks) {
+                    if ((SanitizeMask(cm) & surv_orig).empty()) {
+                        all_orig_surviving = false;
+                        break;
+                    }
+                }
+                const BitMask361 def_stones =
+                    SanitizeMask((fresh_ctx.target.defender_color == Color::kBlack)
+                                     ? proj_recap->next_state.black_stones
+                                     : proj_recap->next_state.white_stones);
+                const BitMask361 carriers = FloodFillComponent(surv_orig & def_stones, def_stones);
+                if (all_orig_surviving && !carriers.empty() &&
+                    ans_benson->are_all_stones_alive(carriers)) {
+                    ans_proven_alive = true;
+                }
+            }
+        } else {
+            const BitMask361 def_stones =
+                SanitizeMask((fresh_ctx.target.defender_color == Color::kBlack)
+                                 ? proj_recap->next_state.black_stones
+                                 : proj_recap->next_state.white_stones);
+            BitMask361 seeds = SanitizeMask(ko_snap.attributed_zone_witness_stones) &
+                               ~proj_recap->captured_stones;
+            if (*kw.first_threat_side == fresh_ctx.target.defender_color &&
+                fresh_ctx.target.target_zone.test(actual_ko_coord)) {
+                seeds.set(actual_ko_coord);
+            }
+            ans_zone_witness = FloodFillComponent(seeds & def_stones, def_stones);
+            for (const BitMask361& alive_c : ans_benson->alive_chains) {
+                if (!(alive_c & ans_zone_witness).empty()) {
+                    ans_proven_alive = true;
+                    break;
+                }
+            }
+        }
+        if (ans_proven_dead && kw.answered_branch.favorable_to_defender) {
+            *out_error = "ko_answered_branch_claims_defender_favorable_despite_dead_target";
+            return false;
+        }
+        if (ans_proven_alive && !kw.answered_branch.favorable_to_defender) {
+            *out_error = "ko_answered_branch_claims_attacker_favorable_despite_alive_target";
+            return false;
+        }
+        if (!keep_orig && kw.answered_branch.favorable_to_defender && ans_zone_witness.empty()) {
+            *out_error = "ko_answered_branch_claims_defender_favorable_with_no_zone_witness";
+            return false;
+        }
+
+        // 2) Framed ignored branch replay + unframed ROI projection check.
+        BoardHistory framed_ign = framed_ko_hist;
+        SurvivalTracker ign_proj = ko_tracker;
+        for (std::size_t i = 0; i < 3U; ++i) {
+            const Color mover = framed_ign.to_play();
+            const MoveOrPass mv = expected_ign[i];
+            if (!is_allowed_eq(mover, mv)) {
+                *out_error = "ko_ignored_branch_move_not_in_allow_moves";
+                return false;
+            }
+            const auto ftr = framed_ign.play(mv);
+            if (!ftr.has_value()) {
+                *out_error = "ko_ignored_branch_framed_replay_failed";
+                return false;
+            }
+            const MoveOrPass proj_mv = (i == 1U) ? ft.ko_resolve_move : MoveOrPass::pass();
+            const auto utr = ign_proj.play(proj_mv);
+            if (!utr.has_value()) {
+                *out_error = "ko_ignored_branch_unframed_projection_failed";
+                return false;
+            }
+            if (i == 0U && mover != *kw.first_threat_side) {
+                *out_error = "ko_ignored_branch_threat_side_mismatch";
+                return false;
+            }
+            if (i == 1U) {
+                if (mover != *kw.first_capture_side || ign_proj.board().simple_ko_point.has_value()) {
+                    *out_error = "ko_ignored_branch_did_not_clear_ko";
+                    return false;
+                }
+                if (!proj_mv.is_pass() && utr->captured_count == 1U &&
+                    utr->next_state.simple_ko_point.has_value()) {
+                    const BitMask361 pair =
+                        SinglePointMask(proj_mv.to_coord()) |
+                        SinglePointMask(*utr->next_state.simple_ko_point);
+                    if (pair != *primary_ko_pair) {
+                        *out_error = "ko_ignored_branch_triggered_second_ko";
+                        return false;
+                    }
+                }
+                const auto board_recap = PlayMoveWithInfo(
+                    ign_proj.board(), *kw.first_threat_side, MoveOrPass::from_coord(actual_ko_coord));
+                const bool primary_ko_still_recapturable =
+                    board_recap.has_value() &&
+                    !(board_recap->captured_stones & *primary_ko_pair).empty();
+                const auto ign_i1_proof = EvaluateOriginalBoardProof(ign_proj);
+                const bool target_settled_at_i1 = ign_i1_proof.has_value() && ign_i1_proof->proven;
+                if (primary_ko_still_recapturable && !target_settled_at_i1) {
+                    *out_error = "ko_ignored_branch_move_did_not_resolve_ko";
+                    return false;
+                }
+            }
+        }
+        if (!roi_matches_unframed(framed_ign.board(), ign_proj.board())) {
+            *out_error = "ko_ignored_branch_roi_projection_mismatch";
+            return false;
+        }
+        return validate_branch_terminal(kw.ignored_branch, ign_proj, "ko_ignored_branch");
+    }
+
+    // Legacy unframed ROI-local single-ko witness validation (preserved for T4.4 standalone callers).
     // Require identical initiating threat move AND distinct exchange choices across branches.
     if (kw.answered_branch.replay_moves[0] != kw.ignored_branch.replay_moves[0]) {
         *out_error = "ko_branches_threat_move_mismatch";
@@ -606,42 +948,6 @@ struct PvTerminalAudit {
             }
         }
     }
-
-    auto validate_branch_terminal =
-        [&](const KoBranchSummary& branch,
-            const SurvivalTracker& terminal_tracker,
-            const char* branch_name) -> bool {
-        const auto proof = EvaluateOriginalBoardProof(terminal_tracker);
-        if (!proof.has_value()) {
-            *out_error = std::string(branch_name) + "_terminal_proof_evaluation_failed";
-            return false;
-        }
-        const SurvivalSnapshot snap = terminal_tracker.snapshot();
-        const bool keep_orig =
-            (fresh_ctx.target.survival_semantics == SurvivalSemantics::kKeepOriginalChain);
-        const bool proven_dead =
-            (proof->proven && proof->status == LifeStatus::kDead) ||
-            (keep_orig && snap.all_original_chains_captured);
-        const bool proven_alive =
-            (proof->proven && proof->status == LifeStatus::kUnconditionalAlive);
-        if (proven_dead && branch.favorable_to_defender) {
-            *out_error =
-                std::string(branch_name) + "_claims_defender_favorable_despite_dead_target";
-            return false;
-        }
-        if (proven_alive && !branch.favorable_to_defender) {
-            *out_error =
-                std::string(branch_name) + "_claims_attacker_favorable_despite_alive_target";
-            return false;
-        }
-        if (!keep_orig && branch.favorable_to_defender &&
-            snap.attributed_zone_witness_stones.empty()) {
-            *out_error =
-                std::string(branch_name) + "_claims_defender_favorable_with_no_zone_witness";
-            return false;
-        }
-        return true;
-    };
 
     if (!validate_branch_terminal(kw.answered_branch, ans_tracker, "ko_answered_branch") ||
         !validate_branch_terminal(kw.ignored_branch, ign_tracker, "ko_ignored_branch")) {
@@ -1472,6 +1778,8 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
 
         std::string replay_err;
         if (!VerifySingleKoExchangeReplay(
+                input.problem,
+                input.framed,
                 fresh_ctx,
                 input.candidate_move,
                 kw,

@@ -25,6 +25,12 @@ struct KoBranchSummary {
     std::optional<double> exchange_delta_solver = std::nullopt;
 };
 
+struct FramedKoTemplateExchangeWitness {
+    std::size_t equal_bank_slot_index = 0;
+    std::string template_id;
+    MoveOrPass ko_resolve_move = MoveOrPass::pass();
+};
+
 struct KoExchangeWitnessInput {
     bool has_single_ko_witness = false;
     uint32_t distinct_ko_count = 0;
@@ -37,6 +43,7 @@ struct KoExchangeWitnessInput {
     KoBranchSummary ignored_branch;
     bool unframed_ko_replay_valid = false;
     std::vector<MoveOrPass> ko_replay_moves;
+    std::optional<FramedKoTemplateExchangeWitness> framed_template_exchange;
     std::string detail;
 };
 
