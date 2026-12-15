@@ -182,6 +182,7 @@ add_library(tsumego_framing STATIC
     src/framing/sente_dame.cpp
     src/framing/ko_threat_bank.cpp
     src/framing/tsumego_framer.cpp
+    src/framing/standalone_acceptance.cpp
 )
 target_include_directories(tsumego_framing PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -211,6 +212,29 @@ target_link_libraries(tsumego_framer_test PRIVATE
     tsumego_framing
     GTest::gtest_main
 )
+
+add_executable(tsumego-framing-accept
+    src/framing/standalone_acceptance_main.cpp
+)
+target_link_libraries(tsumego-framing-accept PRIVATE
+    tsumego_framing
+    CLI11::CLI11
+    nlohmann_json::nlohmann_json
+)
+
+add_executable(framing_standalone_acceptance_test
+    tests/framing/standalone_acceptance_test.cpp
+)
+target_compile_definitions(framing_standalone_acceptance_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    TSUMEGO_FRAMING_ACCEPT_BIN="$<TARGET_FILE:tsumego-framing-accept>"
+)
+target_link_libraries(framing_standalone_acceptance_test PRIVATE
+    tsumego_framing
+    nlohmann_json::nlohmann_json
+    GTest::gtest_main
+)
+add_dependencies(framing_standalone_acceptance_test tsumego-framing-accept)
 
 add_library(tsumego_solver STATIC
     src/solver/budget_tracker.cpp
@@ -292,6 +316,7 @@ gtest_discover_tests(polarity_and_target_test)
 gtest_discover_tests(original_board_proof_test)
 gtest_discover_tests(ko_threat_bank_test)
 gtest_discover_tests(tsumego_framer_test)
+gtest_discover_tests(framing_standalone_acceptance_test)
 gtest_discover_tests(budget_tracker_test)
 gtest_discover_tests(probe_gate_test)
 gtest_discover_tests(subtree_and_shortcircuit_test)
