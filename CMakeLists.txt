@@ -435,3 +435,98 @@ set_tests_properties(KataGoLiveSmokeTest PROPERTIES
     SKIP_REGULAR_EXPRESSION "SKIPPED"
     TIMEOUT 1800
 )
+
+# ---- T5.1 (role B): solver service and the JSONL batch-evaluation CLI ---------------------------------------
+# tsumego_service is the SDK under the CLI: a problem record read into a TsumegoProblem, the summary line
+# tsumego-eval prints, and the service that runs the real solver on an engine started from a manifest.
+add_library(tsumego_service STATIC
+    src/service/solver_service.cpp
+)
+target_include_directories(tsumego_service PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(tsumego_service PUBLIC
+    tsumego_solver
+    tsumego_engine_client
+    nlohmann_json::nlohmann_json
+)
+
+# The CLI. Its acceptance command names it at build/<preset>/src/service/tsumego-eval.
+add_executable(tsumego-eval
+    src/service/eval_cli_main.cpp
+)
+set_target_properties(tsumego-eval PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src/service"
+)
+target_link_libraries(tsumego-eval PRIVATE
+    tsumego_service
+    CLI11::CLI11
+)
+
+# The service in process: problem records read and refused, the summary line, and the real solver on a
+# scripted engine through TsumegoSolverService (a solve ended by the caller, the latencies of a cancelled
+# query, the wall-clock guard, several callers at once). The test has its own main.
+add_executable(solver_service_test
+    tests/service/solver_service_test.cpp
+)
+target_link_libraries(solver_service_test PRIVATE
+    tsumego_service
+    nlohmann_json::nlohmann_json
+    GTest::gtest
+)
+gtest_discover_tests(solver_service_test PROPERTIES TIMEOUT 300)
+
+# The stand-in engine of the CLI test: it prints KataGo's banner and then does what the first line of its
+# config names (end at its start, end at the first request, or read its stdin to the end). Nothing of the
+# project is in it, only the C++ runtime, so it starts anywhere and its hash is quickly taken.
+add_executable(tsumego-eval-stand-in
+    tests/service/eval_cli_stand_in_main.cpp
+)
+target_link_libraries(tsumego-eval-stand-in PRIVATE
+    tsumego_compiler_options
+)
+
+# The command line as a child process, over pipes: the exit codes, the bytes in and out, the traces, and
+# their read-back by bench/scripts/verify_eval_output.py. An engine that dies is had from the stand-in
+# behind a manifest derived from the platform's. The cases against the real engine run when the source tree
+# has the platform's engine_manifest.<os>.json (or TSUMEGO_LIVE_MANIFEST names one) and the engine is
+# installed where the manifest looks ($TSUMEGO_ENGINE_ROOT); otherwise they are skipped and say so.
+# The read-back needs a Python interpreter: the one CMake finds, or the one TSUMEGO_PYTHON names at run time.
+# The test has its own main.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+add_executable(eval_cli_test
+    tests/service/eval_cli_test.cpp
+)
+target_compile_definitions(eval_cli_test PRIVATE
+    TSUMEGO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    TSUMEGO_EVAL_BIN="$<TARGET_FILE:tsumego-eval>"
+    TSUMEGO_STANDIN_BIN="$<TARGET_FILE:tsumego-eval-stand-in>"
+)
+if(WIN32)
+    set(_tsumego_platform_os windows)
+elseif(APPLE)
+    set(_tsumego_platform_os macos)
+else()
+    set(_tsumego_platform_os linux)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/manifests/engine_manifest.${_tsumego_platform_os}.json")
+    target_compile_definitions(eval_cli_test PRIVATE
+        TSUMEGO_PLATFORM_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/bench/manifests/engine_manifest.${_tsumego_platform_os}.json"
+    )
+endif()
+unset(_tsumego_platform_os)
+if(Python3_FOUND)
+    target_compile_definitions(eval_cli_test PRIVATE
+        TSUMEGO_PYTHON="${Python3_EXECUTABLE}"
+    )
+endif()
+target_link_libraries(eval_cli_test PRIVATE
+    tsumego_service
+    nlohmann_json::nlohmann_json
+    Boost::process
+    GTest::gtest
+)
+gtest_discover_tests(eval_cli_test PROPERTIES
+    LABELS live
+    TIMEOUT 1500
+)
