@@ -24,20 +24,19 @@ int32_t ComputeMinManhattanDist(const BitMask361& footprint, const BitMask361& f
     if (forbidden.empty()) {
         return 100;
     }
-    int32_t best = 100;
-    ForEachPoint(footprint, [&](uint16_t a) {
-        const int32_t ar = static_cast<int32_t>(a / kDefaultBoardSize);
-        const int32_t ac = static_cast<int32_t>(a % kDefaultBoardSize);
-        ForEachPoint(forbidden, [&](uint16_t b) {
-            const int32_t br = static_cast<int32_t>(b / kDefaultBoardSize);
-            const int32_t bc = static_cast<int32_t>(b % kDefaultBoardSize);
-            const int32_t dist = std::abs(ar - br) + std::abs(ac - bc);
-            if (dist < best) {
-                best = dist;
-            }
-        });
-    });
-    return best;
+    BitMask361 frontier = SanitizeMask(footprint);
+    const BitMask361 target = SanitizeMask(forbidden);
+    for (int32_t dist = 0; dist <= 36; ++dist) {
+        if (!(frontier & target).empty()) {
+            return dist;
+        }
+        const BitMask361 next = (frontier | OrthogonalNeighbors(frontier)) & kAllBoardPointsMask;
+        if (next == frontier) {
+            break;
+        }
+        frontier = next;
+    }
+    return 100;
 }
 
 NeutralSenteDamePlacement MakeRectPlacement(
@@ -204,6 +203,174 @@ std::vector<NeutralSenteDamePlacement> GenerateEdgeDamePlacements() {
     return out;
 }
 
+std::vector<NeutralSenteDamePlacement> GenerateCornerLDamePlacements() {
+    // 25-cell corner-anchored symmetric neutral dame (12 vs 12 + 1 dame at (2, 0)).
+    // 4 corners x 2 transpositions = 8 compact candidates.
+    std::vector<NeutralSenteDamePlacement> out;
+    out.reserve(8U);
+    for (uint8_t corner_id = 0; corner_id < 4U; ++corner_id) {
+        for (const bool transposed : {false, true}) {
+            auto map_pt = [&](uint8_t dr, uint8_t dc) noexcept -> Coord {
+                const uint8_t lr = transposed ? dc : dr;
+                const uint8_t lc = transposed ? dr : dc;
+                const uint8_t r = (corner_id >= 2U) ? static_cast<uint8_t>(18U - lr) : lr;
+                const uint8_t c = ((corner_id & 1U) != 0U) ? static_cast<uint8_t>(18U - lc) : lc;
+                return Coord{r, c};
+            };
+            NeutralSenteDamePlacement p;
+            p.enabled = true;
+            p.dame_coord = map_pt(2U, 0U);
+            p.footprint.set(*p.dame_coord);
+            for (uint8_t dr = 0; dr <= 1U; ++dr) {
+                for (uint8_t dc = 0; dc <= 5U; ++dc) {
+                    const Coord pt = map_pt(dr, dc);
+                    p.footprint.set(pt);
+                    if (!(dr == 0U && (dc == 2U || dc == 4U))) {
+                        p.black_stones.set(pt);
+                    }
+                }
+            }
+            p.footprint.set(map_pt(2U, 1U));
+            p.white_stones.set(map_pt(2U, 1U));
+            p.footprint.set(map_pt(3U, 2U));
+            p.white_stones.set(map_pt(3U, 2U));
+            for (uint8_t dr = 3U; dr <= 7U; ++dr) {
+                for (uint8_t dc = 0U; dc <= 1U; ++dc) {
+                    const Coord pt = map_pt(dr, dc);
+                    p.footprint.set(pt);
+                    if (!(dc == 0U && (dr == 4U || dr == 6U))) {
+                        p.white_stones.set(pt);
+                    }
+                }
+            }
+            p.guard_zone = OrthogonalNeighbors(p.footprint) & ~p.footprint;
+            p.black_reference_points = 12;
+            p.white_reference_points = 12;
+            p.komi_delta = 0.0;
+            p.black_occupy_delta_black = 1;
+            p.white_occupy_delta_black = -1;
+            out.push_back(std::move(p));
+        }
+    }
+    return out;
+}
+
+std::vector<NeutralSenteDamePlacement> GenerateCompactEdgeDamePlacements() {
+    // 25-cell 3x11 edge-flush symmetric neutral dame (12 vs 12 + 1 dame at (0, 5)).
+    // 4 edges x 9 anchors = 36 candidates.
+    auto map_edge_pt = [](uint8_t edge, uint8_t anchor, uint8_t dr, uint8_t dc) noexcept -> Coord {
+        switch (edge) {
+            case 0: // top edge
+                return Coord{dr, static_cast<uint8_t>(anchor + dc)};
+            case 1: // bottom edge
+                return Coord{static_cast<uint8_t>(18U - dr), static_cast<uint8_t>(anchor + dc)};
+            case 2: // left edge
+                return Coord{static_cast<uint8_t>(anchor + dc), dr};
+            case 3: // right edge
+            default:
+                return Coord{static_cast<uint8_t>(anchor + dc), static_cast<uint8_t>(18U - dr)};
+        }
+    };
+
+    std::vector<NeutralSenteDamePlacement> out;
+    out.reserve(36U);
+    for (uint8_t edge = 0; edge < 4U; ++edge) {
+        for (uint8_t anchor = 0; anchor + 11U <= kDefaultBoardSize; ++anchor) {
+            NeutralSenteDamePlacement p;
+            p.enabled = true;
+            p.dame_coord = map_edge_pt(edge, anchor, 0U, 5U);
+            p.footprint.set(*p.dame_coord);
+            for (uint8_t dr = 0; dr <= 1U; ++dr) {
+                for (uint8_t dc = 0; dc <= 4U; ++dc) {
+                    const Coord pt = map_edge_pt(edge, anchor, dr, dc);
+                    p.footprint.set(pt);
+                    if (!(dr == 0U && (dc == 1U || dc == 3U))) {
+                        p.black_stones.set(pt);
+                    }
+                }
+            }
+            p.footprint.set(map_edge_pt(edge, anchor, 1U, 5U));
+            p.black_stones.set(map_edge_pt(edge, anchor, 1U, 5U));
+            p.footprint.set(map_edge_pt(edge, anchor, 2U, 4U));
+            p.black_stones.set(map_edge_pt(edge, anchor, 2U, 4U));
+
+            for (uint8_t dr = 0; dr <= 1U; ++dr) {
+                for (uint8_t dc = 6U; dc <= 10U; ++dc) {
+                    const Coord pt = map_edge_pt(edge, anchor, dr, dc);
+                    p.footprint.set(pt);
+                    if (!(dr == 0U && (dc == 7U || dc == 9U))) {
+                        p.white_stones.set(pt);
+                    }
+                }
+            }
+            p.footprint.set(map_edge_pt(edge, anchor, 2U, 5U));
+            p.white_stones.set(map_edge_pt(edge, anchor, 2U, 5U));
+            p.footprint.set(map_edge_pt(edge, anchor, 2U, 6U));
+            p.white_stones.set(map_edge_pt(edge, anchor, 2U, 6U));
+
+            p.guard_zone = OrthogonalNeighbors(p.footprint) & ~p.footprint;
+            p.black_reference_points = 12;
+            p.white_reference_points = 12;
+            p.komi_delta = 0.0;
+            p.black_occupy_delta_black = 1;
+            p.white_occupy_delta_black = -1;
+            out.push_back(std::move(p));
+        }
+    }
+    return out;
+}
+
+std::vector<NeutralSenteDamePlacement> GenerateInterior6x5DamePlacements() {
+    // 29-cell (6x5 minus (5, 0)) edge-independent interior symmetric neutral dame
+    // (14 vs 14 + 1 dame at (2, 2)), plus 5x6 transposed orientation.
+    std::vector<NeutralSenteDamePlacement> out;
+    for (const bool transposed : {false, true}) {
+        const uint8_t h = transposed ? 5U : 6U;
+        const uint8_t w = transposed ? 6U : 5U;
+        for (uint8_t top = 0; top + h <= kDefaultBoardSize; ++top) {
+            for (uint8_t left = 0; left + w <= kDefaultBoardSize; ++left) {
+                auto mp = [&](uint8_t dr, uint8_t dc) noexcept -> Coord {
+                    return transposed
+                        ? Coord{static_cast<uint8_t>(top + dc), static_cast<uint8_t>(left + dr)}
+                        : Coord{static_cast<uint8_t>(top + dr), static_cast<uint8_t>(left + dc)};
+                };
+                NeutralSenteDamePlacement p;
+                p.enabled = true;
+                p.dame_coord = mp(2U, 2U);
+                for (uint8_t dr = 0; dr < 6U; ++dr) {
+                    for (uint8_t dc = 0; dc < 5U; ++dc) {
+                        if (dr == 5U && dc == 0U) {
+                            continue; // Keep non-dame cells at 28 (14 vs 14 exact tie)
+                        }
+                        const Coord pt = mp(dr, dc);
+                        p.footprint.set(pt);
+                        if (dr == 2U && dc == 2U) {
+                            continue;
+                        }
+                        if (dr <= 2U) {
+                            if (!(dr == 1U && (dc == 1U || dc == 3U))) {
+                                p.black_stones.set(pt);
+                            }
+                        } else {
+                            if (!(dr == 4U && (dc == 1U || dc == 3U))) {
+                                p.white_stones.set(pt);
+                            }
+                        }
+                    }
+                }
+                p.guard_zone = OrthogonalNeighbors(p.footprint) & ~p.footprint;
+                p.black_reference_points = 14;
+                p.white_reference_points = 14;
+                p.komi_delta = 0.0;
+                p.black_occupy_delta_black = 1;
+                p.white_occupy_delta_black = -1;
+                out.push_back(std::move(p));
+            }
+        }
+    }
+    return out;
+}
+
 std::pair<int32_t, int32_t> ScoreAreaInsideFootprint(
     const BoardState& board,
     const BitMask361& footprint) noexcept {
@@ -300,7 +467,17 @@ std::vector<RankedDameCandidate> CollectValidDameCandidates(
         });
     };
 
-    // Prefer compact 7x5 / 5x7 shapes first, then 3x11 / 11x3, then 9x4 / 4x9 edge placements.
+    // Collect compact 25-cell corner L, 25-cell 3x11 edge, and 29-cell 6x5/5x6 interior placements,
+    // plus standard 7x5 / 5x7, 3x11 / 11x3, and 9x4 / 4x9 edge placements.
+    for (NeutralSenteDamePlacement& cp : GenerateCornerLDamePlacements()) {
+        push_if_valid(std::move(cp));
+    }
+    for (NeutralSenteDamePlacement& ep_compact : GenerateCompactEdgeDamePlacements()) {
+        push_if_valid(std::move(ep_compact));
+    }
+    for (NeutralSenteDamePlacement& ip_compact : GenerateInterior6x5DamePlacements()) {
+        push_if_valid(std::move(ip_compact));
+    }
     const std::vector<DameShapeSpec> raw_shapes = BuildDameShapeSpecs();
     const std::array<std::size_t, 4> shape_order = {{2U, 3U, 0U, 1U}};
     for (const std::size_t s_idx : shape_order) {
@@ -366,17 +543,17 @@ std::vector<NeutralSenteDamePlacement> EnumerateNeutralSenteDameCandidates(
         CollectValidDameCandidates(base_board, forbidden_mask);
 
     std::stable_sort(ranked.begin(), ranked.end(), [](const RankedDameCandidate& a, const RankedDameCandidate& b) {
-        if (a.max_side != b.max_side) {
-            return a.max_side < b.max_side;
+        if (a.placement.footprint.count() != b.placement.footprint.count()) {
+            return a.placement.footprint.count() < b.placement.footprint.count();
         }
         if (a.edge_touches != b.edge_touches) {
             return a.edge_touches > b.edge_touches;
         }
+        if (a.max_side != b.max_side) {
+            return a.max_side < b.max_side;
+        }
         if (a.edge_mid_offset != b.edge_mid_offset) {
             return a.edge_mid_offset < b.edge_mid_offset;
-        }
-        if (a.placement.footprint.count() != b.placement.footprint.count()) {
-            return a.placement.footprint.count() < b.placement.footprint.count();
         }
         if (a.min_dist_to_forbidden != b.min_dist_to_forbidden) {
             return a.min_dist_to_forbidden > b.min_dist_to_forbidden;

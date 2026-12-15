@@ -17,6 +17,7 @@
 #include "common/board_history.hpp"
 #include "common/board_state.hpp"
 #include "common/sgf_codec.hpp"
+#include "framing/tsumego_framer.hpp"
 
 namespace tsumego::v1 {
 namespace {
@@ -319,6 +320,22 @@ namespace {
     return true;
 }
 
+enum class TemplateBoundaryKind : uint8_t {
+    kInterior = 0,
+    kEdgeTop  = 1,
+    kCornerTL = 2,
+};
+
+[[nodiscard]] TemplateBoundaryKind ClassifyTemplateBoundaryKind(std::string_view template_id) noexcept {
+    if (template_id.starts_with("corner_ko_")) {
+        return TemplateBoundaryKind::kCornerTL;
+    }
+    if (template_id.starts_with("edge_")) {
+        return TemplateBoundaryKind::kEdgeTop;
+    }
+    return TemplateBoundaryKind::kInterior;
+}
+
 [[nodiscard]] std::optional<KoThreatSlot> BuildCanonicalTemplateSlot(
     std::string_view template_id) {
     uint8_t d1 = 0U;
@@ -334,6 +351,14 @@ namespace {
     } else if (template_id.starts_with("edge_w7_") &&
                ParseTwoUnsignedDims(template_id.substr(8U), &d1, &d2)) {
         res = InstantiateEdgeKoThreatTemplate(Color::kBlack, 0U, 0U, d1, d2, 4U);
+    } else if (template_id.starts_with("edge_compact_") &&
+               ParseTwoUnsignedDims(template_id.substr(13U), &d1, &d2, &transposed) &&
+               !transposed) {
+        res = InstantiateEdgeKoThreatTemplate(Color::kBlack, 0U, 0U, d1, d2, 5U);
+    } else if (template_id.starts_with("corner_ko_") &&
+               ParseTwoUnsignedDims(template_id.substr(10U), &d1, &d2, &transposed) &&
+               !transposed) {
+        res = InstantiateCornerKoThreatTemplate(Color::kBlack, 0U, d1, d2, false);
     } else if (template_id.starts_with("edge_courtyard_e")) {
         const std::size_t m_pos = template_id.find("_m");
         const std::size_t dims_pos =
@@ -772,6 +797,39 @@ std::optional<KoThreatSlot> ReconstructKoThreatSlot(const KoThreatTemplatePlacem
     });
     const uint8_t height = static_cast<uint8_t>(max_r + 1U);
     const uint8_t width = static_cast<uint8_t>(max_c + 1U);
+
+    // Compact corner and edge templates omit walls along natural board edges; reject placements
+    // whose mapped open sides leave the natural board perimeter.
+    const TemplateBoundaryKind boundary_kind = ClassifyTemplateBoundaryKind(placement.template_id);
+    if (boundary_kind == TemplateBoundaryKind::kCornerTL) {
+        const auto c00 = MapCanonicalCoordD4(
+            Coord{0U, 0U}, height, width, placement.orientation, placement.anchor);
+        if (!c00.has_value() ||
+            (c00->row != 0U && c00->row != kDefaultBoardSize - 1U) ||
+            (c00->col != 0U && c00->col != kDefaultBoardSize - 1U)) {
+            return std::nullopt;
+        }
+    } else if (boundary_kind == TemplateBoundaryKind::kEdgeTop) {
+        const auto e0 = MapCanonicalCoordD4(
+            Coord{0U, 0U}, height, width, placement.orientation, placement.anchor);
+        const auto e1 = MapCanonicalCoordD4(
+            Coord{0U, static_cast<uint8_t>(width - 1U)},
+            height, width, placement.orientation, placement.anchor);
+        if (!e0.has_value() || !e1.has_value()) {
+            return std::nullopt;
+        }
+        if (e0->row == e1->row) {
+            if (e0->row != 0U && e0->row != kDefaultBoardSize - 1U) {
+                return std::nullopt;
+            }
+        } else if (e0->col == e1->col) {
+            if (e0->col != 0U && e0->col != kDefaultBoardSize - 1U) {
+                return std::nullopt;
+            }
+        } else {
+            return std::nullopt;
+        }
+    }
 
     KoThreatSlot out;
     out.template_id = placement.template_id;
@@ -1914,7 +1972,9 @@ Expected<std::string, ErrorDetail> SerializeTrajectoryRecordJson(const Trajector
             }
             ref_state = {
                 {"template_set_version",
-                 meta->template_set_version.empty() ? std::string("v1-mvp") : meta->template_set_version},
+                 meta->template_set_version.empty()
+                     ? std::string(kDefaultKoThreatTemplateSetVersion)
+                     : meta->template_set_version},
                 {"sente_dame_point", dame_s},
                 {"instances", std::move(inst_arr)},
             };

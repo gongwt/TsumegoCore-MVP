@@ -980,6 +980,23 @@ TEST(RankerS1S9Test, KoThreatPlacementInferenceAndDigestTamperRejection) {
         cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 3U, 2U, 5U, 9U, 1U), 7U});
         cases.push_back({InstantiateInteriorKoThreatTemplate(owner, 3U, 4U, 10U, 5U, false), 0U});
         cases.push_back({InstantiateInteriorKoThreatTemplate(owner, 3U, 4U, 10U, 5U, true), 5U});
+        // A2.1 compact edge (mode 5) across 4 edge orientations and compact corner templates across all D4 0..7
+        for (const auto [depth, width] : std::array<std::pair<uint8_t, uint8_t>, 2>{{{5U, 7U}, {6U, 7U}}}) {
+            cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 0U, 2U, depth, width, 5U), 0U});
+            cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 1U, 2U, depth, width, 5U), 6U});
+            cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 2U, 2U, depth, width, 5U), 5U});
+            cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 3U, 2U, depth, width, 5U), 1U});
+        }
+        for (const auto [h, w] : std::array<std::pair<uint8_t, uint8_t>, 4>{{{4U, 13U}, {5U, 10U}, {6U, 8U}, {7U, 7U}}}) {
+            for (uint8_t cid = 0; cid < 4U; ++cid) {
+                for (const bool transposed : {false, true}) {
+                    cases.push_back({
+                        InstantiateCornerKoThreatTemplate(owner, cid, h, w, transposed),
+                        std::nullopt,
+                    });
+                }
+            }
+        }
     }
 
     for (const Case& c : cases) {
@@ -1003,6 +1020,55 @@ TEST(RankerS1S9Test, KoThreatPlacementInferenceAndDigestTamperRejection) {
             SanitizeMask(recon->initial_black_stones), SanitizeMask(slot.initial_black_stones));
         EXPECT_EQ(
             SanitizeMask(recon->initial_white_stones), SanitizeMask(slot.initial_white_stones));
+    }
+
+    // 1b) P2 boundary validation: detached/misoriented corner and edge templates must be rejected by
+    //     BOTH ReconstructKoThreatSlot and InferKoThreatSlotPlacement, while valid slides/interior pass.
+    {
+        EXPECT_FALSE(ReconstructKoThreatSlot({"corner_ko_6x8", Pt(1U, 1U), 0U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"corner_ko_6x8", Pt(0U, 1U), 0U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"corner_ko_6x8", Pt(0U, 10U), 4U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"corner_ko_6x8", Pt(12U, 11U), 2U, true}).has_value());
+
+        EXPECT_FALSE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(1U, 1U), 0U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(3U, 1U), 5U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(13U, 0U), 0U, false}).has_value());
+        EXPECT_FALSE(ReconstructKoThreatSlot({"edge_shallow_4x9", Pt(1U, 1U), 0U, false}).has_value());
+
+        auto shift_slot_one = [](const KoThreatSlot& src) {
+            KoThreatSlot out = src;
+            out.trigger_move = Coord{static_cast<uint8_t>(src.trigger_move.row + 1U),
+                                     static_cast<uint8_t>(src.trigger_move.col + 1U)};
+            out.response_move = Coord{static_cast<uint8_t>(src.response_move.row + 1U),
+                                      static_cast<uint8_t>(src.response_move.col + 1U)};
+            out.ignore_cashin_move = Coord{static_cast<uint8_t>(src.ignore_cashin_move.row + 1U),
+                                           static_cast<uint8_t>(src.ignore_cashin_move.col + 1U)};
+            auto shift_mask = [](const BitMask361& m) {
+                BitMask361 res;
+                ForEachPoint(SanitizeMask(m), [&](uint16_t idx) {
+                    const Coord c = MoveOrPass{idx}.to_coord();
+                    res.set(Coord{static_cast<uint8_t>(c.row + 1U), static_cast<uint8_t>(c.col + 1U)});
+                });
+                return res;
+            };
+            out.footprint = shift_mask(src.footprint);
+            out.guard_zone = OrthogonalNeighbors(out.footprint) & ~out.footprint;
+            out.initial_black_stones = shift_mask(src.initial_black_stones);
+            out.initial_white_stones = shift_mask(src.initial_white_stones);
+            return out;
+        };
+        const auto valid_corner = InstantiateCornerKoThreatTemplate(Color::kBlack, 0U, 6U, 8U, false);
+        const auto valid_edge = InstantiateEdgeKoThreatTemplate(Color::kWhite, 0U, 0U, 5U, 7U, 5U);
+        ASSERT_TRUE(valid_corner.has_value());
+        ASSERT_TRUE(valid_edge.has_value());
+        EXPECT_FALSE(InferKoThreatSlotPlacement(shift_slot_one(*valid_corner)).has_value());
+        EXPECT_FALSE(InferKoThreatSlotPlacement(shift_slot_one(*valid_edge)).has_value());
+
+        // Positive controls: valid along-edge translations and edge-free interior template.
+        EXPECT_TRUE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(0U, 5U), 0U, true}).has_value());
+        EXPECT_TRUE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(3U, 0U), 5U, false}).has_value());
+        EXPECT_TRUE(ReconstructKoThreatSlot({"edge_compact_5x7", Pt(13U, 4U), 6U, true}).has_value());
+        EXPECT_TRUE(ReconstructKoThreatSlot({"interior_courtyard_10x5", Pt(3U, 4U), 0U, false}).has_value());
     }
 
     // 2) Digest sensitivity & query_id binding verification reject tampered history_path or max_visits_requested.
@@ -1244,6 +1310,41 @@ TEST(RankerS1S9Test, KoThreatPlacementInferenceAndDigestTamperRejection) {
                         .query_exports = {qm_b},
                     })
                         .has_value());
+
+        // Template set version defaults to v2-compact across framing & trajectory export while
+        // preserving explicit historical version labels.
+        EXPECT_EQ(FramingConfig{}.ko_threat_template_set_version, "v2-compact");
+        QueryExportMetadata qm_default_ver = qm_b;
+        qm_default_ver.has_reference_state = true;
+        qm_default_ver.sente_dame_coord = Pt(10U, 10U);
+        qm_default_ver.template_set_version.clear();
+        const auto json_default_ver = SerializeTrajectoryRecordJson(TrajectoryExportInput{
+            .problem = &bound_p,
+            .report = &bound_rep,
+            .problem_id = "tpl-ver-default",
+            .manifest_sha256 = std::string(64U, 'a'),
+            .query_exports = {qm_default_ver},
+        });
+        ASSERT_TRUE(json_default_ver.has_value()) << json_default_ver.error().reason;
+        EXPECT_EQ(
+            nlohmann::json::parse(*json_default_ver).at("query_diagnostics")[0]
+                .at("reference_state").at("template_set_version").get<std::string>(),
+            "v2-compact");
+
+        QueryExportMetadata qm_hist_ver = qm_default_ver;
+        qm_hist_ver.template_set_version = "v1-mvp";
+        const auto json_hist_ver = SerializeTrajectoryRecordJson(TrajectoryExportInput{
+            .problem = &bound_p,
+            .report = &bound_rep,
+            .problem_id = "tpl-ver-hist",
+            .manifest_sha256 = std::string(64U, 'a'),
+            .query_exports = {qm_hist_ver},
+        });
+        ASSERT_TRUE(json_hist_ver.has_value()) << json_hist_ver.error().reason;
+        EXPECT_EQ(
+            nlohmann::json::parse(*json_hist_ver).at("query_diagnostics")[0]
+                .at("reference_state").at("template_set_version").get<std::string>(),
+            "v1-mvp");
     }
 }
 

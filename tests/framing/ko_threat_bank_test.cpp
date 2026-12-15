@@ -1024,4 +1024,279 @@ TEST(KoThreatBankTest, PartialCaptureOnePlyBensonCounterexampleRejectedAsNotSett
     }
 }
 
+TEST(KoThreatBankTest, CompactCornerAndEdgeTemplatesPassFourStepVerificationAndColorSwap) {
+    BoardState dummy_orig;
+    dummy_orig.black_stones.set(Coord{9, 9});
+    SyncPositionHash(dummy_orig);
+    BitMask361 dummy_roi;
+    dummy_roi.set(Coord{9, 9});
+
+    auto verify_slot = [&](const KoThreatSlot& slot) {
+        KoThreatProbeBank bank;
+        bank.variant = ProbeVariant::kLenient;
+        bank.defender_color = slot.owner;
+        bank.roi_area = 1U;
+        bank.ko_swing_alpha = 2.0;
+        bank.black_threat_count = (slot.owner == Color::kBlack) ? 1U : 0U;
+        bank.white_threat_count = (slot.owner == Color::kWhite) ? 1U : 0U;
+        bank.board_with_bank = dummy_orig;
+        bank.board_with_bank.black_stones =
+            bank.board_with_bank.black_stones | slot.initial_black_stones;
+        bank.board_with_bank.white_stones =
+            bank.board_with_bank.white_stones | slot.initial_white_stones;
+        SyncPositionHash(bank.board_with_bank);
+        bank.slots = {slot};
+        bank.occupied_points = slot.footprint;
+        bank.allow_moves_black = dummy_roi;
+        bank.allow_moves_white = dummy_roi;
+        if (slot.owner == Color::kBlack) {
+            bank.allow_moves_black.set(slot.trigger_move);
+            bank.allow_moves_black.set(slot.ignore_cashin_move);
+            bank.allow_moves_white.set(slot.response_move);
+        } else {
+            bank.allow_moves_white.set(slot.trigger_move);
+            bank.allow_moves_white.set(slot.ignore_cashin_move);
+            bank.allow_moves_black.set(slot.response_move);
+        }
+        bank.total_reference_black_points = slot.reference_black_points();
+        bank.total_reference_white_points = slot.reference_white_points();
+
+        const auto res = VerifyKoThreatProbeBank(
+            bank, dummy_orig, dummy_roi, bank.black_threat_count, bank.white_threat_count);
+        ASSERT_TRUE(res.has_value()) << slot.template_id << ": " << res.error().message;
+        ASSERT_EQ(res->size(), 1U);
+        EXPECT_TRUE((*res)[0].passed);
+        EXPECT_EQ((*res)[0].actual_threat_swing, slot.declared_swing);
+    };
+
+    const std::array<std::pair<uint8_t, uint8_t>, 8> corner_sizes = {{
+        {4U, 11U}, {4U, 13U}, {5U, 9U}, {5U, 10U},
+        {6U, 7U},  {6U, 8U},  {7U, 7U}, {8U, 8U},
+    }};
+    for (const auto [h, w] : corner_sizes) {
+        for (const Color owner : {Color::kBlack, Color::kWhite}) {
+            for (uint8_t corner_id = 0; corner_id < 4U; ++corner_id) {
+                for (const bool transposed : {false, true}) {
+                    const auto slot = InstantiateCornerKoThreatTemplate(
+                        owner, corner_id, h, w, transposed);
+                    ASSERT_TRUE(slot.has_value()) << slot.error().message;
+                    verify_slot(*slot);
+                }
+            }
+        }
+    }
+
+    const std::array<std::pair<uint8_t, uint8_t>, 3> edge_compact_sizes = {{
+        {5U, 7U}, {5U, 8U}, {6U, 7U},
+    }};
+    for (const auto [depth, width] : edge_compact_sizes) {
+        for (const Color owner : {Color::kBlack, Color::kWhite}) {
+            for (uint8_t edge = 0; edge < 4U; ++edge) {
+                const auto slot = InstantiateEdgeKoThreatTemplate(
+                    owner, edge, 4U, depth, width, 5U);
+                ASSERT_TRUE(slot.has_value()) << slot.error().message;
+                verify_slot(*slot);
+            }
+        }
+    }
+
+    // Invalid dimensions cleanly rejected
+    EXPECT_FALSE(InstantiateCornerKoThreatTemplate(Color::kBlack, 4U, 6U, 7U, false).has_value());
+    EXPECT_FALSE(InstantiateCornerKoThreatTemplate(Color::kBlack, 0U, 4U, 10U, false).has_value());
+    EXPECT_FALSE(InstantiateEdgeKoThreatTemplate(Color::kBlack, 0U, 0U, 4U, 7U, 5U).has_value());
+}
+
+TEST(KoThreatBankTest, CompactSenteDamesAndNoWallMidEdge128CapRegressionPass) {
+    // 1. Verify compact 25-cell corner L (8), 25-cell 3x11 edge (36), and 29-cell 6x5/5x6 interior dames.
+    const BoardState empty_board;
+    const std::vector<NeutralSenteDamePlacement> all_dames =
+        EnumerateNeutralSenteDameCandidates(empty_board, BitMask361{}, 2048U);
+    EXPECT_GT(all_dames.size(), 128U);
+
+    std::size_t count_25 = 0U;
+    std::size_t count_29 = 0U;
+    for (std::size_t i = 0; i < all_dames.size(); ++i) {
+        const NeutralSenteDamePlacement& d = all_dames[i];
+        const std::size_t fp_cnt = d.footprint.count();
+        if (fp_cnt == 25U) {
+            ++count_25;
+        } else if (fp_cnt == 29U) {
+            ++count_29;
+        }
+        // Exhaustively verify all compact 25-cell dames (44) and a deterministic sample of 29-cell dames.
+        if (fp_cnt == 25U || (fp_cnt == 29U && (i % 19U == 0U))) {
+            BoardState b;
+            b.black_stones = d.black_stones;
+            b.white_stones = d.white_stones;
+            SyncPositionHash(b);
+            BitMask361 ab;
+            BitMask361 aw;
+            ApplyNeutralSenteDameToAllowMoves(d, ab, aw);
+            const auto ok = VerifyNeutralSenteDame(b, d, ab, aw);
+            ASSERT_TRUE(ok.has_value()) << "dame footprint=" << fp_cnt << " idx=" << i;
+        }
+    }
+    EXPECT_EQ(count_25, 44U);
+    EXPECT_GT(count_29, 0U);
+
+    // 2. Regression for the reviewer's 128-candidate truncation miss:
+    //    No-wall mid_edge_ja (AB[ja]AW[ha][hb][ib][jb][kb][ka], ROI 3x5 = 15) must enumerate > 128
+    //    candidates and pack all three variants (kStrict, kLenient, kEqual) while strictly preserving
+    //    OrthogonalNeighbors(roi_mask) isolation.
+    const BoardState ja_board = BoardFromSgfSetup(
+        "(;FF[4]GM[1]SZ[19]PL[B]AB[ja]AW[ha][hb][ib][jb][kb][ka])");
+    const BitMask361 ja_roi = BoxMask(0U, 7U, 2U, 11U);
+    ASSERT_EQ(ja_roi.count(), 15U);
+
+    const std::vector<NeutralSenteDamePlacement> ja_dames =
+        EnumerateNeutralSenteDameCandidates(ja_board, ja_roi, 2048U);
+    EXPECT_GT(ja_dames.size(), 128U);
+
+    KoThreatInjectionRequest req;
+    req.base_board = ja_board;
+    req.roi_mask = ja_roi;
+    req.forbidden_mask = ja_roi;
+    req.defender_color = Color::kBlack;
+    req.ko_swing_alpha = 2.0;
+    req.enable_neutral_sente_dame = true;
+
+    const auto probes = BuildThreeStateKoProbes(req);
+    ASSERT_TRUE(probes.has_value()) << probes.error().message;
+    const BitMask361 roi_halo = OrthogonalNeighbors(ja_roi) & ~ja_roi;
+    for (const KoThreatProbeBank& bank : *probes) {
+        EXPECT_TRUE(bank.sente_dame.enabled);
+        for (const KoThreatSlot& s : bank.slots) {
+            EXPECT_TRUE((s.footprint & roi_halo).empty());
+        }
+        for (const KoThreatVerificationRecord& rec : bank.verification_records) {
+            EXPECT_TRUE(rec.passed);
+            EXPECT_GT(static_cast<double>(rec.actual_threat_swing), 2.0 * static_cast<double>(ja_roi.count()));
+        }
+    }
+}
+
+TEST(KoThreatBankTest, SameOwnerSharedExteriorLibertyRejectedAndSeparatedOrOppositeOwnerPasses) {
+    const BitMask361 roi = BoxMask(15U, 15U, 18U, 18U);
+    BoardState orig;
+    orig.black_stones.set(Coord{16U, 16U});
+    SyncPositionHash(orig);
+
+    // Two Black edge_compact_5x7 (total 6x9) slots placed along top edge separated by 1 empty col (c=9):
+    // Slot 1 occupies r=0..5, c=0..8; Slot 2 occupies r=0..5, c=10..18.
+    // Their footprints are disjoint, guard_zone(s1) & stones(s2) is empty, yet Black border stones at
+    // (0..5, 8) and (0..5, 10) share empty exterior liberties (0..5, 9).
+    const auto s1 = InstantiateEdgeKoThreatTemplate(Color::kBlack, 0U, 0U, 5U, 7U, 5U);
+    const auto s2 = InstantiateEdgeKoThreatTemplate(Color::kBlack, 0U, 10U, 5U, 7U, 5U);
+    const auto s2_opp = InstantiateEdgeKoThreatTemplate(Color::kWhite, 0U, 10U, 5U, 7U, 5U);
+    ASSERT_TRUE(s1.has_value());
+    ASSERT_TRUE(s2.has_value());
+    ASSERT_TRUE(s2_opp.has_value());
+    ASSERT_TRUE((s1->footprint & s2->footprint).empty());
+
+    auto make_two_slot_bank = [&](const KoThreatSlot& a, const KoThreatSlot& b) {
+        KoThreatProbeBank bank;
+        bank.variant = ProbeVariant::kEqual;
+        bank.defender_color = Color::kBlack;
+        bank.roi_area = roi.count();
+        bank.ko_swing_alpha = 2.0;
+        bank.black_threat_count =
+            static_cast<uint32_t>(a.owner == Color::kBlack) +
+            static_cast<uint32_t>(b.owner == Color::kBlack);
+        bank.white_threat_count =
+            static_cast<uint32_t>(a.owner == Color::kWhite) +
+            static_cast<uint32_t>(b.owner == Color::kWhite);
+        bank.board_with_bank = orig;
+        bank.board_with_bank.black_stones =
+            orig.black_stones | a.initial_black_stones | b.initial_black_stones;
+        bank.board_with_bank.white_stones =
+            orig.white_stones | a.initial_white_stones | b.initial_white_stones;
+        SyncPositionHash(bank.board_with_bank);
+        bank.occupied_points = a.footprint | b.footprint;
+        bank.allow_moves_black = roi;
+        bank.allow_moves_white = roi;
+        for (const KoThreatSlot& s : {a, b}) {
+            if (s.owner == Color::kBlack) {
+                bank.allow_moves_black.set(s.trigger_move);
+                bank.allow_moves_black.set(s.ignore_cashin_move);
+                bank.allow_moves_white.set(s.response_move);
+            } else {
+                bank.allow_moves_white.set(s.trigger_move);
+                bank.allow_moves_white.set(s.ignore_cashin_move);
+                bank.allow_moves_black.set(s.response_move);
+            }
+        }
+        bank.slots = {a, b};
+        bank.total_reference_black_points = a.reference_black_points() + b.reference_black_points();
+        bank.total_reference_white_points = a.reference_white_points() + b.reference_white_points();
+        return bank;
+    };
+
+    // 1. Counterexample: same-owner 1-empty-col gap -> rejected with kMutualInterference at shared col 9.
+    {
+        const KoThreatProbeBank bad_bank = make_two_slot_bank(*s1, *s2);
+        const auto err = VerifyKoThreatProbeBank(bad_bank, orig, roi, 2U, 0U);
+        ASSERT_FALSE(err.has_value());
+        EXPECT_EQ(err.error().framing_error, FramingError::kKoBankInfeasible);
+        EXPECT_EQ(err.error().reason, ThreatUnscorableReason::kMutualInterference);
+        ASSERT_TRUE(err.error().offending_coord.has_value());
+        EXPECT_EQ(err.error().offending_coord->col, 9U);
+    }
+
+    // 2. Positive control A: same-owner separated by >= 2 empty lines (shift s2 to corner_3 along bottom/right or col>=10 row>=7) -> passes!
+    {
+        const auto s2_sep = InstantiateEdgeKoThreatTemplate(Color::kBlack, 3U, 0U, 5U, 7U, 5U);
+        ASSERT_TRUE(s2_sep.has_value());
+        const KoThreatProbeBank good_same = make_two_slot_bank(*s1, *s2_sep);
+        const auto ok = VerifyKoThreatProbeBank(good_same, orig, roi, 2U, 0U);
+        ASSERT_TRUE(ok.has_value()) << ok.error().message;
+    }
+
+    // 3. Positive control B: opposite-owner 1-empty-col gap -> allowed and passes!
+    {
+        const KoThreatProbeBank good_opp = make_two_slot_bank(*s1, *s2_opp);
+        const auto ok = VerifyKoThreatProbeBank(good_opp, orig, roi, 1U, 1U);
+        ASSERT_TRUE(ok.has_value()) << ok.error().message;
+    }
+
+    // 4. Full BuildThreeStateKoProbes on tight 5x5 interior box guarantees 0 same-owner shared real liberties on S/L/E.
+    {
+        const BoardState dd_board = BoardFromSgfSetup(
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[dd]AW[bb][cb][db][eb][fb][bf][cf][df][ef][ff][bc][bd][be][fc][fd][fe])");
+        const BitMask361 dd_roi = BoxMask(1U, 1U, 5U, 5U);
+        KoThreatInjectionRequest dd_req;
+        dd_req.base_board = dd_board;
+        dd_req.roi_mask = dd_roi;
+        dd_req.forbidden_mask = dd_roi;
+        dd_req.defender_color = Color::kBlack;
+        dd_req.ko_swing_alpha = 2.0;
+        dd_req.enable_neutral_sente_dame = true;
+        const auto probes = BuildThreeStateKoProbes(dd_req);
+        ASSERT_TRUE(probes.has_value()) << probes.error().message;
+        for (const KoThreatProbeBank& bank : *probes) {
+            const BitMask361 bank_b = SanitizeMask(bank.board_with_bank.black_stones);
+            const BitMask361 bank_w = SanitizeMask(bank.board_with_bank.white_stones);
+            const BitMask361 empty = kAllBoardPointsMask & ~(bank_b | bank_w);
+            std::vector<BitMask361> slot_libs(bank.slots.size());
+            for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+                const BitMask361 fp = SanitizeMask(bank.slots[i].footprint);
+                BitMask361 rem = (bank_b | bank_w) & fp;
+                while (!rem.empty()) {
+                    const uint16_t pt = FirstPointIndex(rem);
+                    const BitMask361& stones = bank_b.test(pt) ? bank_b : bank_w;
+                    const BitMask361 ch = FloodFillComponent(SinglePointMask(pt), stones);
+                    slot_libs[i] = slot_libs[i] | (OrthogonalNeighbors(ch) & empty);
+                    rem = rem & ~ch;
+                }
+            }
+            for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+                for (std::size_t j = i + 1U; j < bank.slots.size(); ++j) {
+                    if (bank.slots[i].owner == bank.slots[j].owner) {
+                        EXPECT_TRUE((slot_libs[i] & slot_libs[j]).empty());
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace

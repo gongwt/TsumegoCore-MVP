@@ -701,13 +701,41 @@ KoThreatVerificationRecord EvaluateSingleSlotFourStep(
     return rec;
 }
 
-std::vector<KoThreatSlot> GenerateSlotCandidates(
+int ComputeEdgeTouchScore(const BitMask361& fp) noexcept {
+    int r_min = 19;
+    int r_max = -1;
+    int c_min = 19;
+    int c_max = -1;
+    ForEachPoint(fp, [&](uint16_t idx) {
+        const int r = static_cast<int>(idx / kDefaultBoardSize);
+        const int c = static_cast<int>(idx % kDefaultBoardSize);
+        r_min = std::min(r_min, r);
+        r_max = std::max(r_max, r);
+        c_min = std::min(c_min, c);
+        c_max = std::max(c_max, c);
+    });
+    int score = 0;
+    if (r_min == 0 || r_max == 18) {
+        ++score;
+    }
+    if (c_min == 0 || c_max == 18) {
+        ++score;
+    }
+    return score;
+}
+
+Coord CornerMapCoord(uint8_t corner_id, uint8_t dr, uint8_t dc) noexcept {
+    const uint8_t r = (corner_id >= 2U) ? static_cast<uint8_t>(18U - dr) : dr;
+    const uint8_t c = ((corner_id & 1U) != 0U) ? static_cast<uint8_t>(18U - dc) : dc;
+    return Coord{r, c};
+}
+
+void AppendStandardSlotCandidates(
     Color owner,
     const BitMask361& forbidden_for_footprint,
     const BitMask361& existing_stones,
-    double required_swing_lower_bound) {
-    std::vector<KoThreatSlot> out;
-
+    double required_swing_lower_bound,
+    std::vector<KoThreatSlot>& out) {
     auto try_push_slot = [&](Expected<KoThreatSlot, KoThreatBankError> maybe_slot) {
         if (!maybe_slot) {
             return;
@@ -726,7 +754,7 @@ std::vector<KoThreatSlot> GenerateSlotCandidates(
         out.push_back(std::move(s));
     };
 
-    // 1. Compact edge templates across all 4 edges (5x11 shallow, 7x9/9x7 compact, 6x11 courtyard, ...)
+    // 1. Standard edge templates across all 4 edges (5x11 shallow, 7x9/9x7 compact, 6x11 courtyard, ...)
     const std::array<std::tuple<uint8_t, uint8_t, uint8_t>, 14> edge_dims = {{
         {4, 9, 2},   // 5x11 (55 cells, swing=56)
         {6, 7, 3},   // 7x9  (63 cells, width=9, swing=56)
@@ -787,36 +815,79 @@ std::vector<KoThreatSlot> GenerateSlotCandidates(
             }
         }
     }
+}
 
-    auto edge_touch_score = [](const BitMask361& fp) noexcept -> int {
-        int r_min = 19;
-        int r_max = -1;
-        int c_min = 19;
-        int c_max = -1;
-        ForEachPoint(fp, [&](uint16_t idx) {
-            const int r = static_cast<int>(idx / kDefaultBoardSize);
-            const int c = static_cast<int>(idx % kDefaultBoardSize);
-            r_min = std::min(r_min, r);
-            r_max = std::max(r_max, r);
-            c_min = std::min(c_min, c);
-            c_max = std::max(c_max, c);
-        });
-        int score = 0;
-        if (r_min == 0 || r_max == 18) {
-            ++score;
+void AppendCompactSlotCandidates(
+    Color owner,
+    const BitMask361& forbidden_for_footprint,
+    const BitMask361& existing_stones,
+    double required_swing_lower_bound,
+    std::vector<KoThreatSlot>& out) {
+    auto try_push_slot = [&](Expected<KoThreatSlot, KoThreatBankError> maybe_slot) {
+        if (!maybe_slot) {
+            return;
         }
-        if (c_min == 0 || c_max == 18) {
-            ++score;
+        KoThreatSlot& s = *maybe_slot;
+        if (!std::isfinite(required_swing_lower_bound) ||
+            !(static_cast<double>(s.declared_swing) > required_swing_lower_bound)) {
+            return;
         }
-        return score;
+        if (!(s.footprint & forbidden_for_footprint).empty()) {
+            return;
+        }
+        if (!(s.guard_zone & existing_stones).empty()) {
+            return;
+        }
+        out.push_back(std::move(s));
     };
 
-    std::stable_sort(out.begin(), out.end(), [&](const KoThreatSlot& a, const KoThreatSlot& b) {
+    // Compact corner-anchored templates (42..72 cells, swings 44..112)
+    constexpr std::array<std::pair<uint8_t, uint8_t>, 21> corner_dims = {{
+        {4, 11}, {4, 12}, {4, 13}, {4, 14}, {4, 15}, {4, 16}, {4, 17},
+        {6, 7},  {5, 9},  {6, 8},  {7, 7},  {5, 10}, {6, 9},  {5, 11},
+        {7, 8},  {6, 10}, {5, 12}, {7, 9},  {8, 8},  {7, 10}, {8, 9},
+    }};
+    for (const auto& [total_h, total_w] : corner_dims) {
+        const int32_t resp_pts =
+            static_cast<int32_t>(total_h - 1U) * static_cast<int32_t>(total_w - 1U) - 8;
+        if (!std::isfinite(required_swing_lower_bound) ||
+            !(static_cast<double>(2 * resp_pts) > required_swing_lower_bound)) {
+            continue;
+        }
+        for (uint8_t corner_id = 0; corner_id < 4U; ++corner_id) {
+            for (const bool transposed : {false, true}) {
+                try_push_slot(InstantiateCornerKoThreatTemplate(
+                    owner, corner_id, total_h, total_w, transposed));
+            }
+        }
+    }
+
+    // Compact edge mode 5 templates (54..80 cells, swings 54..96)
+    constexpr std::array<std::pair<uint8_t, uint8_t>, 8> compact_edge_dims = {{
+        {5, 7}, {5, 8}, {6, 7}, {5, 9}, {6, 8}, {7, 7}, {6, 9}, {7, 8},
+    }};
+    for (const auto& [depth, width] : compact_edge_dims) {
+        const int32_t resp_pts = static_cast<int32_t>(depth) * static_cast<int32_t>(width) - 8;
+        if (!std::isfinite(required_swing_lower_bound) ||
+            !(static_cast<double>(2 * resp_pts) > required_swing_lower_bound)) {
+            continue;
+        }
+        for (uint8_t edge = 0; edge < 4U; ++edge) {
+            for (uint8_t anchor = 0; anchor + width + 2U <= kDefaultBoardSize; ++anchor) {
+                try_push_slot(InstantiateEdgeKoThreatTemplate(
+                    owner, edge, anchor, depth, width, 5U));
+            }
+        }
+    }
+}
+
+void SortSlotCandidates(std::vector<KoThreatSlot>& out) {
+    std::stable_sort(out.begin(), out.end(), [](const KoThreatSlot& a, const KoThreatSlot& b) {
         if (a.footprint.count() != b.footprint.count()) {
             return a.footprint.count() < b.footprint.count();
         }
-        const int sa = edge_touch_score(a.footprint);
-        const int sb = edge_touch_score(b.footprint);
+        const int sa = ComputeEdgeTouchScore(a.footprint);
+        const int sb = ComputeEdgeTouchScore(b.footprint);
         if (sa != sb) {
             return sa > sb; // Corners (2) > edges (1) > interior (0)
         }
@@ -826,6 +897,367 @@ std::vector<KoThreatSlot> GenerateSlotCandidates(
         return MoveOrPass::from_coord(a.trigger_move).index <
                MoveOrPass::from_coord(b.trigger_move).index;
     });
+}
+
+std::vector<KoThreatSlot> GenerateSlotCandidates(
+    Color owner,
+    const BitMask361& forbidden_for_footprint,
+    const BitMask361& existing_stones,
+    double required_swing_lower_bound) {
+    std::vector<KoThreatSlot> out;
+    AppendStandardSlotCandidates(
+        owner, forbidden_for_footprint, existing_stones, required_swing_lower_bound, out);
+    SortSlotCandidates(out);
+    return out;
+}
+
+struct FastGeoSlot {
+    KoThreatSlot slot;
+    BitMask361 stones;
+    BitMask361 halo_stones;
+    BitMask361 ext_libs;
+};
+
+struct FastDame {
+    NeutralSenteDamePlacement dame;
+    BitMask361 stones;
+    BitMask361 fp_or_stones;
+};
+
+bool SlotsCompatible(const FastGeoSlot& a, const FastGeoSlot& b) noexcept {
+    if (!(a.slot.footprint & b.slot.footprint).empty()) {
+        return false;
+    }
+    if (!(a.slot.guard_zone & b.stones).empty() || !(b.slot.guard_zone & a.stones).empty()) {
+        return false;
+    }
+    if (!(a.halo_stones & b.slot.footprint).empty() || !(b.halo_stones & a.slot.footprint).empty()) {
+        return false;
+    }
+    return true;
+}
+
+bool SameSideSlotsIsolated(const FastGeoSlot& a, const FastGeoSlot& b) noexcept {
+    return (a.ext_libs & b.ext_libs).empty();
+}
+
+bool FindValidColorPartition(
+    const std::vector<FastGeoSlot>& pool,
+    const std::vector<std::size_t>& chosen_idx,
+    uint32_t first_count,
+    uint32_t second_count,
+    std::vector<std::size_t>& out_first,
+    std::vector<std::size_t>& out_second) {
+    const std::size_t n = chosen_idx.size();
+    if (n != static_cast<std::size_t>(first_count + second_count)) {
+        return false;
+    }
+    out_first.clear();
+    out_second.clear();
+    if (first_count == 0U || second_count == 0U) {
+        for (std::size_t p = 0; p < n; ++p) {
+            for (std::size_t q = p + 1U; q < n; ++q) {
+                if (!SameSideSlotsIsolated(pool[chosen_idx[p]], pool[chosen_idx[q]])) {
+                    return false;
+                }
+            }
+        }
+        if (first_count > 0U) {
+            out_first = chosen_idx;
+        } else {
+            out_second = chosen_idx;
+        }
+        return true;
+    }
+
+    const uint32_t total_masks = 1U << n;
+    for (uint32_t mask = 0U; mask < total_masks; ++mask) {
+        if (first_count == second_count && (mask & 1U) == 0U) {
+            continue;
+        }
+        uint32_t ones = 0U;
+        for (std::size_t p = 0; p < n; ++p) {
+            if ((mask & (1U << p)) != 0U) {
+                ++ones;
+            }
+        }
+        if (ones != first_count) {
+            continue;
+        }
+        bool ok = true;
+        for (std::size_t p = 0; p < n && ok; ++p) {
+            const bool p_first = (mask & (1U << p)) != 0U;
+            for (std::size_t q = p + 1U; q < n; ++q) {
+                const bool q_first = (mask & (1U << q)) != 0U;
+                if (p_first == q_first &&
+                    !SameSideSlotsIsolated(pool[chosen_idx[p]], pool[chosen_idx[q]])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        for (std::size_t p = 0; p < n; ++p) {
+            if ((mask & (1U << p)) != 0U) {
+                out_first.push_back(chosen_idx[p]);
+            } else {
+                out_second.push_back(chosen_idx[p]);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool DameCompatibleWithSlot(const FastDame& d, const FastGeoSlot& s) noexcept {
+    if (!(s.slot.footprint & d.dame.footprint).empty()) {
+        return false;
+    }
+    if (!(s.slot.guard_zone & d.stones).empty()) {
+        return false;
+    }
+    if (!(s.halo_stones & d.fp_or_stones).empty()) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<FastGeoSlot> BuildDedupGeoPool(
+    bool include_compact,
+    const BitMask361& forbidden_for_footprint,
+    const BitMask361& existing_stones,
+    double required_swing_lower_bound) {
+    std::vector<KoThreatSlot> raw;
+    if (include_compact) {
+        AppendCompactSlotCandidates(
+            Color::kBlack, forbidden_for_footprint, existing_stones, required_swing_lower_bound, raw);
+    }
+    AppendStandardSlotCandidates(
+        Color::kBlack, forbidden_for_footprint, existing_stones, required_swing_lower_bound, raw);
+    SortSlotCandidates(raw);
+
+    std::vector<FastGeoSlot> out;
+    out.reserve(raw.size());
+    for (KoThreatSlot& s : raw) {
+        bool dup = false;
+        for (const FastGeoSlot& prev : out) {
+            if (prev.slot.footprint == s.footprint) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const BitMask361 st = s.initial_black_stones | s.initial_white_stones;
+        const BitMask361 halo = OrthogonalNeighbors(st);
+        const BitMask361 ext = halo & ~s.footprint;
+        out.push_back(FastGeoSlot{
+            .slot = std::move(s),
+            .stones = st,
+            .halo_stones = halo,
+            .ext_libs = ext,
+        });
+    }
+    return out;
+}
+
+bool PackGeoWithForwardCheck(
+    const std::vector<FastGeoSlot>& pool,
+    const std::vector<std::size_t>& active,
+    const std::vector<FastDame>& dames,
+    const std::vector<std::size_t>& active_dames,
+    bool need_dame,
+    uint32_t first_count,
+    uint32_t second_count,
+    std::size_t needed,
+    std::vector<std::size_t>& chosen_idx,
+    std::vector<std::size_t>& out_first_idx,
+    std::vector<std::size_t>& out_second_idx,
+    std::size_t& out_dame_idx,
+    uint32_t& remaining_steps) {
+    if (needed == 0U) {
+        if (!FindValidColorPartition(
+                pool, chosen_idx, first_count, second_count, out_first_idx, out_second_idx)) {
+            return false;
+        }
+        if (!need_dame) {
+            return true;
+        }
+        if (!active_dames.empty()) {
+            out_dame_idx = active_dames[0];
+            return true;
+        }
+        return false;
+    }
+    if (active.size() < needed) {
+        return false;
+    }
+    if (need_dame && active_dames.empty()) {
+        return false;
+    }
+    if (remaining_steps == 0U) {
+        return false;
+    }
+    --remaining_steps;
+
+    const bool all_same_owner = (first_count == 0U || second_count == 0U);
+    std::vector<std::size_t> next_active;
+    std::vector<std::size_t> next_dames;
+    for (std::size_t pos = 0; pos + needed <= active.size(); ++pos) {
+        const std::size_t i = active[pos];
+        const FastGeoSlot& cand = pool[i];
+
+        if (!all_same_owner && chosen_idx.size() >= 2U) {
+            bool triangle = false;
+            for (std::size_t p = 0; p < chosen_idx.size() && !triangle; ++p) {
+                const FastGeoSlot& a = pool[chosen_idx[p]];
+                if (SameSideSlotsIsolated(cand, a)) {
+                    continue;
+                }
+                for (std::size_t q = p + 1U; q < chosen_idx.size(); ++q) {
+                    const FastGeoSlot& b = pool[chosen_idx[q]];
+                    if (!SameSideSlotsIsolated(cand, b) && !SameSideSlotsIsolated(a, b)) {
+                        triangle = true;
+                        break;
+                    }
+                }
+            }
+            if (triangle) {
+                continue;
+            }
+        }
+
+        if (needed == 1U) {
+            chosen_idx.push_back(i);
+            const bool part_ok = FindValidColorPartition(
+                pool, chosen_idx, first_count, second_count, out_first_idx, out_second_idx);
+            chosen_idx.pop_back();
+            if (!part_ok) {
+                continue;
+            }
+            if (!need_dame) {
+                return true;
+            }
+            for (const std::size_t di : active_dames) {
+                if (DameCompatibleWithSlot(dames[di], cand)) {
+                    out_dame_idx = di;
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        next_dames.clear();
+        if (need_dame) {
+            for (const std::size_t di : active_dames) {
+                if (DameCompatibleWithSlot(dames[di], cand)) {
+                    next_dames.push_back(di);
+                }
+            }
+            if (next_dames.empty()) {
+                continue;
+            }
+        }
+
+        next_active.clear();
+        for (std::size_t q = pos + 1U; q < active.size(); ++q) {
+            const std::size_t j = active[q];
+            if (!SlotsCompatible(cand, pool[j])) {
+                continue;
+            }
+            if (all_same_owner && !SameSideSlotsIsolated(cand, pool[j])) {
+                continue;
+            }
+            next_active.push_back(j);
+        }
+        if (next_active.size() < needed - 1U) {
+            continue;
+        }
+
+        chosen_idx.push_back(i);
+        if (PackGeoWithForwardCheck(
+                pool, next_active, dames, next_dames, need_dame,
+                first_count, second_count, needed - 1U,
+                chosen_idx, out_first_idx, out_second_idx, out_dame_idx, remaining_steps)) {
+            return true;
+        }
+        chosen_idx.pop_back();
+        if (remaining_steps == 0U) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::vector<NeutralSenteDamePlacement> SelectLegacySortedDames(
+    const std::vector<NeutralSenteDamePlacement>& all_dames,
+    const BitMask361& existing_and_forbidden,
+    std::size_t limit) {
+    struct LegacyKey {
+        std::size_t idx = 0;
+        int32_t max_side = 19;
+        int32_t edge_touches = 0;
+        int32_t edge_mid_offset = 0;
+        std::size_t fp_count = 0;
+        int32_t min_dist = 0;
+        uint16_t dame_idx = 0;
+    };
+    std::vector<LegacyKey> keys;
+    for (std::size_t i = 0; i < all_dames.size(); ++i) {
+        const NeutralSenteDamePlacement& d = all_dames[i];
+        if (!d.enabled || !d.dame_coord.has_value() || d.footprint.count() < 33U) {
+            continue;
+        }
+        int r_min = 19, r_max = -1, c_min = 19, c_max = -1;
+        ForEachPoint(d.footprint, [&](uint16_t pt) {
+            const int r = static_cast<int>(pt / kDefaultBoardSize);
+            const int c = static_cast<int>(pt % kDefaultBoardSize);
+            r_min = std::min(r_min, r);
+            r_max = std::max(r_max, r);
+            c_min = std::min(c_min, c);
+            c_max = std::max(c_max, c);
+        });
+        const bool touch_r = (r_min == 0 || r_max == 18);
+        const bool touch_c = (c_min == 0 || c_max == 18);
+        const int32_t touches = (touch_r ? 1 : 0) + (touch_c ? 1 : 0);
+        const int32_t h = (r_max >= r_min) ? (r_max - r_min + 1) : 19;
+        const int32_t w = (c_max >= c_min) ? (c_max - c_min + 1) : 19;
+        int32_t mid_offset = 0;
+        if (touches == 1) {
+            mid_offset = touch_r ? std::abs((c_min + c_max) - 18) : std::abs((r_min + r_max) - 18);
+        }
+        // Lightweight distance check via ring expansion up to 6
+        int32_t dist = 6;
+        BitMask361 ring = d.footprint;
+        for (int32_t step = 0; step < 6; ++step) {
+            if (!(ring & existing_and_forbidden).empty()) {
+                dist = step;
+                break;
+            }
+            ring = OrthogonalNeighbors(ring) & kAllBoardPointsMask;
+        }
+        keys.push_back(LegacyKey{
+            i, std::max(h, w), touches, mid_offset, d.footprint.count(), dist,
+            MoveOrPass::from_coord(*d.dame_coord).index,
+        });
+    }
+    std::stable_sort(keys.begin(), keys.end(), [](const LegacyKey& a, const LegacyKey& b) {
+        if (a.max_side != b.max_side) return a.max_side < b.max_side;
+        if (a.edge_touches != b.edge_touches) return a.edge_touches > b.edge_touches;
+        if (a.edge_mid_offset != b.edge_mid_offset) return a.edge_mid_offset < b.edge_mid_offset;
+        if (a.fp_count != b.fp_count) return a.fp_count < b.fp_count;
+        if (a.min_dist != b.min_dist) return a.min_dist > b.min_dist;
+        return a.dame_idx < b.dame_idx;
+    });
+    std::vector<NeutralSenteDamePlacement> out;
+    const std::size_t count = std::min(limit, keys.size());
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out.push_back(all_dames[keys[i].idx]);
+    }
     return out;
 }
 
@@ -837,6 +1269,8 @@ bool PackDisjointSlotsRecursive(
     const BitMask361& blocked_footprints,
     const BitMask361& used_stones,
     const BitMask361& used_slot_footprints,
+    const BitMask361& used_black_ext_libs,
+    const BitMask361& used_white_ext_libs,
     std::vector<KoThreatSlot>& chosen,
     uint32_t& remaining_steps) {
     if (idx == needed_owners.size()) {
@@ -847,12 +1281,15 @@ bool PackDisjointSlotsRecursive(
     }
     --remaining_steps;
 
+    const Color cur_owner = needed_owners[idx];
     const std::vector<KoThreatSlot>& pool =
-        (needed_owners[idx] == Color::kBlack) ? black_pool : white_pool;
+        (cur_owner == Color::kBlack) ? black_pool : white_pool;
+    const BitMask361& same_side_ext_libs =
+        (cur_owner == Color::kBlack) ? used_black_ext_libs : used_white_ext_libs;
 
     uint16_t min_same_color_trigger = 0;
     for (const KoThreatSlot& prev : chosen) {
-        if (prev.owner == needed_owners[idx]) {
+        if (prev.owner == cur_owner) {
             const uint16_t prev_idx = MoveOrPass::from_coord(prev.trigger_move).index;
             if (prev_idx >= min_same_color_trigger) {
                 min_same_color_trigger = static_cast<uint16_t>(prev_idx + 1U);
@@ -868,12 +1305,21 @@ bool PackDisjointSlotsRecursive(
             continue;
         }
         const BitMask361 cand_stones = cand.initial_black_stones | cand.initial_white_stones;
+        const BitMask361 cand_halo = OrthogonalNeighbors(cand_stones);
+        const BitMask361 cand_ext_libs = cand_halo & ~cand.footprint;
         if (!(cand.guard_zone & used_stones).empty() ||
-            !(OrthogonalNeighbors(cand_stones) & (used_stones | used_slot_footprints)).empty() ||
-            !(OrthogonalNeighbors(cand.footprint) & used_stones).empty()) {
+            !(cand_halo & (used_stones | used_slot_footprints)).empty() ||
+            !(OrthogonalNeighbors(cand.footprint) & used_stones).empty() ||
+            !(cand_ext_libs & same_side_ext_libs).empty()) {
             continue;
         }
         chosen.push_back(cand);
+        const BitMask361 next_b_ext = (cur_owner == Color::kBlack)
+            ? (used_black_ext_libs | cand_ext_libs)
+            : used_black_ext_libs;
+        const BitMask361 next_w_ext = (cur_owner == Color::kWhite)
+            ? (used_white_ext_libs | cand_ext_libs)
+            : used_white_ext_libs;
         if (PackDisjointSlotsRecursive(
                 needed_owners,
                 idx + 1U,
@@ -882,6 +1328,8 @@ bool PackDisjointSlotsRecursive(
                 blocked_footprints | cand.footprint,
                 used_stones | cand_stones,
                 used_slot_footprints | cand.footprint,
+                next_b_ext,
+                next_w_ext,
                 chosen,
                 remaining_steps)) {
             return true;
@@ -936,10 +1384,88 @@ Expected<KoThreatSlot, KoThreatBankError> InstantiateEdgeKoThreatTemplate(
     uint8_t interior_depth,
     uint8_t interior_width,
     uint8_t eye_tab_mode) {
-    if ((owner != Color::kBlack && owner != Color::kWhite) || edge_side > 3U || eye_tab_mode > 4U) {
+    if ((owner != Color::kBlack && owner != Color::kWhite) || edge_side > 3U || eye_tab_mode > 5U) {
         return tl::unexpected(MakeBankError(
             ThreatUnscorableReason::kTemplatePackingFailed,
             "Invalid owner, edge_side, or eye_tab_mode for InstantiateEdgeKoThreatTemplate."));
+    }
+
+    if (eye_tab_mode == 5U) {
+        // Mode 5: compact edge template (`edge_compact_<id>x<iw>`), `interior_depth >= 5`, `interior_width >= 7`.
+        if (interior_depth < 5U || interior_width < 7U) {
+            return tl::unexpected(MakeBankError(
+                ThreatUnscorableReason::kTemplatePackingFailed,
+                "Compact edge mode 5 requires interior_depth >= 5 and interior_width >= 7."));
+        }
+        const uint32_t total_h_u32 = static_cast<uint32_t>(interior_depth) + 1U;
+        const uint32_t total_w_u32 = static_cast<uint32_t>(interior_width) + 2U;
+        if (total_h_u32 > kDefaultBoardSize ||
+            static_cast<uint32_t>(anchor_along_edge) + total_w_u32 > kDefaultBoardSize) {
+            return tl::unexpected(MakeBankError(
+                ThreatUnscorableReason::kDependsOnExterior,
+                "Edge ko threat template exceeds 19x19 board bounds."));
+        }
+        const uint8_t total_h = static_cast<uint8_t>(total_h_u32);
+        const uint8_t total_w = static_cast<uint8_t>(total_w_u32);
+
+        KoThreatSlot slot;
+        slot.template_id = "edge_compact_" + std::to_string(interior_depth) + "x" +
+                           std::to_string(interior_width);
+        slot.owner = owner;
+
+        for (uint8_t dr = 0; dr < total_h; ++dr) {
+            for (uint8_t dc = 0; dc < total_w; ++dc) {
+                slot.footprint.set(EdgeMapCoord(edge_side, anchor_along_edge, dr, dc));
+            }
+        }
+        slot.guard_zone = OrthogonalNeighbors(slot.footprint) & ~slot.footprint;
+
+        for (uint8_t dr = 0; dr < total_h; ++dr) {
+            for (uint8_t dc = 0; dc < total_w; ++dc) {
+                const bool on_border = (dr == total_h - 1U || dc == 0 || dc == total_w - 1U);
+                const bool eye_tab =
+                    (dr == total_h - 3U && dc >= 1U && dc <= 4U) ||
+                    (dr == total_h - 2U && (dc == 2U || dc == 4U));
+                if (on_border || eye_tab) {
+                    PlaceOwnerStone(slot, owner, EdgeMapCoord(edge_side, anchor_along_edge, dr, dc));
+                }
+            }
+        }
+
+        const Coord trig_c = EdgeMapCoord(edge_side, anchor_along_edge, 0U, 4U);
+        const Coord resp_c = EdgeMapCoord(edge_side, anchor_along_edge, 0U, 5U);
+        const Coord cash_c = EdgeMapCoord(edge_side, anchor_along_edge, 0U, 2U);
+        slot.trigger_move = trig_c;
+        slot.response_move = resp_c;
+        slot.ignore_cashin_move = cash_c;
+
+        for (uint8_t dr = 0; dr < total_h - 1U; ++dr) {
+            for (uint8_t dc = 1U; dc < total_w - 1U; ++dc) {
+                if (dr >= total_h - 3U && dc <= 4U) {
+                    continue;
+                }
+                const Coord c = EdgeMapCoord(edge_side, anchor_along_edge, dr, dc);
+                if (c == cash_c || c == trig_c || c == resp_c) {
+                    continue;
+                }
+                const bool is_inner_sacrifice =
+                    (dr == 0 && dc == 6U) ||
+                    (dr == 1U && dc >= 4U && dc <= 6U);
+                if (is_inner_sacrifice) {
+                    PlaceOwnerStone(slot, owner, c);
+                } else {
+                    PlaceResponderStone(slot, owner, c);
+                }
+            }
+        }
+
+        const int32_t resp_pts =
+            static_cast<int32_t>(interior_depth) * static_cast<int32_t>(interior_width) - 8;
+        slot.reference_settled_owner_points =
+            static_cast<int32_t>(total_h) * static_cast<int32_t>(total_w) - resp_pts;
+        slot.reference_settled_responder_points = resp_pts;
+        slot.declared_swing = 2 * resp_pts;
+        return slot;
     }
 
     if (eye_tab_mode == 2U) {
@@ -1350,6 +1876,114 @@ Expected<KoThreatSlot, KoThreatBankError> InstantiateInteriorKoThreatTemplate(
     return slot;
 }
 
+Expected<KoThreatSlot, KoThreatBankError> InstantiateCornerKoThreatTemplate(
+    Color owner,
+    uint8_t corner_id,
+    uint8_t total_height,
+    uint8_t total_width,
+    bool transposed) {
+    if ((owner != Color::kBlack && owner != Color::kWhite) || corner_id > 3U) {
+        return tl::unexpected(MakeBankError(
+            ThreatUnscorableReason::kTemplatePackingFailed,
+            "Invalid owner or corner_id for InstantiateCornerKoThreatTemplate."));
+    }
+    const bool valid_dims =
+        (total_height == 4U && total_width >= 11U) ||
+        (total_height == 5U && total_width >= 9U) ||
+        (total_height >= 6U && total_width >= 7U);
+    if (!valid_dims) {
+        return tl::unexpected(MakeBankError(
+            ThreatUnscorableReason::kTemplatePackingFailed,
+            "InstantiateCornerKoThreatTemplate requires (4, >=11), (5, >=9), or (>=6, >=7) dimensions."));
+    }
+    const uint32_t board_h_u32 = transposed ? total_width : total_height;
+    const uint32_t board_w_u32 = transposed ? total_height : total_width;
+    if (board_h_u32 > kDefaultBoardSize || board_w_u32 > kDefaultBoardSize) {
+        return tl::unexpected(MakeBankError(
+            ThreatUnscorableReason::kDependsOnExterior,
+            "Corner ko threat template exceeds 19x19 board bounds."));
+    }
+
+    auto map_pt = [&](uint8_t dr, uint8_t dc) noexcept -> Coord {
+        return transposed ? CornerMapCoord(corner_id, dc, dr)
+                          : CornerMapCoord(corner_id, dr, dc);
+    };
+
+    KoThreatSlot slot;
+    slot.owner = owner;
+    slot.template_id = "corner_ko_" + std::to_string(total_height) + "x" + std::to_string(total_width);
+    for (uint8_t dr = 0; dr < total_height; ++dr) {
+        for (uint8_t dc = 0; dc < total_width; ++dc) {
+            slot.footprint.set(map_pt(dr, dc));
+        }
+    }
+    slot.guard_zone = OrthogonalNeighbors(slot.footprint) & ~slot.footprint;
+
+    for (uint8_t dr = 0; dr < total_height; ++dr) {
+        for (uint8_t dc = 0; dc < total_width; ++dc) {
+            const bool on_border = (dr == total_height - 1U || dc == total_width - 1U);
+            bool in_eye_tab_stone = false;
+            if (total_height == 4U) {
+                in_eye_tab_stone =
+                    (dr == 1U && dc >= total_width - 5U && dc <= total_width - 2U) ||
+                    (dr == 0U && (dc == total_width - 5U || dc == total_width - 3U));
+            } else if (total_height == 5U) {
+                in_eye_tab_stone =
+                    (dc == total_width - 3U && dr <= 3U) ||
+                    (dc == total_width - 2U && (dr == 1U || dr == 3U));
+            } else {
+                in_eye_tab_stone =
+                    (dr == total_height - 3U && dc <= 3U) ||
+                    (dr == total_height - 2U && (dc == 1U || dc == 3U));
+            }
+            if (on_border || in_eye_tab_stone) {
+                PlaceOwnerStone(slot, owner, map_pt(dr, dc));
+            }
+        }
+    }
+
+    const Coord trig_c = map_pt(0U, 2U);
+    const Coord resp_c = map_pt(0U, 1U);
+    const Coord cash_c = map_pt(0U, 4U);
+    slot.trigger_move = trig_c;
+    slot.response_move = resp_c;
+    slot.ignore_cashin_move = cash_c;
+
+    for (uint8_t dr = 0; dr < total_height - 1U; ++dr) {
+        for (uint8_t dc = 0; dc < total_width - 1U; ++dc) {
+            bool in_eye_tab = false;
+            if (total_height == 4U) {
+                in_eye_tab = (dr <= 1U && dc >= total_width - 5U);
+            } else if (total_height == 5U) {
+                in_eye_tab = (dc >= total_width - 3U && dr <= 3U);
+            } else {
+                in_eye_tab = (dr >= total_height - 3U && dc <= 3U);
+            }
+            if (in_eye_tab) {
+                continue;
+            }
+            const Coord c = map_pt(dr, dc);
+            if (c == trig_c || c == resp_c || c == cash_c) {
+                continue;
+            }
+            const bool is_sacrifice = (dr == 0U && dc == 0U) || (dr == 1U && dc <= 2U);
+            if (is_sacrifice) {
+                PlaceOwnerStone(slot, owner, c);
+            } else {
+                PlaceResponderStone(slot, owner, c);
+            }
+        }
+    }
+
+    const int32_t resp_pts =
+        static_cast<int32_t>(total_height - 1U) * static_cast<int32_t>(total_width - 1U) - 8;
+    slot.reference_settled_owner_points =
+        static_cast<int32_t>(total_height) * static_cast<int32_t>(total_width) - resp_pts;
+    slot.reference_settled_responder_points = resp_pts;
+    slot.declared_swing = 2 * resp_pts;
+    return slot;
+}
+
 Expected<std::vector<KoThreatVerificationRecord>, KoThreatBankError> VerifyKoThreatProbeBank(
     const KoThreatProbeBank& bank,
     const BoardState& original_board,
@@ -1494,6 +2128,45 @@ Expected<std::vector<KoThreatVerificationRecord>, KoThreatBankError> VerifyKoThr
         return tl::unexpected(MakeBankError(
             ThreatUnscorableReason::kUsageCountMismatch,
             "Slot count by owner does not match expected probe threat counts."));
+    }
+
+    // Step 4 physical isolation: compute real chain liberties on `board_with_bank` and reject any
+    // two same-owner slots that share an exterior empty liberty.
+    const BitMask361 board_empty = kAllBoardPointsMask & ~(bank_b | bank_w);
+    std::vector<BitMask361> slot_chain_liberties(bank.slots.size());
+    for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+        const BitMask361 fp = SanitizeMask(bank.slots[i].footprint);
+        BitMask361 libs;
+        BitMask361 rem_b = bank_b & fp;
+        while (!rem_b.empty()) {
+            const uint16_t a = FirstPointIndex(rem_b);
+            const BitMask361 ch = FloodFillComponent(SinglePointMask(a), bank_b);
+            libs = libs | (OrthogonalNeighbors(ch) & board_empty);
+            rem_b = rem_b & ~ch;
+        }
+        BitMask361 rem_w = bank_w & fp;
+        while (!rem_w.empty()) {
+            const uint16_t a = FirstPointIndex(rem_w);
+            const BitMask361 ch = FloodFillComponent(SinglePointMask(a), bank_w);
+            libs = libs | (OrthogonalNeighbors(ch) & board_empty);
+            rem_w = rem_w & ~ch;
+        }
+        slot_chain_liberties[i] = libs;
+    }
+    for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+        for (std::size_t j = i + 1U; j < bank.slots.size(); ++j) {
+            if (bank.slots[i].owner != bank.slots[j].owner) {
+                continue;
+            }
+            const BitMask361 shared_libs = slot_chain_liberties[i] & slot_chain_liberties[j];
+            if (!shared_libs.empty()) {
+                return tl::unexpected(MakeBankError(
+                    ThreatUnscorableReason::kMutualInterference,
+                    "Two same-owner ko threat slots share a liberty on the probe board.",
+                    j,
+                    MoveOrPass{FirstPointIndex(shared_libs)}.to_coord()));
+            }
+        }
     }
 
     std::vector<KoThreatVerificationRecord> records;
@@ -1722,21 +2395,14 @@ Expected<KoThreatProbeBank, KoThreatBankError> BuildAndVerifyKoThreatProbe(
     std::vector<KoThreatSlot> chosen_slots;
     std::optional<NeutralSenteDamePlacement> chosen_dame;
     if (black_count + white_count > 0U) {
-        const std::vector<KoThreatSlot> black_pool = (black_count > 0U)
-            ? GenerateSlotCandidates(
-                  Color::kBlack, slot_blocked, existing_stones, required_swing_lower_bound)
-            : std::vector<KoThreatSlot>{};
-        const std::vector<KoThreatSlot> white_pool = (white_count > 0U)
-            ? GenerateSlotCandidates(
-                  Color::kWhite, slot_blocked, existing_stones, required_swing_lower_bound)
-            : std::vector<KoThreatSlot>{};
-
-        std::vector<Color> needed_owners;
-        needed_owners.reserve(black_count + white_count);
+        const std::size_t total_needed = static_cast<std::size_t>(black_count + white_count);
         const Color first_color = req.defender_color;
         const Color second_color = OppositeColor(req.defender_color);
         const uint32_t first_count = (first_color == Color::kBlack) ? black_count : white_count;
         const uint32_t second_count = (second_color == Color::kBlack) ? black_count : white_count;
+
+        std::vector<Color> needed_owners;
+        needed_owners.reserve(total_needed);
         for (uint32_t i = 0; i < first_count; ++i) {
             needed_owners.push_back(first_color);
         }
@@ -1744,78 +2410,171 @@ Expected<KoThreatProbeBank, KoThreatBankError> BuildAndVerifyKoThreatProbe(
             needed_owners.push_back(second_color);
         }
 
-        if (!req.enable_neutral_sente_dame) {
-            uint32_t remaining_steps = 40000U;
-            if (!PackDisjointSlotsRecursive(
-                    needed_owners,
-                    0U,
-                    black_pool,
-                    white_pool,
-                    slot_blocked,
-                    existing_stones,
-                    BitMask361{},
-                    chosen_slots,
-                    remaining_steps)) {
-                return tl::unexpected(MakeBankError(
-                    ThreatUnscorableReason::kTemplatePackingFailed,
-                    "Could not pack required mutually-isolated ko threat templates satisfying swing threshold."));
+        const std::vector<NeutralSenteDamePlacement> all_dame_candidates = req.enable_neutral_sente_dame
+            ? EnumerateNeutralSenteDameCandidates(req.base_board, roi_and_forbidden, 2048U)
+            : std::vector<NeutralSenteDamePlacement>{};
+        std::vector<FastDame> fast_dames;
+        fast_dames.reserve(all_dame_candidates.size());
+        for (const NeutralSenteDamePlacement& d : all_dame_candidates) {
+            const BitMask361 ds = d.black_stones | d.white_stones;
+            fast_dames.push_back(FastDame{
+                .dame = d,
+                .stones = ds,
+                .fp_or_stones = d.footprint | ds,
+            });
+        }
+
+        const std::vector<FastGeoSlot> std_geo_pool = BuildDedupGeoPool(
+            false, slot_blocked, existing_stones, required_swing_lower_bound);
+        bool std_no_dame_ok = false;
+        if (std_geo_pool.size() >= total_needed) {
+            std::vector<std::size_t> act(std_geo_pool.size());
+            for (std::size_t i = 0; i < std_geo_pool.size(); ++i) {
+                act[i] = i;
             }
-            chosen_dame = NeutralSenteDamePlacement{};
-        } else {
-            const std::vector<NeutralSenteDamePlacement> dame_candidates =
-                EnumerateNeutralSenteDameCandidates(req.base_board, roi_and_forbidden, 128U);
-            bool packed = false;
-            for (const NeutralSenteDamePlacement& dame : dame_candidates) {
-                const BitMask361 dame_stones = dame.black_stones | dame.white_stones;
-                const BitMask361 dame_blocked = slot_blocked | dame.footprint;
-                const BitMask361 with_dame_stones = existing_stones | dame_stones;
+            std::vector<std::size_t> dummy_chosen;
+            std::vector<std::size_t> dummy_first;
+            std::vector<std::size_t> dummy_second;
+            std::size_t dummy_dame = 0U;
+            uint32_t pre_steps = 8000U;
+            std_no_dame_ok = PackGeoWithForwardCheck(
+                std_geo_pool, act, fast_dames, {}, false,
+                first_count, second_count, total_needed,
+                dummy_chosen, dummy_first, dummy_second, dummy_dame, pre_steps);
+        }
 
-                auto filter_pool = [&](const std::vector<KoThreatSlot>& raw) {
-                    std::vector<KoThreatSlot> filtered;
-                    filtered.reserve(raw.size());
-                    for (const KoThreatSlot& s : raw) {
-                        const BitMask361 ss = s.initial_black_stones | s.initial_white_stones;
-                        if (!(s.footprint & dame_blocked).empty() ||
-                            !(s.guard_zone & dame_stones).empty() ||
-                            !(OrthogonalNeighbors(ss) & (dame.footprint | dame_stones)).empty()) {
-                            continue;
-                        }
-                        filtered.push_back(s);
-                    }
-                    return filtered;
-                };
+        bool packed = false;
 
-                const std::vector<KoThreatSlot> filtered_b =
-                    (black_count > 0U) ? filter_pool(black_pool) : std::vector<KoThreatSlot>{};
-                const std::vector<KoThreatSlot> filtered_w =
-                    (white_count > 0U) ? filter_pool(white_pool) : std::vector<KoThreatSlot>{};
+        // Stage 1a: Legacy slot + dame fast path when standard templates pack smoothly.
+        if (std_no_dame_ok) {
+            const std::vector<KoThreatSlot> black_pool = (black_count > 0U)
+                ? GenerateSlotCandidates(
+                      Color::kBlack, slot_blocked, existing_stones, required_swing_lower_bound)
+                : std::vector<KoThreatSlot>{};
+            const std::vector<KoThreatSlot> white_pool = (white_count > 0U)
+                ? GenerateSlotCandidates(
+                      Color::kWhite, slot_blocked, existing_stones, required_swing_lower_bound)
+                : std::vector<KoThreatSlot>{};
 
-                chosen_slots.clear();
-                uint32_t remaining_steps = 8000U;
+            if (!req.enable_neutral_sente_dame) {
+                uint32_t remaining_steps = 40000U;
                 if (PackDisjointSlotsRecursive(
-                        needed_owners,
-                        0U,
-                        filtered_b,
-                        filtered_w,
-                        dame_blocked,
-                        with_dame_stones,
-                        BitMask361{},
-                        chosen_slots,
-                        remaining_steps)) {
-                    chosen_dame = dame;
+                        needed_owners, 0U, black_pool, white_pool,
+                        slot_blocked, existing_stones, BitMask361{},
+                        BitMask361{}, BitMask361{},
+                        chosen_slots, remaining_steps)) {
+                    chosen_dame = NeutralSenteDamePlacement{};
                     packed = true;
-                    break;
+                }
+            } else {
+                const std::vector<NeutralSenteDamePlacement> legacy_dames =
+                    SelectLegacySortedDames(
+                        all_dame_candidates, existing_stones | roi_and_forbidden, 2U);
+                for (const NeutralSenteDamePlacement& dame : legacy_dames) {
+                    const BitMask361 dame_stones = dame.black_stones | dame.white_stones;
+                    const BitMask361 dame_blocked = slot_blocked | dame.footprint;
+                    const BitMask361 with_dame_stones = existing_stones | dame_stones;
+
+                    auto filter_pool = [&](const std::vector<KoThreatSlot>& raw) {
+                        std::vector<KoThreatSlot> filtered;
+                        filtered.reserve(raw.size());
+                        for (const KoThreatSlot& s : raw) {
+                            const BitMask361 ss = s.initial_black_stones | s.initial_white_stones;
+                            if (!(s.footprint & dame_blocked).empty() ||
+                                !(s.guard_zone & dame_stones).empty() ||
+                                !(OrthogonalNeighbors(ss) & (dame.footprint | dame_stones)).empty()) {
+                                continue;
+                            }
+                            filtered.push_back(s);
+                        }
+                        return filtered;
+                    };
+
+                    const std::vector<KoThreatSlot> filtered_b =
+                        (black_count > 0U) ? filter_pool(black_pool) : std::vector<KoThreatSlot>{};
+                    const std::vector<KoThreatSlot> filtered_w =
+                        (white_count > 0U) ? filter_pool(white_pool) : std::vector<KoThreatSlot>{};
+
+                    chosen_slots.clear();
+                    uint32_t remaining_steps = 300U;
+                    if (PackDisjointSlotsRecursive(
+                            needed_owners, 0U, filtered_b, filtered_w,
+                            dame_blocked, with_dame_stones, BitMask361{},
+                            BitMask361{}, BitMask361{},
+                            chosen_slots, remaining_steps)) {
+                        chosen_dame = dame;
+                        packed = true;
+                        break;
+                    }
                 }
             }
-            if (!packed) {
-                return tl::unexpected(MakeBankError(
-                    ThreatUnscorableReason::kTemplatePackingFailed,
-                    "Could not pack required mutually-isolated ko threat templates with neutral sente dame.",
-                    std::nullopt,
-                    std::nullopt,
-                    {},
-                    FramingError::kKoBankInfeasible));
+        }
+
+        auto try_geo_pack = [&](const std::vector<FastGeoSlot>& geo_pool) -> bool {
+            if (geo_pool.size() < total_needed) {
+                return false;
             }
+            if (req.enable_neutral_sente_dame && fast_dames.empty()) {
+                return false;
+            }
+            std::vector<std::size_t> active(geo_pool.size());
+            for (std::size_t i = 0; i < geo_pool.size(); ++i) {
+                active[i] = i;
+            }
+            std::vector<std::size_t> active_dames(fast_dames.size());
+            for (std::size_t i = 0; i < fast_dames.size(); ++i) {
+                active_dames[i] = i;
+            }
+            std::vector<std::size_t> chosen_idx;
+            std::vector<std::size_t> first_side_idx;
+            std::vector<std::size_t> second_side_idx;
+            std::size_t dame_idx = 0U;
+            uint32_t steps = 4000U;
+            if (!PackGeoWithForwardCheck(
+                    geo_pool, active, fast_dames, active_dames,
+                    req.enable_neutral_sente_dame, first_count, second_count, total_needed,
+                    chosen_idx, first_side_idx, second_side_idx, dame_idx, steps)) {
+                return false;
+            }
+            chosen_slots.clear();
+            chosen_slots.reserve(total_needed);
+            auto append_side = [&](const std::vector<std::size_t>& side_indices, Color target_owner) {
+                for (const std::size_t geo_i : side_indices) {
+                    const KoThreatSlot& base_slot = geo_pool[geo_i].slot;
+                    chosen_slots.push_back(
+                        (base_slot.owner == target_owner) ? base_slot : base_slot.color_swapped());
+                }
+            };
+            append_side(first_side_idx, first_color);
+            append_side(second_side_idx, second_color);
+            chosen_dame = req.enable_neutral_sente_dame
+                ? fast_dames[dame_idx].dame
+                : NeutralSenteDamePlacement{};
+            return true;
+        };
+
+        // Stage 1b: Standard templates + complete un-truncated dame candidate list via forward checking.
+        if (!packed && std_no_dame_ok) {
+            packed = try_geo_pack(std_geo_pool);
+        }
+
+        // Stage 2: Compact + standard templates + complete un-truncated dame list via forward checking.
+        if (!packed) {
+            const std::vector<FastGeoSlot> compact_geo_pool = BuildDedupGeoPool(
+                true, slot_blocked, existing_stones, required_swing_lower_bound);
+            packed = try_geo_pack(compact_geo_pool);
+        }
+
+        if (!packed) {
+            return tl::unexpected(MakeBankError(
+                ThreatUnscorableReason::kTemplatePackingFailed,
+                req.enable_neutral_sente_dame
+                    ? "Could not pack required mutually-isolated ko threat templates with neutral sente dame."
+                    : "Could not pack required mutually-isolated ko threat templates satisfying swing threshold.",
+                std::nullopt,
+                std::nullopt,
+                {},
+                FramingError::kKoBankInfeasible));
         }
     }
 
@@ -1868,6 +2627,9 @@ Expected<KoThreatProbeBank, KoThreatBankError> BuildAndVerifyKoThreatProbe(
         bank.sente_dame = std::move(*dame_res);
     }
     if (bank.sente_dame.enabled) {
+        if (req.defender_color == Color::kWhite) {
+            std::swap(bank.sente_dame.black_stones, bank.sente_dame.white_stones);
+        }
         bank.board_with_bank.black_stones =
             bank.board_with_bank.black_stones | bank.sente_dame.black_stones;
         bank.board_with_bank.white_stones =
@@ -1893,6 +2655,14 @@ Expected<KoThreatProbeBank, KoThreatBankError> BuildAndVerifyKoThreatProbe(
 
 Expected<std::array<KoThreatProbeBank, 3>, KoThreatBankError> BuildThreeStateKoProbes(
     const KoThreatInjectionRequest& base_req) {
+    // Pack the tightest 4-slot probe (kEqual) first so infeasible wall layouts fail fast.
+    KoThreatInjectionRequest req_equal = base_req;
+    req_equal.variant = ProbeVariant::kEqual;
+    auto equal_bank = BuildAndVerifyKoThreatProbe(req_equal);
+    if (!equal_bank) {
+        return tl::unexpected(std::move(equal_bank.error()));
+    }
+
     KoThreatInjectionRequest req_strict = base_req;
     req_strict.variant = ProbeVariant::kStrict;
     auto strict_bank = BuildAndVerifyKoThreatProbe(req_strict);
@@ -1905,13 +2675,6 @@ Expected<std::array<KoThreatProbeBank, 3>, KoThreatBankError> BuildThreeStateKoP
     auto lenient_bank = BuildAndVerifyKoThreatProbe(req_lenient);
     if (!lenient_bank) {
         return tl::unexpected(std::move(lenient_bank.error()));
-    }
-
-    KoThreatInjectionRequest req_equal = base_req;
-    req_equal.variant = ProbeVariant::kEqual;
-    auto equal_bank = BuildAndVerifyKoThreatProbe(req_equal);
-    if (!equal_bank) {
-        return tl::unexpected(std::move(equal_bank.error()));
     }
 
     return std::array<KoThreatProbeBank, 3>{

@@ -158,9 +158,9 @@ void PopulateReferenceStateMetadata(
 
     meta.has_reference_state = true;
     meta.template_set_version =
-        framed.effective_config.ko_threat_template_set_version.empty()
-            ? std::string("v1-mvp")
-            : framed.effective_config.ko_threat_template_set_version;
+        IsSupportedKoThreatTemplateSetVersion(framed.effective_config.ko_threat_template_set_version)
+            ? framed.effective_config.ko_threat_template_set_version
+            : std::string(kDefaultKoThreatTemplateSetVersion);
     meta.sente_dame_coord = dame_pt;
     meta.instance_template_ids.clear();
     meta.instance_anchors.clear();

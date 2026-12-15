@@ -24,6 +24,12 @@ inline constexpr uint32_t kDefaultMaxRoiArea = 64U;
 inline constexpr double kDefaultKomiAlpha = 0.55;
 inline constexpr double kKomiClampAbs = 400.0;
 inline constexpr uint32_t kFixedAllowUntilDepth = 1000000000U;
+inline constexpr std::string_view kDefaultKoThreatTemplateSetVersion = "v2-compact";
+
+[[nodiscard]] inline constexpr bool IsSupportedKoThreatTemplateSetVersion(
+    std::string_view version) noexcept {
+    return version == kDefaultKoThreatTemplateSetVersion;
+}
 
 /// Framing configuration decoupled from engine transport; extends `SolverConfig`
 /// with manifest-frozen `max_roi_area` and `komi_alpha`.
@@ -37,7 +43,7 @@ struct FramingConfig {
     bool sente_dame_enabled = true;
     uint32_t allow_until_depth = kFixedAllowUntilDepth;
     double komi_clamp_abs = kKomiClampAbs;
-    std::string ko_threat_template_set_version = "v1-mvp";
+    std::string ko_threat_template_set_version = std::string(kDefaultKoThreatTemplateSetVersion);
 };
 
 struct FramingConfigError {

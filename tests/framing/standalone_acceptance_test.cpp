@@ -179,6 +179,34 @@ TEST(StandaloneAcceptanceTest, FixedMiniDatasetPassesFullT23AndT24AcceptanceWith
     EXPECT_TRUE(non_corner_rep.overall_passed) << FormatStandaloneAcceptanceSummary(non_corner_rep);
     EXPECT_EQ(non_corner_rep.coverage.edge_positives, 1U);
     EXPECT_EQ(non_corner_rep.coverage.center_positives, 1U);
+
+    // A2.1 regression: corner (ba), mid-edge (ja), box interior/center (dd, jj), and original
+    // diamond interior/center (dd, jj) ALL pass under default frozen FramingConfig + color swap.
+    const std::string a21_all_locations_jsonl =
+        R"JSON({"problem_id":"a21_corner_ba","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[ba][ab][bb]AW[ca][cb][ac][bc][cc])","history_origin":"kSetupPosition","target_coord":"ba","polarity":"kLive","purpose":"corner positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n"
+        R"JSON({"problem_id":"a21_mid_edge_ja","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[ja]AW[ha][hb][ib][jb][kb][ka])","history_origin":"kSetupPosition","target_coord":"ja","polarity":"kLive","purpose":"mid-edge positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n"
+        R"JSON({"problem_id":"a21_interior_dd","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[dd]AW[bb][cb][db][eb][fb][bf][cf][df][ef][ff][bc][bd][be][fc][fd][fe])","history_origin":"kSetupPosition","target_coord":"dd","polarity":"kLive","purpose":"box interior positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n"
+        R"JSON({"problem_id":"a21_center_jj","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[jj]AW[hh][ih][jh][kh][lh][hl][il][jl][kl][ll][hi][hj][hk][li][lj][lk])","history_origin":"kSetupPosition","target_coord":"jj","polarity":"kLive","purpose":"box center positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n"
+        R"JSON({"problem_id":"original_dd","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[dd]AW[cd][dc][ed][ce][ee][df])","history_origin":"kSetupPosition","target_coord":"dd","polarity":"kLive","purpose":"diamond interior positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n"
+        R"JSON({"problem_id":"original_jj","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[jj]AW[ij][ji][kj][ik][kk][jl])","history_origin":"kSetupPosition","target_coord":"jj","polarity":"kLive","purpose":"diamond center positive under default sente_dame=true","expected":{"framing_supported":true,"framing_error":null}})JSON"
+        "\n";
+    const auto a21_ds = ParseStandaloneCasesJsonlText(a21_all_locations_jsonl, "a21_locations.jsonl");
+    ASSERT_TRUE(a21_ds.has_value()) << a21_ds.error().message;
+    StandaloneAcceptanceOptions a21_opts;
+    a21_opts.framing_config = MakeFramingConfig(SolverConfig{});
+    a21_opts.expected_positive_count = 6U;
+    a21_opts.verify_color_swap_symmetry = true;
+    const StandaloneAcceptanceReport a21_rep = RunStandaloneFramingAcceptance(*a21_ds, a21_opts);
+    EXPECT_TRUE(a21_rep.overall_passed) << FormatStandaloneAcceptanceSummary(a21_rep);
+    EXPECT_EQ(a21_rep.passed_positives, 6U);
+    EXPECT_EQ(a21_rep.coverage.corner_positives, 1U);
+    EXPECT_EQ(a21_rep.coverage.edge_positives, 1U);
+    EXPECT_GE(a21_rep.coverage.center_positives, 4U);
     // P1-1 positive controls: kGameHistory with explicit empty Black-to-play base vs omitted base
     const std::string empty_hist_pos =
         R"JSON({"problem_id":"empty_hist_explicit","sgf":"(;FF[4]GM[1]SZ[19]PL[B]AB[ba][ab][bb]AW[ca][cb][ac][bc][cc])","history_origin":"kGameHistory","history_base_board":"(;FF[4]GM[1]SZ[19]PL[B])","pre_moves":[["B","ba"],["W","ca"],["B","ab"],["W","cb"],["B","bb"],["W","ac"],["B","pass"],["W","bc"],["B","pass"],["W","cc"]],"target_coord":"ba","polarity":"kLive","purpose":"explicit empty history_base_board","expected":{"framing_supported":true,"framing_error":null}})JSON"
@@ -531,7 +559,7 @@ TEST(StandaloneAcceptanceTest, CliExecutableEndToEndExitCodesAndJsonReport) {
         ASSERT_TRUE(prot_loaded.has_value());
 
         const std::string manifest_content =
-            R"JSON({"freeze_stage":"pre_blind","solver_config":{"max_roi_area":64,"komi_alpha":0.55,"ko_swing_alpha":2.0,"sente_dame_enabled":true,"closed_roi_margin":2,"semi_open_roi_margin_min":3,"semi_open_roi_margin_max":4,"allow_until_depth":1000000000,"ko_threat_template_set_version":"v1-mvp"}})JSON";
+            R"JSON({"freeze_stage":"pre_blind","solver_config":{"max_roi_area":64,"komi_alpha":0.55,"ko_swing_alpha":2.0,"sente_dame_enabled":true,"closed_roi_margin":2,"semi_open_roi_margin_min":3,"semi_open_roi_margin_max":4,"allow_until_depth":1000000000,"ko_threat_template_set_version":"v2-compact"}})JSON";
         const auto prot_manifest = tmp.path / "manifest.json";
         WriteBinaryFile(prot_manifest, manifest_content);
 

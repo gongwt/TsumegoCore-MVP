@@ -681,13 +681,91 @@ std::vector<WallCandidate> GenerateWallCandidates(
         }
     }
 
-    // 3. Compact Benson-alive 2-eye bastion blocks adjacent to open ROI sides (fallback when full ring +
-    //    balancing anchor + 4 ko threats + sente dame exceeds edge packing capacity)
+    // 3. Compact 2x5 edge-flush 2-eye Benson-alive iron wall bastions near ROI (10 cells, 8 stones,
+    //    2 edge eyes) followed by compact 3x5/5x3 bastions (15 cells, 13 stones). Ordering the
+    //    10-cell edge bastions first preserves interior packing room when full enclosures fail.
+    const int32_t r_center = static_cast<int32_t>(roi.min_row + roi.max_row);
+    const int32_t c_center = static_cast<int32_t>(roi.min_col + roi.max_col);
     struct RankedBastion {
         WallCandidate cand;
         int32_t dist_to_roi = 0;
         int32_t edge_touch = 0;
     };
+
+    std::vector<RankedBastion> edge_bastions;
+    for (uint8_t edge = 0; edge < 4U; ++edge) {
+        for (uint8_t anchor = 0; anchor + 5U <= kDefaultBoardSize; ++anchor) {
+            BitMask361 fp;
+            BitMask361 stones;
+            uint8_t r_min = 19U;
+            uint8_t r_max = 0U;
+            uint8_t c_min = 19U;
+            uint8_t c_max = 0U;
+            for (uint8_t dr = 0; dr < 2U; ++dr) {
+                for (uint8_t dc = 0; dc < 5U; ++dc) {
+                    Coord pt;
+                    switch (edge) {
+                        case 0:
+                            pt = Coord{dr, static_cast<uint8_t>(anchor + dc)};
+                            break;
+                        case 1:
+                            pt = Coord{static_cast<uint8_t>(18U - dr), static_cast<uint8_t>(anchor + dc)};
+                            break;
+                        case 2:
+                            pt = Coord{static_cast<uint8_t>(anchor + dc), dr};
+                            break;
+                        case 3:
+                        default:
+                            pt = Coord{static_cast<uint8_t>(anchor + dc), static_cast<uint8_t>(18U - dr)};
+                            break;
+                    }
+                    fp.set(pt);
+                    if (!(dr == 0U && (dc == 1U || dc == 3U))) {
+                        stones.set(pt);
+                    }
+                    r_min = std::min(r_min, pt.row);
+                    r_max = std::max(r_max, pt.row);
+                    c_min = std::min(c_min, pt.col);
+                    c_max = std::max(c_max, pt.col);
+                }
+            }
+            if (!(fp & roi_mask).empty() || !(stones & wall_forbidden).empty()) {
+                continue;
+            }
+            const bool near_roi =
+                !(OrthogonalNeighbors(fp) & roi_mask).empty() ||
+                !(OrthogonalNeighbors(OrthogonalNeighbors(fp)) & roi_mask).empty();
+            if (!near_roi) {
+                continue;
+            }
+            const int32_t dist =
+                std::abs(r_center - static_cast<int32_t>(r_min + r_max)) +
+                std::abs(c_center - static_cast<int32_t>(c_min + c_max));
+            const int32_t touches_corner =
+                ((r_min == 0U || r_max == kDefaultBoardSize - 1U) ? 1 : 0) +
+                ((c_min == 0U || c_max == kDefaultBoardSize - 1U) ? 1 : 0);
+            edge_bastions.push_back(RankedBastion{
+                WallCandidate{fp, stones, false, "edge_2x5_bastion"},
+                dist,
+                touches_corner,
+            });
+        }
+    }
+    std::stable_sort(edge_bastions.begin(), edge_bastions.end(), [](const RankedBastion& a, const RankedBastion& b) {
+        if (a.dist_to_roi != b.dist_to_roi) {
+            return a.dist_to_roi < b.dist_to_roi;
+        }
+        return a.edge_touch > b.edge_touch;
+    });
+    const std::size_t before_edge_bastions = out.size();
+    for (RankedBastion& rb : edge_bastions) {
+        push_if_disjoint(rb.cand.footprint, rb.cand.stones, false, rb.cand.label);
+        if (out.size() - before_edge_bastions >= 16U) {
+            break;
+        }
+    }
+
+    // 4. Compact 3x5 / 5x3 Benson-alive 2-eye bastion blocks near open ROI sides.
     std::vector<RankedBastion> bastions;
     for (const bool transposed : {false, true}) {
         const uint8_t h = transposed ? 5U : 3U;
@@ -700,15 +778,13 @@ std::vector<WallCandidate> GenerateWallCandidates(
                 if (!(fp & roi_mask).empty() || !(stones & wall_forbidden).empty()) {
                     continue;
                 }
-                const int32_t r_center = static_cast<int32_t>(roi.min_row + roi.max_row);
-                const int32_t c_center = static_cast<int32_t>(roi.min_col + roi.max_col);
                 const int32_t b_r = static_cast<int32_t>(2 * r + h - 1);
                 const int32_t b_c = static_cast<int32_t>(2 * c + w - 1);
                 const int32_t dist = std::abs(r_center - b_r) + std::abs(c_center - b_c);
                 const int32_t touches_edge =
                     ((r == 0U || r + h == kDefaultBoardSize) ? 1 : 0) +
                     ((c == 0U || c + w == kDefaultBoardSize) ? 1 : 0);
-                // Prefer bastions right outside ROI (distance <= 8 Manhattan from ROI boundary)
+                // Prefer bastions right outside ROI (distance <= 2 Manhattan from ROI boundary)
                 const bool near_roi = !(OrthogonalNeighbors(fp) & roi_mask).empty() ||
                                       !(OrthogonalNeighbors(OrthogonalNeighbors(fp)) & roi_mask).empty();
                 if (!near_roi) {
@@ -728,9 +804,10 @@ std::vector<WallCandidate> GenerateWallCandidates(
         }
         return a.edge_touch > b.edge_touch;
     });
+    const std::size_t before_bastions = out.size();
     for (RankedBastion& rb : bastions) {
         push_if_disjoint(rb.cand.footprint, rb.cand.stones, false, rb.cand.label);
-        if (out.size() >= 24U) {
+        if (out.size() - before_bastions >= 16U) {
             break;
         }
     }
@@ -899,6 +976,13 @@ Expected<void, FramingConfigError> ValidateFramingConfig(const FramingConfig& co
     }
     if (!std::isfinite(config.komi_clamp_abs) || config.komi_clamp_abs != kKomiClampAbs) {
         return tl::unexpected(FramingConfigError{"komi_clamp_abs must equal 400.0."});
+    }
+    if (!IsSupportedKoThreatTemplateSetVersion(config.ko_threat_template_set_version)) {
+        return tl::unexpected(FramingConfigError{
+            "Unsupported ko_threat_template_set_version '" +
+            config.ko_threat_template_set_version +
+            "'; currently only '" + std::string(kDefaultKoThreatTemplateSetVersion) +
+            "' is supported."});
     }
     return {};
 }

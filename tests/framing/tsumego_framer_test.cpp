@@ -53,6 +53,9 @@ BoardState SwapColors(const BoardState& board) {
 }
 
 TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsInvalidSchema) {
+    EXPECT_EQ(FramingConfig{}.ko_threat_template_set_version, "v2-compact");
+    EXPECT_EQ(MakeFramingConfig(SolverConfig{}).ko_threat_template_set_version, "v2-compact");
+
     const std::filesystem::path macos_manifest =
         std::filesystem::path(TSUMEGO_SOURCE_DIR) / "bench" / "manifests" / "engine_manifest.macos.json";
     const auto loaded_engine = LoadFramingConfigFromManifestFile(macos_manifest);
@@ -62,6 +65,7 @@ TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsIn
     EXPECT_DOUBLE_EQ(loaded_engine->ko_swing_alpha, 2.0);
     EXPECT_TRUE(loaded_engine->sente_dame_enabled);
     EXPECT_EQ(loaded_engine->allow_until_depth, 1000000000U);
+    EXPECT_EQ(loaded_engine->ko_threat_template_set_version, "v2-compact");
 
     const std::string pre_blind_json = R"json({
         "schema_version": 1,
@@ -75,7 +79,7 @@ TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsIn
             "semi_open_roi_margin_min": 3,
             "semi_open_roi_margin_max": 4,
             "allow_until_depth": 1000000000,
-            "ko_threat_template_set_version": "v1-frozen"
+            "ko_threat_template_set_version": "v2-compact"
         }
     })json";
     const auto loaded_blind = LoadFramingConfigFromManifestJson(pre_blind_json);
@@ -85,7 +89,48 @@ TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsIn
     EXPECT_DOUBLE_EQ(loaded_blind->ko_swing_alpha, 2.5);
     EXPECT_FALSE(loaded_blind->sente_dame_enabled);
     EXPECT_EQ(loaded_blind->allow_until_depth, 1000000000U);
-    EXPECT_EQ(loaded_blind->ko_threat_template_set_version, "v1-frozen");
+    EXPECT_EQ(loaded_blind->ko_threat_template_set_version, "v2-compact");
+
+    // engine stage preserves default "v2-compact" when ko_threat_template_set_version is omitted,
+    // and also accepts explicit "v2-compact".
+    const auto engine_omitted_ver = LoadFramingConfigFromManifestJson(R"({
+        "freeze_stage": "engine",
+        "solver_config": {
+            "max_roi_area": 64
+        }
+    })");
+    ASSERT_TRUE(engine_omitted_ver.has_value()) << engine_omitted_ver.error().message;
+    EXPECT_EQ(engine_omitted_ver->ko_threat_template_set_version, "v2-compact");
+
+    const auto engine_explicit_ver = LoadFramingConfigFromManifestJson(R"({
+        "freeze_stage": "engine",
+        "solver_config": {
+            "ko_threat_template_set_version": "v2-compact"
+        }
+    })");
+    ASSERT_TRUE(engine_explicit_ver.has_value()) << engine_explicit_ver.error().message;
+    EXPECT_EQ(engine_explicit_ver->ko_threat_template_set_version, "v2-compact");
+
+    // Reject unsupported or legacy template set versions across ValidateFramingConfig and manifest loading.
+    for (const std::string_view bad_ver : {"v1-mvp", "v1-frozen", "other", ""}) {
+        FramingConfig bad_cfg = MakeFramingConfig(SolverConfig{});
+        bad_cfg.ko_threat_template_set_version = std::string(bad_ver);
+        EXPECT_FALSE(ValidateFramingConfig(bad_cfg).has_value()) << bad_ver;
+
+        const std::string pre_blind_bad =
+            std::string(R"({"freeze_stage":"pre_blind","solver_config":{)"
+                        R"("max_roi_area":64,"komi_alpha":0.55,"ko_swing_alpha":2.0,)"
+                        R"("sente_dame_enabled":true,"closed_roi_margin":2,)"
+                        R"("semi_open_roi_margin_min":3,"semi_open_roi_margin_max":4,)"
+                        R"("allow_until_depth":1000000000,"ko_threat_template_set_version":")") +
+            std::string(bad_ver) + R"("}})";
+        EXPECT_FALSE(LoadFramingConfigFromManifestJson(pre_blind_bad).has_value()) << bad_ver;
+
+        const std::string engine_bad =
+            std::string(R"({"freeze_stage":"engine","solver_config":{"ko_threat_template_set_version":")") +
+            std::string(bad_ver) + R"("}})";
+        EXPECT_FALSE(LoadFramingConfigFromManifestJson(engine_bad).has_value()) << bad_ver;
+    }
 
     // Invalid manifest rejections (including missing required fields in pre_blind)
     EXPECT_FALSE(LoadFramingConfigFromManifestJson("{not valid json").has_value());
@@ -104,7 +149,7 @@ TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsIn
             "semi_open_roi_margin_min": 3,
             "semi_open_roi_margin_max": 4,
             "allow_until_depth": 1000000000,
-            "ko_threat_template_set_version": "v1-mvp"
+            "ko_threat_template_set_version": "v2-compact"
         }
     })").has_value());
     EXPECT_FALSE(LoadFramingConfigFromManifestJson(R"({
@@ -117,7 +162,7 @@ TEST(TsumegoFramerTest, ManifestConfigLoaderReadsMaxRoiAreaKomiAlphaAndRejectsIn
             "semi_open_roi_margin_min": 3,
             "semi_open_roi_margin_max": 4,
             "allow_until_depth": 1000000000,
-            "ko_threat_template_set_version": "v1-mvp"
+            "ko_threat_template_set_version": "v2-compact"
         }
     })").has_value());
     EXPECT_FALSE(LoadFramingConfigFromManifestJson(R"({
@@ -802,6 +847,199 @@ TEST(TsumegoFramerTest, ReviewRegressionsAndPositiveControls) {
             strict_probe, prob, *ctx, framed->roi.roi_mask, no_dame_cfg);
         ASSERT_FALSE(dame_err.has_value());
         EXPECT_EQ(dame_err.error().error, FramingError::kFrameInvariantFailed);
+    }
+}
+
+TEST(TsumegoFramerTest, A21CompactFramingAllLocationsCornerEdgeInteriorCenterAndColorSwap) {
+    struct CaseSpec {
+        const char* label;
+        const char* sgf_black_def;
+        const char* target;
+        uint32_t expected_roi_area;
+    };
+    const std::array<CaseSpec, 6> cases = {{
+        {
+            "corner_ba",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[ba][ab][bb]AW[ca][cb][ac][bc][cc])",
+            "ba",
+            16U,
+        },
+        {
+            "mid_edge_ja",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[ja]AW[ha][hb][ib][jb][kb][ka])",
+            "ja",
+            15U,
+        },
+        {
+            "interior_dd",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[dd]AW[bb][cb][db][eb][fb][bf][cf][df][ef][ff][bc][bd][be][fc][fd][fe])",
+            "dd",
+            25U,
+        },
+        {
+            "center_jj",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[jj]AW[hh][ih][jh][kh][lh][hl][il][jl][kl][ll][hi][hj][hk][li][lj][lk])",
+            "jj",
+            25U,
+        },
+        {
+            "original_dd",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[dd]AW[cd][dc][ed][ce][ee][df])",
+            "dd",
+            25U,
+        },
+        {
+            "original_jj",
+            "(;FF[4]GM[1]SZ[19]PL[B]AB[jj]AW[ij][ji][kj][ik][kk][jl])",
+            "jj",
+            25U,
+        },
+    }};
+
+    const FramingConfig cfg = MakeFramingConfig(SolverConfig{});
+    ASSERT_DOUBLE_EQ(cfg.ko_swing_alpha, 2.0);
+    ASSERT_TRUE(cfg.sente_dame_enabled);
+    ASSERT_EQ(cfg.ko_threat_template_set_version, "v2-compact");
+
+    auto count_same_owner_shared_libs = [](const KoThreatProbeBank& bank) -> std::size_t {
+        const BitMask361 b = SanitizeMask(bank.board_with_bank.black_stones);
+        const BitMask361 w = SanitizeMask(bank.board_with_bank.white_stones);
+        const BitMask361 empty = kAllBoardPointsMask & ~(b | w);
+        std::vector<BitMask361> libs(bank.slots.size());
+        for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+            const BitMask361 fp = SanitizeMask(bank.slots[i].footprint);
+            BitMask361 rem = (b | w) & fp;
+            while (!rem.empty()) {
+                const uint16_t pt = FirstPointIndex(rem);
+                const BitMask361& stones = b.test(pt) ? b : w;
+                const BitMask361 ch = FloodFillComponent(SinglePointMask(pt), stones);
+                libs[i] = libs[i] | (OrthogonalNeighbors(ch) & empty);
+                rem = rem & ~ch;
+            }
+        }
+        std::size_t shared_pairs = 0U;
+        for (std::size_t i = 0; i < bank.slots.size(); ++i) {
+            for (std::size_t j = i + 1U; j < bank.slots.size(); ++j) {
+                if (bank.slots[i].owner == bank.slots[j].owner && !(libs[i] & libs[j]).empty()) {
+                    ++shared_pairs;
+                }
+            }
+        }
+        return shared_pairs;
+    };
+
+    for (const CaseSpec& cs : cases) {
+        TsumegoProblem p_b;
+        p_b.to_play = Color::kBlack;
+        p_b.polarity = ProblemPolarity::kLive;
+        p_b.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p_b.target_coord = SgfCoord(cs.target);
+        p_b.initial_board = BoardFromSgfSetup(cs.sgf_black_def);
+
+        TsumegoProblem p_w = p_b;
+        p_w.to_play = Color::kWhite;
+        p_w.initial_board = SwapColors(p_b.initial_board);
+
+        const auto ctx_b = AnalyzeProblemF1(p_b);
+        const auto ctx_w = AnalyzeProblemF1(p_w);
+        ASSERT_TRUE(ctx_b.has_value()) << cs.label;
+        ASSERT_TRUE(ctx_w.has_value()) << cs.label << " (W)";
+
+        const auto framed_b = FrameTsumegoProblem(p_b, *ctx_b, cfg);
+        const auto framed_w = FrameTsumegoProblem(p_w, *ctx_w, cfg);
+        ASSERT_TRUE(framed_b.has_value()) << cs.label << ": " << framed_b.error().detail;
+        ASSERT_TRUE(framed_w.has_value()) << cs.label << " (W): " << framed_w.error().detail;
+
+        EXPECT_EQ(framed_b->roi.roi_area, cs.expected_roi_area) << cs.label;
+        EXPECT_EQ(framed_w->roi.roi_area, cs.expected_roi_area) << cs.label << " (W)";
+
+        for (std::size_t idx = 0; idx < 3U; ++idx) {
+            const FramedProbe& pb = framed_b->probes[idx];
+            const FramedProbe& pw = framed_w->probes[idx];
+            EXPECT_TRUE(VerifyFramedProbeInvariants(pb, p_b, *ctx_b, framed_b->roi.roi_mask, cfg).has_value())
+                << cs.label << " probe=" << idx;
+            EXPECT_TRUE(VerifyFramedProbeInvariants(pw, p_w, *ctx_w, framed_w->roi.roi_mask, cfg).has_value())
+                << cs.label << " (W) probe=" << idx;
+
+            EXPECT_TRUE(pb.sente_dame_enabled);
+            EXPECT_TRUE(pw.sente_dame_enabled);
+            EXPECT_TRUE(pb.ko_bank.sente_dame.enabled);
+            EXPECT_TRUE(pw.ko_bank.sente_dame.enabled);
+            EXPECT_EQ(count_same_owner_shared_libs(pb.ko_bank), 0U) << cs.label << " probe=" << idx;
+            EXPECT_EQ(count_same_owner_shared_libs(pw.ko_bank), 0U) << cs.label << " (W) probe=" << idx;
+
+            EXPECT_EQ(SanitizeMask(pb.framed_board.black_stones), SanitizeMask(pw.framed_board.white_stones))
+                << cs.label << " mirror probe=" << idx;
+            EXPECT_EQ(SanitizeMask(pb.framed_board.white_stones), SanitizeMask(pw.framed_board.black_stones))
+                << cs.label << " mirror probe=" << idx;
+
+            const auto check_bank = [&](const FramedProbe& fp, const BoardState& wall_board, const BitMask361& roi_mask) {
+                const auto vr = VerifyKoThreatProbeBank(
+                    fp.ko_bank, wall_board, roi_mask,
+                    fp.ko_bank.black_threat_count, fp.ko_bank.white_threat_count);
+                ASSERT_TRUE(vr.has_value()) << cs.label << ": " << vr.error().message;
+                for (const KoThreatVerificationRecord& rec : *vr) {
+                    EXPECT_TRUE(rec.passed);
+                    EXPECT_GT(
+                        static_cast<double>(rec.actual_threat_swing),
+                        cfg.ko_swing_alpha * static_cast<double>(roi_mask.count()));
+                    if (roi_mask.count() == 25U) {
+                        EXPECT_GT(rec.actual_threat_swing, 50);
+                    }
+                }
+            };
+            BoardState wall_b = p_b.initial_board;
+            wall_b.white_stones = wall_b.white_stones | pb.iron_wall_white_stones;
+            SyncPositionHash(wall_b);
+            check_bank(pb, wall_b, framed_b->roi.roi_mask);
+
+            BoardState wall_w = p_w.initial_board;
+            wall_w.black_stones = wall_w.black_stones | pw.iron_wall_black_stones;
+            SyncPositionHash(wall_w);
+            check_bank(pw, wall_w, framed_w->roi.roi_mask);
+
+            EXPECT_TRUE(pb.komi.probe_qualitative_enabled);
+            EXPECT_TRUE(pw.komi.probe_qualitative_enabled);
+            EXPECT_DOUBLE_EQ(pb.komi.rounded_komi, -pw.komi.rounded_komi);
+            EXPECT_DOUBLE_EQ(pb.komi.clamped_komi, -pw.komi.clamped_komi);
+        }
+    }
+}
+
+TEST(TsumegoFramerTest, FramingAndVerificationRejectUnsupportedTemplateSetVersions) {
+    TsumegoProblem p;
+    p.initial_board = BoardFromSgfSetup(
+        "(;FF[4]GM[1]SZ[19]PL[B]"
+        "AB[ba][ab][bb]"
+        "AW[ca][cb][ac][bc][cc])");
+    p.to_play = Color::kBlack;
+    p.polarity = ProblemPolarity::kLive;
+    p.target_coord = SgfCoord("ba");
+    p.history_origin = HistoryOrigin::kSetupPosition;
+
+    const auto ctx = AnalyzeProblemF1(p);
+    ASSERT_TRUE(ctx.has_value()) << ctx.error().detail.reason;
+
+    const FramingConfig ok_cfg = MakeFramingConfig(SolverConfig{});
+    const auto framed = FrameTsumegoProblem(p, *ctx, ok_cfg);
+    ASSERT_TRUE(framed.has_value()) << framed.error().detail;
+    EXPECT_EQ(framed->effective_config.ko_threat_template_set_version, "v2-compact");
+    EXPECT_TRUE(VerifyFramedProbeInvariants(
+                    framed->probe(ProbeVariant::kStrict), p, *ctx, framed->roi.roi_mask, ok_cfg)
+                    .has_value());
+
+    for (const std::string_view bad_ver : {"v1-mvp", "v1-frozen", "other", ""}) {
+        FramingConfig bad_cfg = ok_cfg;
+        bad_cfg.ko_threat_template_set_version = std::string(bad_ver);
+
+        const auto framed_bad = FrameTsumegoProblem(p, *ctx, bad_cfg);
+        ASSERT_FALSE(framed_bad.has_value()) << bad_ver;
+        EXPECT_EQ(framed_bad.error().error, FramingError::kFrameInvariantFailed) << bad_ver;
+
+        const auto verified_bad = VerifyFramedProbeInvariants(
+            framed->probe(ProbeVariant::kStrict), p, *ctx, framed->roi.roi_mask, bad_cfg);
+        ASSERT_FALSE(verified_bad.has_value()) << bad_ver;
+        EXPECT_EQ(verified_bad.error().error, FramingError::kFrameInvariantFailed) << bad_ver;
     }
 }
 

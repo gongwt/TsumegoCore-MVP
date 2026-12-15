@@ -140,8 +140,12 @@ struct KoThreatInjectionRequest {
 
 /// Instantiates an edge-flush preemption-immune ko threat template:
 /// - `edge_side`: 0=top, 1=bottom, 2=left, 3=right
-/// - `interior_depth >= 3`, `interior_width >= 8`
-/// - `eye_tab_mode`: 0=left-side eye tab, 1=right-side eye tab, 2=inner-side eye tab
+/// - `eye_tab_mode`:
+///   - 0/1: `edge_courtyard_e*_m*` (`interior_depth >= 5`, `interior_width >= 9`)
+///   - 2: `edge_shallow_<id>x<iw>` (`interior_depth >= 4`, `interior_width >= 9`)
+///   - 3: `edge_w9_<id>x<iw>` (`interior_depth >= 6`, `interior_width >= 7`)
+///   - 4: `edge_w7_<id>x<iw>` (`interior_depth >= 8`, `interior_width >= 5`)
+///   - 5: `edge_compact_<id>x<iw>` (`interior_depth >= 5`, `interior_width >= 7`)
 [[nodiscard]] Expected<KoThreatSlot, KoThreatBankError> InstantiateEdgeKoThreatTemplate(
     Color owner,
     uint8_t edge_side,
@@ -150,8 +154,22 @@ struct KoThreatInjectionRequest {
     uint8_t interior_width,
     uint8_t eye_tab_mode = 0);
 
+/// Instantiates a corner-anchored preemption-immune ko threat template (`corner_ko_<h>x<w>`):
+/// - `corner_id`: 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right
+/// - Valid `(total_height, total_width)` ranges:
+///   - `total_height == 4 && total_width >= 11`
+///   - `total_height == 5 && total_width >= 9`
+///   - `total_height >= 6 && total_width >= 7`
+/// - `transposed`: swaps local `(row, col)` axes prior to corner reflection
+[[nodiscard]] Expected<KoThreatSlot, KoThreatBankError> InstantiateCornerKoThreatTemplate(
+    Color owner,
+    uint8_t corner_id,
+    uint8_t total_height,
+    uint8_t total_width,
+    bool transposed = false);
+
 /// Instantiates an edge-independent interior preemption-immune ko threat template:
-/// - `interior_height >= 5`, `interior_width >= 7` (or transposed if `transposed == true`)
+/// - `interior_height >= 10`, `interior_width >= 5` (swaps H/W on board when `transposed == true`)
 [[nodiscard]] Expected<KoThreatSlot, KoThreatBankError> InstantiateInteriorKoThreatTemplate(
     Color owner,
     uint8_t top_row,

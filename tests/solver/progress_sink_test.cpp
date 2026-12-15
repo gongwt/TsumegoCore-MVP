@@ -2076,5 +2076,111 @@ TEST(ProgressSinkTest, EarlyF1FailureExportsWithNullPolarityAndUnresolvedSgfComm
     }
 }
 
+TEST(ProgressSinkTest, TemplateSetVersionValidationRejectsUnsupportedVersionsBeforeDispatch) {
+    // Mid-edge top enclosed problem (`mid_edge_ja`): compact framing produces `corner_ko_*` slots.
+    TsumegoProblem p;
+    p.to_play = Color::kBlack;
+    p.polarity = ProblemPolarity::kLive;
+    p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+    p.optimize_sente_and_score = false;
+    p.target_coord = Pt(0, 9);
+    p.initial_board.black_stones.set(Pt(0, 9));
+    for (const Coord c : {Pt(0, 7), Pt(1, 7), Pt(1, 8), Pt(1, 9), Pt(1, 10), Pt(0, 10)}) {
+        p.initial_board.white_stones.set(c);
+    }
+    p.budget.total_query_budget = 8U;
+    p.budget.max_focus_queries = 0U;
+    p.budget.max_tier2_queries = 0U;
+    p.budget.max_fallback_queries = 0U;
+    p.budget.min_candidate_visits = 30U;
+
+    const auto run_with_config = [&](const FramingConfig& framing_cfg,
+                                     const std::string& label) -> std::pair<uint32_t, SolveWithExportResult> {
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                co_return MakeAliveRootResponse(q);
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = label;
+        opts.manifest_sha256 = std::string(64U, 'b');
+        opts.framing_config = framing_cfg;
+        opts.run_tier2_verification = false;
+        opts.run_fallback_sweep = false;
+        opts.elapsed_ms_clock = []() { return 1U; };
+        KataGoFramedSolver solver(engine, opts);
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, std::stop_token{}), boost::asio::use_future);
+        io.run();
+        return {engine.query_count.load(), fut.get()};
+    };
+
+    const auto expect_valid_v2 = [&](const FramingConfig& cfg, const std::string& label) {
+        const auto [queries, res] = run_with_config(cfg, label);
+        EXPECT_GE(queries, 2U) << label;
+        EXPECT_NE(res.report().stop_reason, StopReason::kInvalidProblemConfig) << label;
+        const auto exported = SerializeTrajectoryRecordJson(p, res, label, std::string(64U, 'b'));
+        ASSERT_TRUE(exported.has_value()) << label << ": " << exported.error().reason;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        ASSERT_FALSE(j.at("query_diagnostics").empty()) << label;
+        bool saw_compact_slot = false;
+        for (const auto& qd : j.at("query_diagnostics")) {
+            if (!qd.at("reference_state").is_null()) {
+                EXPECT_EQ(
+                    qd.at("reference_state").at("template_set_version").get<std::string>(),
+                    "v2-compact")
+                    << label;
+                for (const auto& inst : qd.at("reference_state").at("instances")) {
+                    if (inst.at("template_id").get<std::string>().rfind("corner_ko_", 0) == 0) {
+                        saw_compact_slot = true;
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(saw_compact_slot) << label;
+    };
+
+    // 1. Default FramingConfig ("v2-compact") succeeds and exports v2-compact reference_state.
+    expect_valid_v2(FramingConfig{}, "tpl-default-v2");
+
+    // 2. Explicit pre_blind manifest "v2-compact" succeeds cleanly.
+    const auto explicit_v2_cfg = LoadFramingConfigFromManifestJson(R"({
+        "freeze_stage": "pre_blind",
+        "solver_config": {
+            "max_roi_area": 64,
+            "komi_alpha": 0.55,
+            "ko_swing_alpha": 2.0,
+            "sente_dame_enabled": true,
+            "closed_roi_margin": 2,
+            "semi_open_roi_margin_min": 3,
+            "semi_open_roi_margin_max": 4,
+            "allow_until_depth": 1000000000,
+            "ko_threat_template_set_version": "v2-compact"
+        }
+    })");
+    ASSERT_TRUE(explicit_v2_cfg.has_value()) << explicit_v2_cfg.error().message;
+    expect_valid_v2(*explicit_v2_cfg, "tpl-explicit-v2");
+
+    // 3. Unsupported versions (v1-mvp, v1-frozen, other, empty) must be rejected before ANY query dispatch.
+    for (const std::string_view bad_ver : {"v1-mvp", "v1-frozen", "other", ""}) {
+        FramingConfig bad_cfg;
+        bad_cfg.ko_threat_template_set_version = std::string(bad_ver);
+        const auto [queries, res] = run_with_config(bad_cfg, "tpl-bad-" + std::string(bad_ver));
+        EXPECT_EQ(queries, 0U) << bad_ver;
+        EXPECT_EQ(res.report().stop_reason, StopReason::kInvalidProblemConfig) << bad_ver;
+        EXPECT_FALSE(res.report().resolved_polarity.has_value()) << bad_ver;
+        ASSERT_TRUE(res.report().error_detail.has_value()) << bad_ver;
+        EXPECT_EQ(res.report().error_detail->field, "framing_config") << bad_ver;
+
+        const auto exported = SerializeTrajectoryRecordJson(
+            p, res, "tpl-bad-" + std::string(bad_ver), std::string(64U, 'b'));
+        ASSERT_TRUE(exported.has_value()) << bad_ver << ": " << exported.error().reason;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        EXPECT_TRUE(j.at("resolved_polarity").is_null()) << bad_ver;
+        EXPECT_TRUE(j.at("query_diagnostics").empty()) << bad_ver;
+    }
+}
+
 } // namespace
 } // namespace tsumego::v1
