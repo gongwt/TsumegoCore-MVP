@@ -8,9 +8,11 @@ merging, the canonical input text behind ``input_sha256``, canonical JSON hashin
 from __future__ import annotations
 
 import decimal
+import functools
 import hashlib
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,18 +80,23 @@ def coord_to_sgf(row: int, col: int) -> str:
     return SGF_LETTERS[col] + SGF_LETTERS[row]
 
 
+_COORD_TO_POINT = {SGF_LETTERS[c] + SGF_LETTERS[r]: (r, c) for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)}
+
+
 def sgf_to_coord(text: str) -> tuple[int, int]:
-    if not COORD_RE.fullmatch(text):
-        raise DataError(f"invalid SGF coordinate {text!r}")
-    return SGF_LETTERS.index(text[1]), SGF_LETTERS.index(text[0])
+    if isinstance(text, str):
+        point = _COORD_TO_POINT.get(text)
+        if point is not None:
+            return point
+    raise DataError(f"invalid SGF coordinate {text!r}")
 
 
 def is_coord(text: Any) -> bool:
-    return isinstance(text, str) and COORD_RE.fullmatch(text) is not None
+    return isinstance(text, str) and text in _COORD_TO_POINT
 
 
 def is_move(text: Any) -> bool:
-    return isinstance(text, str) and MOVE_RE.fullmatch(text) is not None
+    return isinstance(text, str) and (text == "pass" or text in _COORD_TO_POINT)
 
 
 def sorted_coords(points: Any) -> list[str]:
@@ -272,7 +279,7 @@ def _position_from_node(node: SgfNodeLite, *, allow_moves: bool) -> Position:
     size = 19
     sz = node.get("SZ")
     if sz:
-        if not sz[0].isdigit():
+        if re.fullmatch(r"[0-9]+", sz[0]) is None:
             raise DataError(f"SZ must be an integer, got {sz[0]!r}")
         size = int(sz[0])
     pl = node.get("PL")
@@ -285,13 +292,13 @@ def _position_from_node(node: SgfNodeLite, *, allow_moves: bool) -> Position:
     occupied: dict[tuple[int, int], str] = {}
     for ident, color in (("AB", "B"), ("AW", "W")):
         for value in node.get(ident):
-            if value == "" or not COORD_RE.fullmatch(value):
+            if value == "" or not is_coord(value):
                 raise DataError(f"{ident} contains an invalid coordinate {value!r} (SGF two-letter aa..ss expected)")
             r, c = sgf_to_coord(value)
             if occupied.setdefault((r, c), color) != color:
                 raise DataError(f"{coord_to_sgf(r, c)} is listed as both a black and a white stone")
     for value in node.get("AE"):
-        if value and COORD_RE.fullmatch(value):
+        if value and is_coord(value):
             occupied.pop(sgf_to_coord(value), None)
     black = {p for p, color in occupied.items() if color == "B"}
     white = {p for p, color in occupied.items() if color == "W"}
@@ -378,32 +385,49 @@ def problem_view(record: dict[str, Any]) -> ProblemView:
     )
 
 
+_NEIGHBORS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
+    (r, c): tuple(p for p in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)) if 0 <= p[0] < BOARD_SIZE and 0 <= p[1] < BOARD_SIZE)
+    for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)
+}
+
+
+def _has_liberty(chain: set[tuple[int, int]], occupied: set[tuple[int, int]]) -> bool:
+    return any(nb not in occupied for p in chain for nb in _NEIGHBORS[p])
+
+
+def _chain_from(pos: Position, start: tuple[int, int]) -> set[tuple[int, int]]:
+    same = pos.black if start in pos.black else pos.white
+    chain = {start}
+    stack = [start]
+    while stack:
+        for nb in _NEIGHBORS[stack.pop()]:
+            if nb in same and nb not in chain:
+                chain.add(nb)
+                stack.append(nb)
+    return chain
+
+
 def replay_move(pos: Position, seen: set, color: str, move: str) -> Position:
-    """Replay one original-board move with positional superko. Pass is exempt."""
+    """Replay one original-board move with positional superko (chinese-ogs KO_POSITIONAL). Pass is exempt."""
     if color != pos.to_play:
         raise DataError(f"wrong player for {color}[{move}]")
-    nxt = Position(19, opposite(color), pos.black.copy(), pos.white.copy())
+    nxt = Position(BOARD_SIZE, opposite(color), pos.black.copy(), pos.white.copy())
     if move == "pass":
         return nxt
     point = sgf_to_coord(move)
     if point in pos.black or point in pos.white:
         raise DataError(f"occupied move {move}")
 
-    def neighbors(p):
-        r, c = p
-        return {(i, j) for i, j in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)) if 0 <= i < 19 and 0 <= j < 19}
-
-    def surrounded(chain):
-        return all(not (neighbors(p) - nxt.black - nxt.white) for p in chain)
-
     own, enemy = (nxt.black, nxt.white) if color == "B" else (nxt.white, nxt.black)
     own.add(point)
-    for other in neighbors(point):
-        if other in enemy:
-            chain = _chain_at(nxt, other)
-            if surrounded(chain):
+    occupied = nxt.black | nxt.white
+    for nb in _NEIGHBORS[point]:
+        if nb in enemy:
+            chain = _chain_from(nxt, nb)
+            if not _has_liberty(chain, occupied):
                 enemy.difference_update(chain)
-    if surrounded(_chain_at(nxt, point)):
+                occupied.difference_update(chain)
+    if not _has_liberty(_chain_from(nxt, point), occupied):
         raise DataError(f"suicide at {move}")
     key = (frozenset(nxt.black), frozenset(nxt.white))
     if key in seen:
@@ -412,15 +436,97 @@ def replay_move(pos: Position, seen: set, color: str, move: str) -> Position:
     return nxt
 
 
-def check_catalog_labels(catalog: dict[str, Any]) -> None:
-    """Apply to schema-validated catalogs before opening a blind run."""
+def _move_sort_key(move: str) -> tuple[int, int]:
+    if move == "pass":
+        return (BOARD_SIZE, 0)
+    return sgf_to_coord(move)
+
+
+@functools.lru_cache(maxsize=2048)
+def _legal_root_moves_cached(black, white, to_play: str, origin: str, pre_moves: tuple,
+                            base_to_play: str | None, base_black, base_white,
+                            initial_ko: tuple[int, int] | None) -> frozenset[str]:
+    if origin == "kGameHistory":
+        pos = Position(BOARD_SIZE, base_to_play or "B", set(base_black), set(base_white))
+        seen = {(frozenset(pos.black), frozenset(pos.white))}
+        for color, move in pre_moves:
+            pos = replay_move(pos, seen, color, move)
+        expected = Position(BOARD_SIZE, to_play, set(black), set(white))
+        if pos != expected:
+            raise DataError("pre_moves replay does not match the final board and PL")
+    else:
+        pos = Position(BOARD_SIZE, to_play, set(black), set(white))
+        seen = {(frozenset(pos.black), frozenset(pos.white))}
+    occupied = pos.black | pos.white
+    legal = {"pass"}
+    for r in range(BOARD_SIZE):
+        for c in range(BOARD_SIZE):
+            pt = (r, c)
+            if pt in occupied or (initial_ko is not None and pt == initial_ko):
+                continue
+            move = coord_to_sgf(r, c)
+            try:
+                replay_move(pos, set(seen), pos.to_play, move)
+            except DataError:
+                continue
+            legal.add(move)
+    return frozenset(legal)
+
+
+def legal_root_moves(view: ProblemView) -> set[str]:
+    """All legal original-board root moves U (including pass) under chinese-ogs positional superko.
+
+    Raises DataError when kGameHistory pre_moves do not replay to the stated board and side to move.
+    """
+    return set(_legal_root_moves_cached(
+        frozenset(view.position.black), frozenset(view.position.white), view.position.to_play,
+        view.history_origin, tuple((c, m) for c, m in view.pre_moves),
+        view.base_position.to_play if view.base_position else None,
+        frozenset(view.base_position.black) if view.base_position else frozenset(),
+        frozenset(view.base_position.white) if view.base_position else frozenset(),
+        view.initial_ko_point))
+
+
+def check_catalog_labels(catalog: dict[str, Any], views: dict[str, ProblemView] | None = None) -> None:
+    """Label rules for schema-validated catalogs. With views, also checks gold moves and key responses replay."""
     for entry in catalog["problems"]:
+        pid = entry["problem_id"]
         moves = entry["accepted_first_moves"]
         if len({m["move"] for m in moves}) != len(moves):
-            raise DataError(f"{entry['problem_id']}: duplicate accepted move")
-        if entry["group"] == "sente_score" and (not moves or any(
+            raise DataError(f"{pid}: duplicate accepted move")
+        is_root = "root_status" in entry
+        if is_root and moves:
+            raise DataError(f"{pid}: root_status entry must have an empty accepted_first_moves list")
+        if entry["group"] == "sente_score" and not is_root and (not moves or any(
                 m.get("sente") is None or m.get("score_order") is None for m in moves)):
-            raise DataError(f"{entry['problem_id']}: missing sente/score order labels")
+            raise DataError(f"{pid}: missing sente/score order labels")
+        if views is not None and pid in views:
+            view = views[pid]
+            history = replay_history(view)
+            if not is_root:
+                u = legal_root_moves(view)
+                for m in moves:
+                    if m["move"] not in u:
+                        raise DataError(f"{pid}: accepted first move {m['move']!r} is not a legal root move on the input")
+            for m in moves:
+                replies = m.get("key_responses") or []
+                if not replies:
+                    continue
+                seen = set(history)
+                pos = replay_move(view.position, seen, view.position.to_play, m["move"])
+                expected_color = opposite(view.position.to_play)
+                last_two = [m["move"]]
+                for index, cm in enumerate(replies):
+                    if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
+                        raise DataError(f"{pid}: invalid key_responses entry at {index}")
+                    c, mv = cm
+                    if c != expected_color:
+                        raise DataError(f"{pid}: key_responses colors must alternate starting with {expected_color}")
+                    if last_two == ["pass", "pass"]:
+                        raise DataError(f"{pid}: key_responses has a move after two passes")
+                    pos = replay_move(pos, seen, c, mv)
+                    expected_color = opposite(expected_color)
+                    last_two = (last_two + [mv])[-2:]
     if catalog["dataset"] == "blind_500":
         counts = {}
         for entry in catalog["problems"]:
@@ -440,43 +546,106 @@ def replay_history(view: ProblemView) -> set:
     return seen
 
 
+def _check_solution_marks(node: SgfNodeLite) -> None:
+    for prop in node.props:
+        if prop.ident in ("SQ", "TR", "MA"):
+            for value in prop.values:
+                if not is_coord(value):
+                    raise DataError(f"{prop.ident} contains invalid SGF coordinate {value!r}")
+            if len(set(prop.values)) != len(prop.values):
+                raise DataError(f"duplicate coordinate within {prop.ident}")
+        elif prop.ident == "LB":
+            seen: set[str] = set()
+            for value in prop.values:
+                coord, sep, _text = value.partition(":")
+                if not sep or not is_coord(coord):
+                    raise DataError(f"LB value {value!r} must have '<coord>:<text>' format")
+                if coord in seen:
+                    raise DataError(f"duplicate LB coordinate {coord}")
+                seen.add(coord)
+
+
 def solution_lines(view: ProblemView, sgf: str) -> list[list[list[str]]]:
-    """Validate every variation against the original position and its full history."""
+    """Validate every variation against the original position and its full history.
+
+    SGF pass follows src/common/sgf_codec.cpp on 19x19: empty ``B[]``/``W[]`` and legacy ``B[tt]``/``W[tt]``.
+    """
     root, _ = parse_sgf(sgf)
     if _position_from_node(root, allow_moves=False) != view.position:
         raise DataError("solution SGF root differs from the problem")
+    _check_solution_marks(root)
     seen = replay_history(view)
-    pending = [(node, view.position, seen, []) for node in reversed(root.children)]
+    pending = [(node, view.position, seen, [], []) for node in reversed(root.children)]
     lines = []
     while pending:
-        node, pos, history, prefix = pending.pop()
+        node, pos, history, prefix, last_moves = pending.pop()
         if any(node.get(prop) for prop in ("AB", "AW", "AE", "PL", "SZ")):
             raise DataError("setup or PL inside a solution variation")
-        moves = [(p.ident, m or "pass") for p in node.props if p.ident in ("B", "W") for m in p.values]
+        _check_solution_marks(node)
+        moves = [(p.ident, m) for p in node.props if p.ident in ("B", "W") for m in p.values]
         if len(moves) != 1:
             raise DataError("expected one move per solution node")
-        color, move = moves[0]
+        color, raw_move = moves[0]
+        if raw_move in ("", "tt"):
+            move = "pass"
+        elif is_coord(raw_move):
+            move = raw_move
+        else:
+            raise DataError(f"invalid solution SGF move {raw_move!r}")
         if not prefix and view.initial_ko_point is not None and move == coord_to_sgf(*view.initial_ko_point):
             raise DataError("solution violates initial ko")
-        if len(prefix) >= 2 and prefix[-1][1] == prefix[-2][1] == "pass":
+        if last_moves == ["pass", "pass"]:
             raise DataError("move after two passes")
         branch = history.copy()
         nxt = replay_move(pos, branch, color, move)
         line = prefix + [[color, move]]
+        next_last = (last_moves + [move])[-2:]
         if not node.children:
             lines.append(line)
-        pending.extend((child, nxt, branch, line) for child in reversed(node.children))
+        pending.extend((child, nxt, branch, line, next_last) for child in reversed(node.children))
     return lines
 
 
-def problem_keys(view: ProblemView) -> tuple[str, str]:
-    """(isomorphism key, layout-only key) for a problem."""
-    target: set[tuple[int, int]] = set(view.target_zone)
-    if view.target_coord is not None:
-        target.update(_chain_at(view.position, view.target_coord))
+def target_chain_points(view: ProblemView) -> set[tuple[int, int]]:
+    """Whole-chain target points used by D4 + color-swap isomorphism keys (D10 / K6)."""
     pos = view.position
-    return (isomorphism_key(pos.black, pos.white, pos.to_play, target),
+    occupied = pos.black | pos.white
+    target: set[tuple[int, int]] = set()
+    if view.target_coord is not None:
+        target.update(_chain_at(pos, view.target_coord))
+    for point in view.target_zone:
+        if point in occupied:
+            target.update(_chain_at(pos, point))
+    if not target and view.target_zone:
+        target.update(view.target_zone)
+    return target
+
+
+def problem_keys(view: ProblemView) -> tuple[str, str]:
+    """(isomorphism key, layout-only key) for a problem, keyed on whole target chains."""
+    pos = view.position
+    return (isomorphism_key(pos.black, pos.white, pos.to_play, target_chain_points(view)),
             layout_key(pos.black, pos.white, pos.to_play))
+
+
+def translation_key(view: ProblemView) -> str:
+    """Pure-translation layout+whole-target key (no D4 rotation/reflection), a review lead only (D10).
+
+    Two shapes related by a shift without rotation or reflection share this key. Translation can change
+    edge/corner semantics, so callers must report groups for review rather than treat them as collisions.
+    """
+    pos = view.position
+    stones = sorted(pos.black | pos.white)
+    if not stones:
+        return "empty"
+    anchor_r = min(r for r, _ in stones)
+    anchor_c = min(c for _, c in stones)
+    target = target_chain_points(view)
+
+    def rel(points: set[tuple[int, int]]) -> str:
+        return ",".join(f"{r - anchor_r},{c - anchor_c}" for r, c in sorted(points))
+
+    return f"B:{rel(pos.black)};W:{rel(pos.white)};X:{pos.to_play};T:{rel(target)}"
 
 
 def effective_budget(record: dict[str, Any], defaults: dict[str, int] | None = None) -> dict[str, int]:
@@ -533,6 +702,8 @@ def canonical_input_text(record: dict[str, Any], defaults: dict[str, int] | None
         f"optimize_sente_and_score={'true' if record.get('optimize_sente_and_score', True) else 'false'}",
     ]
     budget = effective_budget(record, defaults)
+    if set(budget) != set(BUDGET_KEYS) or any(type(v) is not int for v in budget.values()):
+        raise DataError("effective budget fields must be the seven integer-literal budget values")
     lines += [f"budget.{key}={budget[key]}" for key in BUDGET_KEYS]
     return "\n".join(lines) + "\n"
 
@@ -542,6 +713,11 @@ def input_sha256(record: dict[str, Any], defaults: dict[str, int] | None = None)
 
 
 # ---- hashing -----------------------------------------------------------------------------------
+def os_path_key(path: str | Path) -> str:
+    """Canonical path key for collision guards (case-folded on Windows)."""
+    return os.path.normcase(str(Path(path).resolve()))
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -785,34 +961,40 @@ def load_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant, parse_float=_finite_float)
 
 
-def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
-    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines.
+def parse_jsonl_bytes(data: bytes, label: str) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """Yield (line_no, raw_line_without_eol, object) from already-read bytes.
 
-    Refuses the non-finite constants and any number that overflows to an infinity: nothing downstream may
-    count such a value, and a percentile does not look at every sample."""
-    data = Path(path).read_bytes()
+    Refuses BOM, blank lines, invalid UTF-8, non-finite constants and floats overflowing a double."""
     if data.startswith(b"\xef\xbb\xbf"):
-        raise DataError(f"{path}: UTF-8 BOM is not allowed")
+        raise DataError(f"{label}: UTF-8 BOM is not allowed")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise DataError(f"{path}: not valid UTF-8 ({exc})") from exc
+        raise DataError(f"{label}: not valid UTF-8 ({exc})") from exc
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     for number, raw in enumerate(lines, 1):
         line = raw[:-1] if raw.endswith("\r") else raw
         if not line.strip():
-            raise DataError(f"{path}:{number}: blank line")
+            raise DataError(f"{label}:{number}: blank line")
         try:
             obj = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except json.JSONDecodeError as exc:
-            raise DataError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+            raise DataError(f"{label}:{number}: invalid JSON: {exc.msg}") from exc
         except ValueError as exc:  # _finite_float: the constant is a DataError already
-            raise DataError(f"{path}:{number}: {exc}") from exc
+            raise DataError(f"{label}:{number}: {exc}") from exc
         if not isinstance(obj, dict):
-            raise DataError(f"{path}:{number}: each line must be a JSON object")
+            raise DataError(f"{label}:{number}: each line must be a JSON object")
         yield number, line, obj
+
+
+def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines.
+
+    Refuses the non-finite constants and any number that overflows to an infinity: nothing downstream may
+    count such a value, and a percentile does not look at every sample."""
+    return parse_jsonl_bytes(Path(path).read_bytes(), str(path))
 
 
 def dump_json_line(obj: Any) -> bytes:
@@ -882,9 +1064,12 @@ def parse_katago_override_settings(value: str) -> dict[str, float]:
         if not sep:
             raise DataError(f"overrideSettings entry {part!r} has no '='")
         try:
-            out[key.strip()] = float(raw.strip())
+            value = float(raw.strip())
         except ValueError as exc:
             raise DataError(f"overrideSettings entry {part!r} is not numeric") from exc
+        if not math.isfinite(value) or not key.strip():
+            raise DataError(f"overrideSettings entry {part!r} must have a non-empty key and a finite value")
+        out[key.strip()] = value
     return out
 
 
@@ -916,9 +1101,15 @@ def _check_stage_counts(t: dict[str, Any], errors: list[str]) -> None:
     for stage, count in expected.items():
         if by_stage.get(stage, 0) != count:
             errors.append(f"budget_stats: {stage}={count} but query_diagnostics has {by_stage.get(stage, 0)} records")
+    budget = t["effective_budget"]
+    for label, count, cap in (("focus_and_refill", stats["focus_and_refill_queries"], budget["max_focus_queries"]),
+                              ("tier2", stats["tier2_queries"], budget["max_tier2_queries"]),
+                              ("fallback", stats["fallback_queries"], budget["max_fallback_queries"])):
+        if count > cap:
+            errors.append(f"budget_stats: {label}={count} exceeds its stage cap {cap} in effective_budget")
     used = sum(expected.values())
-    if used > t["effective_budget"]["total_query_budget"]:
-        errors.append(f"budget_stats: stages sum to {used}, exceeding total_query_budget {t['effective_budget']['total_query_budget']}")
+    if used > budget["total_query_budget"]:
+        errors.append(f"budget_stats: stages sum to {used}, exceeding total_query_budget {budget['total_query_budget']}")
     if len(t["query_diagnostics"]) != used:
         errors.append(f"query_diagnostics has {len(t['query_diagnostics'])} records but budget_stats sums to {used}")
     ids = [q["query_id"] for q in t["query_diagnostics"]]
@@ -1265,38 +1456,104 @@ def _check_candidates(
             errors.append(f"query {q['query_id']}: rules_overridden must match completion_reason")
 
 
+def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+    for q in t["query_diagnostics"]:
+        qid = q.get("query_id")
+        komi = q.get("calibrated_komi")
+        if not _finite_number(komi):
+            errors.append(f"query {qid}: calibrated_komi must be a finite number")
+        elif abs(komi * 2 - round(komi * 2)) > 1e-9:
+            errors.append(f"query {qid}: calibrated_komi must be an integer or half-integer (0.5 step)")
+        if view is None or view.history_origin == "kKoOnlyWithoutHistory":
+            continue
+        initial_color = (view.base_position.to_play if view.base_position else "B") \
+            if view.history_origin == "kGameHistory" else view.position.to_play
+        color = initial_color
+        hp = q.get("history_path")
+        if not isinstance(hp, list):
+            continue
+        for item in hp:
+            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("B", "W"):
+                errors.append(f"query {qid}: history_path contains an invalid colored move")
+                break
+            if item[0] != color:
+                errors.append(f"query {qid}: history_path colors must alternate starting with {initial_color}")
+                break
+            color = opposite(color)
+    if view is not None and t.get("target_chains") is not None:
+        occupied = view.position.black | view.position.white
+        bad = [p for p in t["target_chains"] if isinstance(p, str) and is_coord(p) and sgf_to_coord(p) not in occupied]
+        if bad:
+            errors.append(f"target_chains contains points not occupied on the original board: {sorted(bad)[:5]}")
+    branches = t.get("tier2_branches") or []
+    if not t.get("entered_move_selection") and branches:
+        errors.append("entered_move_selection=false requires no tier2_branches")
+        return
+    ledger_moves = {c.get("move") for c in (t.get("best_moves") or []) + (t.get("unresolved_moves") or [])
+                    if isinstance(c, dict)} | {u.get("move") for u in (t.get("unchecked_candidates") or [])
+                                                if isinstance(u, dict)}
+    for b in branches:
+        if not isinstance(b, dict):
+            continue
+        if b.get("root_candidate") not in ledger_moves:
+            errors.append(f"tier2 branch root_candidate {b.get('root_candidate')} is not in the root candidate ledger")
+        line = b.get("line")
+        if isinstance(line, list):
+            prev: str | None = None
+            for cm in line:
+                if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
+                    errors.append(f"tier2 branch {b.get('root_candidate')} has an invalid line colored move")
+                    break
+                if prev is not None and cm[0] == prev:
+                    errors.append(f"tier2 branch {b.get('root_candidate')} line colors do not alternate")
+                    break
+                prev = cm[0]
+
+
 def verify_trajectory_record(
     t: dict[str, Any],
     problem: dict[str, Any] | None = None,
     defaults: dict[str, int] | None = None,
     manifest: dict[str, Any] | None = None,
+    *,
+    require_complete_root_u: bool = False,
+    check_solution_sgf: bool = False,
 ) -> list[str]:
     """Semantic read-back assertions for one TrajectoryRecord (schema validation is separate).
 
     Returns a list of human-readable violations (empty when consistent). With ``problem`` the record's
-    identity hash, effective budget, history prefixes and goal-proving move (per query mode) are checked
-    against the input; with ``manifest`` the manifest_sha256 is checked against the manifest's self hash and
-    a frozen solver_config supplies the conflict policy of the score-lead key.
+    identity hash, problem_id, effective budget, history prefixes and goal-proving move (per query mode) are
+    checked against the input; with ``manifest`` the manifest_sha256 is checked against the manifest's self
+    hash and a frozen solver_config supplies default budget (unless ``defaults`` given) and score-lead policy.
+    ``require_complete_root_u`` additionally requires the ledger to equal the legal root set U on a board
+    whose input history replays. ``check_solution_sgf`` replays solution_sgf on the original board and
+    history and checks its main line starts with the recommendation.
     """
     errors: list[str] = []
-    # The record itself carries neither optimize_sente_and_score nor the conflict policy: the problem's
-    # optimization flag (default on) picks rule 2 or 3a, and a pre_blind manifest freezes the policy.
+    budget_defaults = defaults
+    if budget_defaults is None and manifest is not None:
+        budget_defaults = (manifest.get("solver_config") or {}).get("default_budget")
     optimize = problem.get("optimize_sente_and_score", True) if problem is not None else None
     policy = ((manifest or {}).get("solver_config") or {}).get("roi_tiebreak_conflict_policy")
     conflict_policy = policy if policy in ROI_TIEBREAK_CONFLICT_POLICIES else None
     _check_stage_counts(t, errors)
     _check_cancel_samples(t, errors)
     _check_candidates(t, errors, optimize, conflict_policy)
+    view: ProblemView | None = None
+    if problem is not None:
+        view = problem_view(problem)
+    _check_query_wire_and_tier2(t, view, errors)
     if t["framing_error"] == "kHistoryFrameConflict" and t["history_assumption"] != "kVerifiedHistory":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:
-        expected_input = input_sha256(problem, defaults)
+        if t.get("problem_id") != problem.get("problem_id"):
+            errors.append(f"trace problem_id {t.get('problem_id')!r} differs from problem problem_id {problem.get('problem_id')!r}")
+        expected_input = input_sha256(problem, budget_defaults)
         if t["input_sha256"] != expected_input:
             errors.append(f"input_sha256 {t['input_sha256']} does not match the problem ({expected_input})")
-        budget = effective_budget(problem, defaults)
+        budget = effective_budget(problem, budget_defaults)
         if t["effective_budget"] != budget:
             errors.append(f"effective_budget {t['effective_budget']} does not match the problem's merged budget {budget}")
-        view = problem_view(problem)
         if t["resolved_polarity"] is not None and problem.get("polarity", "kAuto") != "kAuto" \
                 and t["resolved_polarity"] != problem["polarity"]:
             errors.append("resolved_polarity contradicts the explicit problem polarity")
@@ -1312,6 +1569,36 @@ def verify_trajectory_record(
         if view.target_coord is not None and t["target_coord"] != coord_to_sgf(*view.target_coord):
             errors.append("target_coord differs from the problem")
         _check_history_contract(t, view, errors)
+        try:
+            replay_history(view)
+            history_replayable = True
+        except DataError:
+            history_replayable = False
+        if require_complete_root_u and t["entered_move_selection"] and view.history_origin != "kKoOnlyWithoutHistory" \
+                and history_replayable:
+            u = legal_root_moves(view)
+            ledger_list = [c["move"] for c in t["best_moves"] + t["unresolved_moves"]] + [
+                u_item["move"] for u_item in t["unchecked_candidates"]]
+            ledger_set = set(ledger_list)
+            if t["legal_root_candidate_count"] != len(u):
+                errors.append(f"legal_root_candidate_count={t['legal_root_candidate_count']} does not equal legal root U size {len(u)}")
+            if ledger_set != u:
+                missing = sorted(u - ledger_set, key=_move_sort_key)
+                extra = sorted(ledger_set - u, key=_move_sort_key)
+                errors.append(f"root ledger differs from legal root U (missing {len(missing)} e.g. {missing[:5]}, "
+                              f"extra {len(extra)} e.g. {extra[:5]})")
+        if check_solution_sgf and history_replayable:
+            try:
+                lines = solution_lines(view, t["solution_sgf"])
+            except (DataError, RecursionError) as exc:
+                errors.append(f"solution_sgf is not legally replayable on the original board and history: {exc}")
+            else:
+                if t["best_moves"]:
+                    top = t["best_moves"][0]["move"]
+                    if not lines or lines[0][0][1] != top:
+                        errors.append("solution main line must start with the recommendation")
+                elif t["stop_reason"] == "kRuleTerminated" and lines:
+                    errors.append("terminal root cannot have a move")
     if manifest is not None:
         expected_manifest = manifest.get("manifest_sha256")
         if expected_manifest is None or t["manifest_sha256"] != expected_manifest:

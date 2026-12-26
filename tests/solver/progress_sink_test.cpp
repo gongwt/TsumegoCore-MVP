@@ -1824,6 +1824,7 @@ TEST(ProgressSinkTest, ReferenceStateExportsExactD4OrientationsAndReconstructsSl
     p.budget.max_tier2_queries = 8U;
     p.budget.max_focus_queries = 0U;
     p.budget.tier2_max_plies = 1U;
+    p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production timeout_ms default stays 5000 ms
     p.optimize_sente_and_score = false;
     const auto ctx = AnalyzeProblemF1(p);
     ASSERT_TRUE(ctx.has_value());

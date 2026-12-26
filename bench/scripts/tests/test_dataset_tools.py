@@ -26,9 +26,12 @@ def problem(pid: str, i: int = 0, **extra) -> dict:
 
 
 def catalog_entry(pid: str, group: str = "basic_life_kill", status: str = "kDead") -> dict:
+    move = {"move": coord(360), "defender_status": status}
+    if group == "sente_score":
+        move.update(sente=True, score_order=1)
     return {"problem_id": pid, "group": group, "rank": "5d", "source": {"name": "unit"},
             "classification_reason": "unit test", "history_origin_review": "explicit setup",
-            "accepted_first_moves": [{"move": coord(360), "defender_status": status}]}
+            "accepted_first_moves": [move]}
 
 
 def write_jsonl(path: pathlib.Path, records: list[dict], crlf: bool = False) -> None:

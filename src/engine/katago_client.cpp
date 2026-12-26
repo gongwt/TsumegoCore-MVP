@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -22,6 +23,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 #include <boost/asio.hpp>
@@ -163,8 +170,9 @@ struct Channel {
 // No console window flashes when the engine is started from a graphical or windowless host. The path type
 // is the one Boost.Process is built with (see Spawn).
 struct NoConsoleWindow {
+    template <typename CmdLine>
     boost::system::error_code on_setup(process::windows::default_launcher& launcher, const process::filesystem::path&,
-                                       std::wstring&) const {
+                                       CmdLine&&) const {
         launcher.creation_flags |= CREATE_NO_WINDOW;
         return {};
     }
@@ -233,6 +241,28 @@ bool CreateEnginePipe(const bool to_engine, HANDLE& parent_end, HANDLE& engine_e
     }
     return true;
 }
+#endif
+
+#ifndef _WIN32
+// PL1：宿主被强杀（含 SIGKILL，析构无法运行）时由内核向直接子进程发送 SIGKILL，回收忽略 stdin EOF 的卡死引擎。
+// 钩子在 fork() 后的子进程内、execve 之前执行；只调用异步信号安全的系统调用。prctl 前记录父 PID 并在设置后复核，
+// 消除父进程恰在 prctl 前死亡造成的漏杀窗口。
+struct ParentDeathSignalOnLinux {
+    template <typename CmdLine>
+    boost::system::error_code on_exec_setup(process::posix::default_launcher&, const process::filesystem::path&,
+                                            CmdLine&&) const {
+#if defined(__linux__)
+        const ::pid_t parent_before = ::getppid();
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
+            return boost::system::error_code(errno, boost::system::system_category());
+        }
+        if (::getppid() != parent_before) {
+            ::_exit(1);
+        }
+#endif
+        return {};
+    }
+};
 #endif
 
 } // namespace
@@ -515,10 +545,19 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             EngineStreamEnds::HandOver(parent_ends.output);
             channel.stderr_.assign(parent_ends.error);
             EngineStreamEnds::HandOver(parent_ends.error);
+            if (!job_.has_value()) {
+                job_.emplace();
+            }
+            // Job must exist before CreateProcess: JobOnCreate puts the engine in it atomically at creation,
+            // so neither the engine nor a process it spawns immediately can run outside the job (K14).
+            if (!job_->Create(error)) {
+                return false;
+            }
             channel.process = std::make_unique<Process>(
                 *strand_, executable, options_.arguments,
                 process::process_stdio{engine_ends.input, engine_ends.output, engine_ends.error},
-                process::process_start_dir(start_directory), NoConsoleWindow{});
+                process::process_start_dir(start_directory), NoConsoleWindow{},
+                JobOnCreate{job_->native_handle()});
 #else
             // Boost.Process's fork notice is off here, and in everything that links this library: a child
             // forked while another thread holds asio's process-wide signal lock would never reach exec. The
@@ -528,20 +567,26 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             channel.process = std::make_unique<Process>(
                 *strand_, executable, options_.arguments,
                 process::process_stdio{channel.stdin_, channel.stdout_, channel.stderr_},
-                process::process_start_dir(start_directory));
+                process::process_start_dir(start_directory), ParentDeathSignalOnLinux{});
 #endif
         } catch (const boost::system::system_error& e) {
             error = e.what();
             return false;
         }
 #ifdef _WIN32
-        if (!job_.has_value()) {
-            job_.emplace();
-        }
-        // Assigned right after creation. The engine starts no child processes of its own; anything it did
-        // start would join the job by itself, since the job allows no breakaway.
-        if (!job_->Create(error) || !job_->Assign(channel.process->native_handle(), error)) {
-            channel.process.reset();
+        BOOL in_job = FALSE;
+        const HANDLE job_handle = static_cast<HANDLE>(job_->native_handle());
+        if (job_handle == nullptr || channel.process == nullptr
+            || !::IsProcessInJob(channel.process->native_handle(), job_handle, &in_job) || !in_job) {
+            error = "engine process is not in its managed Job Object after atomic creation";
+            if (channel.process != nullptr) {
+                const HANDLE proc = channel.process->native_handle();
+                if (proc != nullptr) {
+                    ::TerminateProcess(proc, 1);
+                    ::WaitForSingleObject(proc, 5000);
+                }
+                channel.process.reset();
+            }
             return false;
         }
 #endif

@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": [
     "schema_version", "tool", "os", "started_utc", "finished_utc", "eval_bin", "manifest", "dataset",
-    "submit_mode", "jobs", "problems", "exit_code"
+    "submit_mode", "jobs", "problems", "exit_code", "process_returncode", "stdout_lines"
   ],
   "properties": {
     "schema_version": { "const": 1 },
@@ -28,12 +28,13 @@
     "manifest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["path", "manifest_sha256"],
+      "required": ["path", "manifest_sha256", "engine_version"],
       "properties": {
         "path": { "type": "string", "minLength": 1 },
         "manifest_sha256": { "$ref": "#/$defs/sha256" },
         "backend": { "type": ["string", "null"] },
         "engine_version": { "type": ["string", "null"] },
+        "file_sha256": { "$ref": "#/$defs/nullable_sha256", "description": "Manifest 文件字节 SHA-256（区别于去自哈希字段后的 manifest_sha256）。" },
         "model_sha256": { "$ref": "#/$defs/nullable_sha256" }
       }
     },
@@ -73,6 +74,28 @@
     "process_returncode": { "type": "integer", "minimum": -2147483648, "description": "操作系统报告的原始返回码（崩溃或被终止时可能超出 0..255）。" },
     "stdout_lines": { "type": "integer", "minimum": 0 },
     "stderr_tail": { "type": "array", "maxItems": 200, "items": { "type": "string" } },
+    "controlled_cancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "samples"],
+      "description": "受控在途取消原始样本（由 T3.4/T5.4 独立取消试验写入；区别于轨迹中的自然取消回包）。",
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cancel_dispatch_ms", "stop_confirm_ms"],
+            "properties": {
+              "problem_id": { "type": "string", "maxLength": 128 },
+              "cancel_dispatch_ms": { "type": "number", "minimum": 0 },
+              "stop_confirm_ms": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
     "engine_processes": { "type": ["integer", "null"], "minimum": 0 },
     "peak_in_flight": { "type": ["integer", "null"], "minimum": 0 },
     "queue_peak": { "type": ["integer", "null"], "minimum": 0 },

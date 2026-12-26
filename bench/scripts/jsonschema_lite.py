@@ -118,6 +118,8 @@ def type_name_of(value: Any) -> str:
 
 def json_equal(a: Any, b: Any) -> bool:
     """JSON equality: bool is distinct from numbers; 1 and 1.0 are equal."""
+    if type(a) is str and type(b) is str:
+        return a == b
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
     if is_json_number(a) and is_json_number(b):

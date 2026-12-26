@@ -47,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="expected counts for basic_life_kill,ko_seki,sente_score,advanced (requires --catalog); "
                              "also enforces explicit budget tiers 32/32/32/64")
     parser.add_argument("--manifest", help="engine_manifest.json: frozen default budget and config mapping")
+    parser.add_argument("--require-position-coverage", action="store_true",
+                        help="regression mode only: require non-zero corner, edge and center framing positives")
     parser.add_argument("--require-tag", action="append", default=[], metavar="TAG[:MIN]",
                         help="require at least MIN (default 1) catalog entries carrying TAG")
     parser.add_argument("--report", help="write an audit JSON (effective budgets, canonical keys, counts)")
@@ -60,6 +62,28 @@ def _load_json(path: Path, errors: list[str]) -> Any:
     except (OSError, ValueError, bc.DataError) as exc:
         errors.append(f"{path}: cannot load JSON ({exc})")
         return None
+
+
+def position_class(view: bc.ProblemView) -> str:
+    """Deterministic position bucket of the target for quota auditing (6-line corner / edge band, rest center).
+
+    corner: min(r, 18-r) < 6 and min(c, 18-c) < 6; edge: min(r, 18-r) < 6 or min(c, 18-c) < 6 outside corner;
+    center: otherwise. Uses target_coord when present, else the integer-rounded mean of target_zone points.
+    """
+    if view.target_coord is not None:
+        r, c = view.target_coord
+    elif view.target_zone:
+        pts = sorted(view.target_zone)
+        r = round(sum(p[0] for p in pts) / len(pts))
+        c = round(sum(p[1] for p in pts) / len(pts))
+    else:
+        r, c = 9, 9
+    dr, dc = min(r, 18 - r), min(c, 18 - c)
+    if dr < 6 and dc < 6:
+        return "corner"
+    if dr < 6 or dc < 6:
+        return "edge"
+    return "center"
 
 
 def _load_manifest(path: str, errors: list[str]) -> dict[str, Any] | None:
@@ -149,6 +173,10 @@ def validate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 errors.append(f"catalog is missing entries for {len(missing)} problems, e.g. {missing[:3]}")
             if extra:
                 errors.append(f"catalog has {len(extra)} entries not present in the input, e.g. {extra[:3]}")
+            try:
+                bc.check_catalog_labels(catalog, views)
+            except bc.DataError as exc:
+                errors.append(f"catalog: {exc}")
             group_counts: dict[str, int] = {}
             for entry in entries.values():
                 group_counts[entry.get("group", "?")] = group_counts.get(entry.get("group", "?"), 0) + 1
@@ -186,8 +214,14 @@ def validate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if regression_mode:
         positives = [pid for pid, obj in records.items() if obj.get("expected", {}).get("framing_supported") is True]
         report["framing_positive_count"] = len(positives)
+        positions = {"corner": 0, "edge": 0, "center": 0}
+        for pid in positives:
+            positions[position_class(views[pid])] += 1
+        report["framing_positive_positions"] = positions
         if len(positives) != args.expected_framing_positive_count:
             errors.append(f"expected exactly {args.expected_framing_positive_count} framing positives, found {len(positives)}")
+        if args.require_position_coverage and any(count == 0 for count in positions.values()):
+            errors.append(f"framing positives must cover corner, edge and center; got {positions}")
 
     if args.check_intra_dedup:
         iso: dict[str, list[str]] = {}
@@ -222,7 +256,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_split and not args.catalog:
         print("error: --check-split requires --catalog", file=sys.stderr)
         return 2
-    code, report = validate(args)
+    if args.require_position_coverage and args.expected_framing_positive_count is None:
+        print("error: --require-position-coverage requires --expected-framing-positive-count", file=sys.stderr)
+        return 2
+    if args.report:
+        protected = {bc.os_path_key(p) for p in (args.input, args.catalog, args.manifest, args.schema) if p}
+        if bc.os_path_key(args.report) in protected:
+            print("error: --report must not overwrite input, catalog, manifest or schema", file=sys.stderr)
+            return 2
+    try:
+        code, report = validate(args)
+    except (OSError, ValueError, bc.DataError, jl.SchemaError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if args.report:
         Path(args.report).write_bytes((json.dumps(report, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
     if code != 0:

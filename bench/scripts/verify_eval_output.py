@@ -20,9 +20,11 @@ A line that fails its schema, or is no JSON object, is reported and not read bac
 would read fields the schema guarantees. The lines after it are still checked, and the exit is 1.
 
 A problem the bench reader cannot read at all (a ko point given on a stone, a target that is not a stone, a
-history whose colours do not alternate, ...) has no problem to read back against. Its trace is then held to
-the schema and read back without the problem but with the manifest, and it is counted and named in the
-report; ``--require-problem-readback`` makes it a violation instead.
+history whose colours do not alternate or whose pre_moves do not replay to the stated board, ...) has no
+problem to read back against. Its trace is then held to the schema and read back without the problem but
+with the manifest, and it is counted and named in the report; ``--require-problem-readback`` makes it a
+violation instead. Where the input replays, read-back also requires the candidate ledger to equal the legal
+root set U and replays solution_sgf on the original board and history.
 
 ``--traces`` and ``--manifest`` are optional. Given, each is answered for what it names: an empty path is a
 violation (exit 1), and so is a manifest that is not a JSON object, JSON null included. A strict read-back
@@ -156,7 +158,8 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
                 if summary["best_moves"] != [candidate["move"] for candidate in trace["best_moves"]]:
                     errors.append(f"summary {at}: best_moves does not mirror the trace's best_moves")
         try:
-            bc.problem_view(problem)
+            view = bc.problem_view(problem)
+            bc.replay_history(view)
         except bc.DataError as exc:
             # No problem to read back against: the read-back without one, and with the manifest as before.
             counts["unreadable"].append(pid)
@@ -164,7 +167,8 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
             if require_problem_readback:
                 errors.append(f"trace {at}: the bench reader cannot read the problem ({exc})")
             continue
-        errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(trace, problem, defaults, checked)]
+        errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(
+            trace, problem, defaults, checked, require_complete_root_u=True, check_solution_sgf=True)]
         counts["read_back_with_problem"] += 1
     return errors, counts
 

@@ -288,7 +288,7 @@
         "history_path": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/colored_move" }, "description": "完整带颜色路径：kGameHistory 的 pre_moves 前缀 + 展开路径。" },
         "reference_state": { "$ref": "#/$defs/reference_state" },
         "reference_state_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 256, "description": "reference_state 为 null 时的原因；非 null 时为 null。" },
-        "calibrated_komi": { "type": "number", "minimum": -400, "maximum": 400, "description": "该探针盘的实际贴目（钳制后的值）。" },
+        "calibrated_komi": { "type": "number", "minimum": -400, "maximum": 400, "multipleOf": 0.5, "description": "该探针盘的实际贴目（钳制后的值）。" },
         "max_visits_requested": { "type": "integer", "minimum": 1 },
         "visits": { "type": "integer", "minimum": 0, "description": "实际 visits。" },
         "elapsed_ms": { "type": "integer", "minimum": 0 },

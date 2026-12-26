@@ -60,11 +60,12 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
             problems.append(f"{path.name}: malformed line {line!r}")
             continue
         relative = Path(rest)
-        if (not rest or relative.is_absolute() or ".." in relative.parts or relative.as_posix() in listed
+        key_name = relative.as_posix().lower() if os.name == "nt" else relative.as_posix()
+        if (not rest or "\\" in rest or relative.is_absolute() or ".." in relative.parts or key_name in listed
                 or not (path.parent / relative).resolve().is_relative_to(path.parent.resolve())):
             problems.append(f"{path.name}: invalid or duplicate file {rest!r}")
             continue
-        listed[relative.as_posix()] = digest
+        listed[key_name] = digest
     for rel, digest in listed.items():
         target = path.parent / rel
         if not target.is_file():
@@ -83,7 +84,7 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
 
 
 def check_budget_tiers(records: list[tuple[int, str, dict[str, Any]]], catalog: dict[str, Any] | None) -> list[str]:
-    """With a split-group catalog, every record must carry its group's frozen total_query_budget."""
+    """With a split-group catalog, every record must be in the catalog and carry its frozen total_query_budget."""
     errors: list[str] = []
     if not catalog:
         return errors
@@ -91,12 +92,16 @@ def check_budget_tiers(records: list[tuple[int, str, dict[str, Any]]], catalog: 
     if not any(group in SPLIT_BUDGETS for group in group_of.values()):
         return errors  # datasets without split groups (e.g. tune_200) have no frozen tier rule
     for _line_no, _raw, obj in records:
-        group = group_of.get(obj.get("problem_id"))
+        pid = obj.get("problem_id")
+        group = group_of.get(pid)
         if any(type(v) is not int for v in obj.get("budget", {}).values()):
-            errors.append(f"{obj.get('problem_id')}: budget fields require integer literals")
+            errors.append(f"{pid}: budget fields require integer literals")
+        if group is None:
+            errors.append(f"{pid}: problem_id is missing from the budget-tier catalog")
+            continue
         explicit = (obj.get("budget") or {}).get("total_query_budget")
         if group in SPLIT_BUDGETS and explicit != SPLIT_BUDGETS[group]:
-            errors.append(f"{obj.get('problem_id')}: group {group} must run with "
+            errors.append(f"{pid}: group {group} must run with "
                           f"budget.total_query_budget={SPLIT_BUDGETS[group]}, got {explicit!r}")
     return errors
 
@@ -148,6 +153,10 @@ class Batch:
         self.stdout_lines = 0
         self.started_text, self.started_dt = utc_now()
         self.sha256sums_ok: bool | None = None
+        self.eval_bin_sha: str | None = None
+        self.input_file_sha: str | None = None
+        self.manifest_file_sha: str | None = None
+        self.summary_validator = jl.Validator.from_file(bc.SCHEMA_DIR / "eval_summary.schema.json")
 
     # ---- pre-flight -------------------------------------------------------------------------
     def preflight(self) -> None:
@@ -155,37 +164,62 @@ class Batch:
                                 (self.input_path, "--input")):
             if not required.is_file():
                 raise EvalRunError(f"{label}: file not found: {required}")
+        self.eval_bin_sha = bc.sha256_file(self.eval_bin)
         try:
-            self.manifest = bc.load_json_file(self.manifest_path)
-        except (ValueError, bc.DataError) as exc:
+            manifest_bytes = self.manifest_path.read_bytes()
+            self.manifest_file_sha = bc.sha256_bytes(manifest_bytes)
+            self.manifest = json.loads(manifest_bytes.decode("utf-8"),
+                                       parse_constant=bc._reject_constant, parse_float=bc._finite_float)
+        except (OSError, ValueError, bc.DataError) as exc:
             raise EvalRunError(f"--manifest: invalid JSON ({exc})") from exc
+        if not isinstance(self.manifest, dict):
+            raise EvalRunError("--manifest: top-level JSON must be an object")
         manifest_errors = jl.Validator.from_file(bc.SCHEMA_DIR / "engine_manifest.schema.json").validate(self.manifest)
         if not manifest_errors:
             manifest_errors += bc.check_manifest_semantics(self.manifest)
         if manifest_errors:
             raise EvalRunError("invalid manifest: " + "; ".join(str(e) for e in manifest_errors[:5]))
         try:
-            self.records = list(bc.iter_jsonl(self.input_path))
-        except bc.DataError as exc:
+            input_bytes = self.input_path.read_bytes()
+            self.input_file_sha = bc.sha256_bytes(input_bytes)
+            self.records = list(bc.parse_jsonl_bytes(input_bytes, str(self.input_path)))
+        except (OSError, bc.DataError) as exc:
             raise EvalRunError(str(exc)) from exc
         problem_schema = jl.Validator.from_file(bc.SCHEMA_DIR / "problem_jsonl.schema.json")
+        seen_input_ids: set[str] = set()
         for line_no, _raw, obj in self.records:
             errors = problem_schema.validate(obj)
             if not errors and any(type(v) is not int for v in obj.get("budget", {}).values()):
                 raise EvalRunError(f"line {line_no}: budget fields require integer literals")
             if errors:
                 raise EvalRunError(f"{self.input_path.name}:{line_no}: {errors[0]}")
+            pid = obj["problem_id"]
+            if pid in seen_input_ids:
+                raise EvalRunError(f"duplicate problem_id {pid!r} in the input (line {line_no})")
+            seen_input_ids.add(pid)
+        if not self.records:
+            raise EvalRunError("input JSONL contains no problems")
         self.catalog: dict[str, Any] | None = None
         self.catalog_sha: str | None = None
         if self.args.catalog:
             catalog_path = Path(self.args.catalog)
             try:
-                self.catalog = bc.load_json_file(catalog_path)
+                catalog_bytes = catalog_path.read_bytes()
+                self.catalog = json.loads(catalog_bytes.decode("utf-8"),
+                                          parse_constant=bc._reject_constant, parse_float=bc._finite_float)
             except (OSError, ValueError, bc.DataError) as exc:
                 raise EvalRunError(f"--catalog: {exc}") from exc
-            if jl.Validator.from_file(bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(self.catalog):
+            if not isinstance(self.catalog, dict) or jl.Validator.from_file(
+                    bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(self.catalog):
                 raise EvalRunError("invalid catalog")
-            self.catalog_sha = bc.sha256_file(catalog_path)
+            self.catalog_sha = bc.sha256_bytes(catalog_bytes)
+            catalog_ids = [e["problem_id"] for e in self.catalog["problems"]]
+            if len(catalog_ids) != len(set(catalog_ids)):
+                raise EvalRunError("catalog has duplicate problem_id entries")
+            try:
+                bc.check_catalog_labels(self.catalog)
+            except bc.DataError as exc:
+                raise EvalRunError(f"invalid catalog labels: {exc}") from exc
             tier_errors = check_budget_tiers(self.records, self.catalog)
             if tier_errors:
                 raise EvalRunError("budget tier check failed: " + "; ".join(tier_errors[:5]))
@@ -197,31 +231,40 @@ class Batch:
                 raise EvalRunError("SHA256SUMS verification failed: " + "; ".join(problems[:5]))
         if self.args.blind:
             if not (self.catalog and self.sha256sums_ok and self.args.out_meta and self.args.out_traces
-                    and self.args.submit_mode == "sequential" and self.manifest["freeze_stage"] == "pre_blind"
+                    and self.args.out_summary and self.args.submit_mode == "sequential"
+                    and self.manifest["freeze_stage"] == "pre_blind"
                     and self.manifest.get("solver_config")):
-                raise EvalRunError("blind run requires pre_blind config, sequential mode, catalog, hashes, traces and metrics")
+                raise EvalRunError("blind run requires pre_blind config, sequential mode, catalog, hashes, summary, traces and metrics")
             if (self.manifest["platform"]["os"] != detect_os() or
                     (self.args.os and self.args.os != detect_os())):
                 raise EvalRunError("blind run must use the actual host OS and its manifest")
-            bc.check_catalog_labels(self.catalog)
             ids = {obj["problem_id"] for _, _, obj in self.records}
             if (self.catalog.get("dataset") != "blind_500" or len(self.records) != 500
                     or len(ids) != 500 or len(self.catalog["problems"]) != 500
                     or ids != {e["problem_id"] for e in self.catalog["problems"]}):
                 raise EvalRunError("blind catalog and input must bind the same 500 distinct problems")
-            for _, _, record in self.records:
-                bc.replay_history(bc.problem_view(record))
+            if self.catalog.get("input_file") and Path(self.catalog["input_file"]).name != self.input_path.name:
+                raise EvalRunError("blind catalog input_file does not name the input file")
+            try:
+                for _, _, record in self.records:
+                    bc.replay_history(bc.problem_view(record))
+            except bc.DataError as exc:
+                raise EvalRunError(f"blind input history/target semantics invalid: {exc}") from exc
         outputs = (self.args.out_summary, self.args.out_traces, self.args.out_meta, self.args.stderr_out)
-        protected = {Path(p).resolve() for p in (self.input_path, self.manifest_path, self.eval_bin,
+        protected = {bc.os_path_key(p) for p in (self.input_path, self.manifest_path, self.eval_bin,
                                                  self.args.catalog, self.args.sha256sums) if p}
+        if self.args.sha256sums and (
+                bc.sha256_file(self.input_path) != self.input_file_sha
+                or bc.sha256_file(self.manifest_path) != self.manifest_file_sha):
+            raise EvalRunError("input or manifest changed while being read at preflight")
         for out in outputs:
             if out:
-                path = Path(out).resolve()
+                path_key = bc.os_path_key(out)
                 if self.args.blind and Path(out).exists():
                     raise EvalRunError("blind run requires fresh output paths")
-                if path in protected:
+                if path_key in protected:
                     raise EvalRunError("output paths must be distinct from inputs and one another")
-                protected.add(path)
+                protected.add(path_key)
         for out in outputs:
             if out:
                 target = Path(out)
@@ -244,8 +287,6 @@ class Batch:
                                 bufsize=0, env=env)
         stdout_lines = _StdoutLines(proc.stdout)
         stderr = _StderrTail()
-        if args.stderr_out:
-            stderr.file = open(args.stderr_out, "wb")
         stdout_lines.start()
         log_errors = []
 
@@ -261,11 +302,14 @@ class Batch:
         stderr_thread.start()
         window = max(1, args.jobs) if args.submit_mode == "pipelined" else 1
         self.window = window
-        summary_file = open(args.out_summary, "wb") if args.out_summary else None
+        summary_file = None
         failure: str | None = None
         killed = False
         timed_out = False
         try:
+            if args.stderr_out:
+                stderr.file = open(args.stderr_out, "wb")
+            summary_file = open(args.out_summary, "wb") if args.out_summary else None
             index = 0
             while index < len(self.records) or len(self.done) < index:
                 while index < len(self.records) and index - len(self.done) < window:
@@ -285,6 +329,15 @@ class Batch:
             if extra is not None:
                 raise EvalRunError(f"CLI wrote unexpected extra output after the last summary: {extra[:120]!r}")
             proc.wait(timeout=args.shutdown_timeout_s)
+            if traces_path is not None:
+                if not traces_path.is_file():
+                    raise EvalRunError("CLI exited 0 without writing --out-traces")
+                raw_traces = traces_path.read_bytes()
+                if b"\r" in raw_traces or (raw_traces and not raw_traces.endswith(b"\n")):
+                    raise EvalRunError("traces file is not LF-terminated without CR")
+                trace_lines = [ln for ln in raw_traces.split(b"\n") if ln]
+                if len(trace_lines) != len(self.records):
+                    raise EvalRunError(f"traces file has {len(trace_lines)} lines for {len(self.records)} problems")
         except (EvalRunError, BrokenPipeError, OSError, ValueError, subprocess.TimeoutExpired, queue.Empty) as exc:
             failure = f"{type(exc).__name__}: {exc}" if not isinstance(exc, EvalRunError) else str(exc)
             try:
@@ -293,17 +346,41 @@ class Batch:
             except subprocess.TimeoutExpired:
                 proc.kill()  # TerminateProcess yields exit code 1; that is not the CLI's own verdict.
                 killed = True
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        except Exception as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+            killed = True
+            try:
+                proc.kill()
                 proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if summary_file is not None:
                 summary_file.close()
             stderr_thread.join(timeout=args.shutdown_timeout_s)
+            stdout_lines.join(timeout=2.0)
             if stderr_thread.is_alive() or log_errors:
                 failure = failure or (log_errors[0] if log_errors else "stderr drain timed out")
             if stderr.file is not None:
                 log = stderr.file
                 stderr.file = None
                 log.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None and not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
         return_code = proc.returncode
         exit_code = return_code if return_code in (0, 1, 2) else 3
         if failure is not None:
@@ -337,13 +414,18 @@ class Batch:
         text = raw.decode("utf-8")
         if not text.endswith("\n"):
             raise EvalRunError("CLI stdout ended with a partial line")
+        if "\r" in text:
+            raise EvalRunError("CLI stdout summary line contains CR; contract requires UTF-8 + LF")
         try:
-            obj = json.loads(text, parse_constant=bc._reject_constant)
-        except (json.JSONDecodeError, bc.DataError) as exc:
+            obj = json.loads(text, parse_constant=bc._reject_constant, parse_float=bc._finite_float)
+        except (ValueError, bc.DataError) as exc:
             raise EvalRunError(f"CLI wrote a non-JSON line to stdout: {text[:120]!r} ({exc})")
         if not isinstance(obj, dict) or "problem_id" not in obj:
             raise EvalRunError(f"CLI summary line lacks problem_id: {text[:120]!r}")
-        pid = str(obj["problem_id"])
+        schema_errors = self.summary_validator.validate(obj)
+        if schema_errors:
+            raise EvalRunError(f"CLI summary line failed eval_summary schema: {schema_errors[0]}")
+        pid = obj["problem_id"]
         if pid in self.done or pid not in self.by_id:
             raise EvalRunError(f"CLI reported unknown or duplicate problem_id {pid!r}")
         complete_text, complete_dt = utc_now()
@@ -365,12 +447,14 @@ class Batch:
             "python": sys.version.split()[0],
             "started_utc": self.started_text,
             "finished_utc": finished_text,
-            "eval_bin": {"path": str(self.eval_bin), "sha256": bc.sha256_file(self.eval_bin)},
+            "eval_bin": {"path": str(self.eval_bin), "sha256": self.eval_bin_sha or bc.sha256_file(self.eval_bin)},
             "manifest": {"path": str(self.manifest_path), "manifest_sha256": self.manifest["manifest_sha256"],
+                         "file_sha256": self.manifest_file_sha or bc.sha256_file(self.manifest_path),
                          "backend": self.manifest.get("engine", {}).get("backend"),
                          "engine_version": self.manifest.get("engine", {}).get("version"),
                          "model_sha256": self.manifest.get("model", {}).get("sha256")},
-            "dataset": {"input_path": str(self.input_path), "input_sha256": bc.sha256_file(self.input_path),
+            "dataset": {"input_path": str(self.input_path),
+                        "input_sha256": self.input_file_sha or bc.sha256_file(self.input_path),
                         "catalog_path": str(Path(self.args.catalog)) if self.args.catalog else None,
                         "catalog_sha256": self.catalog_sha,
                         "dataset_version": self.catalog.get("dataset_version") if self.catalog else None,
