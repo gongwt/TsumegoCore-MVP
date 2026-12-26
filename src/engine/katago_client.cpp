@@ -68,7 +68,7 @@ double Percentile95(std::vector<double> samples) {
     if (samples.empty()) {
         return 0.0;
     }
-    const std::size_t index = static_cast<std::size_t>(0.95 * static_cast<double>(samples.size() - 1));
+    const std::size_t index = samples.size() - 1U - samples.size() / 20U;
     std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(index), samples.end());
     return samples[index];
 }
@@ -727,11 +727,16 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         net::readable_pipe& pipe = is_stderr ? channel->stderr_ : channel->stdout_;
         std::string buffer;
         for (;;) {
-            const auto [ec, n] = co_await net::async_read_until(pipe, net::dynamic_buffer(buffer), '\n',
+            const auto [ec, n] = co_await net::async_read_until(pipe, net::dynamic_buffer(buffer, kMaxLineBytes + 2U), '\n',
                                                                 net::as_tuple(net::use_awaitable));
             // Taken before anything else is done with the line: the stop confirmation latency ends when the
             // final package has arrived, not when this host has parsed it.
             const Clock::time_point received = Clock::now();
+            // Enforce the payload limit before dispatch, allowing a CRLF terminator.
+            if ((ec == net::error::not_found) || (n > kMaxLineBytes + 1U && buffer[n - 2U] != '\r')) {
+                self->Fault(index, generation, EngineErrorCode::kReadFailed, "an engine line exceeds 64 MiB");
+                co_return;
+            }
             if (n > 0) {
                 std::string_view line(buffer.data(), n);
                 if (line.back() == '\n') {
@@ -752,12 +757,6 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             if (ec) {
                 if (!is_stderr) {
                     self->OnStdoutClosed(index, generation, ec);
-                }
-                co_return;
-            }
-            if (buffer.size() > kMaxLineBytes) {
-                if (!is_stderr) {
-                    self->Fault(index, generation, EngineErrorCode::kReadFailed, "an engine line exceeds 64 MiB");
                 }
                 co_return;
             }

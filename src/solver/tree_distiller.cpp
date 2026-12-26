@@ -135,6 +135,7 @@ namespace {
     switch (r) {
     case Tier2BranchStopReason::kSettled:         return "kSettled";
     case Tier2BranchStopReason::kRefuted:         return "kRefuted";
+    case Tier2BranchStopReason::kInsufficientEvidence: return "kInsufficientEvidence";
     case Tier2BranchStopReason::kDepthLimit:      return "kDepthLimit";
     case Tier2BranchStopReason::kBudgetExhausted: return "kBudgetExhausted";
     case Tier2BranchStopReason::kTimeout:         return "kTimeout";
@@ -365,7 +366,7 @@ enum class TemplateBoundaryKind : uint8_t {
             (m_pos != std::string_view::npos) ? template_id.find('_', m_pos + 2U)
                                               : std::string_view::npos;
         if (m_pos != std::string_view::npos && dims_pos != std::string_view::npos &&
-            dims_pos > m_pos + 2U) {
+            dims_pos == m_pos + 3U) {
             uint8_t mode = 0U;
             bool mode_ok = true;
             for (const char ch : template_id.substr(m_pos + 2U, dims_pos - (m_pos + 2U))) {
@@ -482,25 +483,14 @@ enum class TemplateBoundaryKind : uint8_t {
         raw == "engine_error" || raw == "no_results") {
         return raw;
     }
-    if (raw.find("cancel") != std::string::npos) {
+    if (raw == "cancelled_by_short_circuit" || raw == "cancelled_by_and_refutation") {
         return "cancelled";
     }
-    if (raw.find("rules_overridden") != std::string::npos) {
-        return "rules_overridden";
-    }
-    if (raw.find("timeout") != std::string::npos) {
+    if (raw == "timeout_late_response") {
         return "timeout";
     }
-    if (raw.find("budget") != std::string::npos) {
-        return "budget_exhausted";
-    }
-    if (raw.find("no_results") != std::string::npos) {
-        return "no_results";
-    }
-    if (raw.find("error") != std::string::npos || raw.find("crash") != std::string::npos) {
-        return "engine_error";
-    }
-    return "converged";
+    // Transport, protocol, sibling faults and unknown reasons cannot establish convergence.
+    return "engine_error";
 }
 
 [[nodiscard]] std::string ColorChar(Color c) {
@@ -1203,8 +1193,10 @@ SgfTree DistillSolutionSgf(const TreeDistillerInput& input) {
                 ma_coords[m.move.index]) {
                 continue;
             }
-            if (m.is_suboptimal || !m.satisfies_target ||
-                m.status != input.best_moves[0].status) {
+            const bool satisfying = input.problem &&
+                input.problem->objective_mode == QueryObjectiveMode::kFindSatisfyingMove;
+            if ((satisfying && !m.satisfies_target) ||
+                (!satisfying && m.status != input.best_moves[0].status && m.is_suboptimal)) {
                 ma_coords[m.move.index] = true;
                 tree.root.marks.push_back(m.move.to_coord());
             }
@@ -1942,7 +1934,8 @@ Expected<std::string, ErrorDetail> SerializeTrajectoryRecordJson(const Trajector
         for (const ColoredMove& cm : history_path) {
             hpath.push_back(nlohmann::json::array({ColorChar(cm.color), MoveToSchemaString(cm.move)}));
         }
-        const std::string norm_reason = NormalizeCompletionReasonForSchema(q.completion_reason);
+        const std::string norm_reason = q.rules_overridden ? "rules_overridden" :
+            NormalizeCompletionReasonForSchema(q.completion_reason);
         nlohmann::json ref_state = nullptr;
         nlohmann::json ref_reason = nullptr;
         if (meta != nullptr && meta->has_reference_state) {

@@ -382,58 +382,51 @@ struct SingleKoReplaySetup {
         return std::nullopt;
     }
 
-    SingleKoReplaySetup setup(ctx.survival_tracker);
-    bool found_prefix = false;
-    for (std::size_t i = 0; i < candidate_pvs.size(); ++i) {
-        if (ReplayUnframedMovesPrefixForKo(
-                ctx, clean_roi, artificial_mask, candidate_pvs[i], &setup)) {
-            found_prefix = true;
-            break;
-        }
-    }
-    if (!found_prefix) {
-        return std::nullopt;
-    }
-
-    // In the unframed ROI projection of an F3 external threat, the responder fills or resolves the ko
-    // immediately after the external threat is projected onto unframed pass (`pass` -> `ign_mv`).
-    SurvivalTracker after_pass = setup.ko_tracker;
-    if (after_pass.to_play() != setup.first_threat_side ||
-        !after_pass.play(MoveOrPass::pass()).has_value()) {
-        return std::nullopt;
-    }
-
-    const MoveOrPass recap_mv = MoveOrPass::from_coord(setup.actual_ko_coord);
-    std::vector<MoveOrPass> ign_candidates;
-    if (eligible.test(recap_mv.index)) {
-        ign_candidates.push_back(recap_mv);
-    }
-    ForEachPoint(eligible, [&](uint16_t idx) {
-        const MoveOrPass mv{idx};
-        if (mv != recap_mv) {
-            ign_candidates.push_back(mv);
-        }
-    });
-
-    for (const MoveOrPass ign_mv : ign_candidates) {
-        SurvivalTracker ign_tr_state = after_pass;
-        const auto ign_tr = ign_tr_state.play(ign_mv);
-        if (!ign_tr.has_value() || ign_tr_state.board().simple_ko_point.has_value() ||
-            TriggersSecondKo(*ign_tr, ign_mv, setup.primary_ko_pair)) {
+    for (const auto& pv : candidate_pvs) {
+        SingleKoReplaySetup setup(ctx.survival_tracker);
+        if (!ReplayUnframedMovesPrefixForKo(ctx, clean_roi, artificial_mask, pv, &setup)) {
             continue;
         }
-        const auto board_recap = PlayMoveWithInfo(
-            ign_tr_state.board(), setup.first_threat_side, recap_mv);
-        const bool primary_ko_still_recapturable =
-            board_recap.has_value() &&
-            !(board_recap->captured_stones & setup.primary_ko_pair).empty();
-        const auto ign_i1_proof = EvaluateOriginalBoardProof(ign_tr_state);
-        const bool target_settled_at_i1 = ign_i1_proof.has_value() && ign_i1_proof->proven;
-        if (primary_ko_still_recapturable && !target_settled_at_i1) {
+        // In the unframed ROI projection of an F3 external threat, the responder fills or resolves the ko
+        // immediately after the external threat is projected onto unframed pass (`pass` -> `ign_mv`).
+        SurvivalTracker after_pass = setup.ko_tracker;
+        if (after_pass.to_play() != setup.first_threat_side ||
+            !after_pass.play(MoveOrPass::pass()).has_value()) {
             continue;
         }
-        setup.ko_resolve_move = ign_mv;
-        return setup;
+
+        const MoveOrPass recap_mv = MoveOrPass::from_coord(setup.actual_ko_coord);
+        std::vector<MoveOrPass> ign_candidates;
+        if (eligible.test(recap_mv.index)) {
+            ign_candidates.push_back(recap_mv);
+        }
+        ForEachPoint(eligible, [&](uint16_t idx) {
+            const MoveOrPass mv{idx};
+            if (mv != recap_mv) {
+                ign_candidates.push_back(mv);
+            }
+        });
+
+        for (const MoveOrPass ign_mv : ign_candidates) {
+            SurvivalTracker ign_tr_state = after_pass;
+            const auto ign_tr = ign_tr_state.play(ign_mv);
+            if (!ign_tr.has_value() || ign_tr_state.board().simple_ko_point.has_value() ||
+                TriggersSecondKo(*ign_tr, ign_mv, setup.primary_ko_pair)) {
+                continue;
+            }
+            const auto board_recap = PlayMoveWithInfo(
+                ign_tr_state.board(), setup.first_threat_side, recap_mv);
+            const bool primary_ko_still_recapturable =
+                board_recap.has_value() &&
+                !(board_recap->captured_stones & setup.primary_ko_pair).empty();
+            const auto ign_i1_proof = EvaluateOriginalBoardProof(ign_tr_state);
+            const bool target_settled_at_i1 = ign_i1_proof.has_value() && ign_i1_proof->proven;
+            if (primary_ko_still_recapturable && !target_settled_at_i1) {
+                continue;
+            }
+            setup.ko_resolve_move = ign_mv;
+            return setup;
+        }
     }
     return std::nullopt;
 }
@@ -1107,7 +1100,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
     }
 
     // Store candidate bundles in canonical index table (0..361).
-    std::array<std::optional<CandidateProbeBundle>, QueryBudgetTracker::kCandidateSlots> bundles_by_idx;
+    std::vector<std::optional<CandidateProbeBundle>> bundles_by_idx(QueryBudgetTracker::kCandidateSlots);
     for (const CandidateProbeBundle& b : t1.candidates) {
         if (b.move.is_valid() && (b.move.is_pass() || !artificial_mask.test(b.move.index))) {
             bundles_by_idx[b.move.index] = b;
@@ -1160,7 +1153,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         std::vector<MoveEvalInfo> deepened_reply_infos;
         std::vector<MoveOrPass> required_root_replies;
     };
-    std::array<StabilityDeepeningState, QueryBudgetTracker::kCandidateSlots> stability_by_idx;
+    std::vector<StabilityDeepeningState> stability_by_idx(QueryBudgetTracker::kCandidateSlots);
 
     uint32_t aux_seq = 0U;
 
@@ -1182,6 +1175,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                                           uint32_t max_visits)
         -> boost::asio::awaitable<AuxQueryOutput> {
         AuxQueryOutput out;
+        if (short_circuit_winner) co_return out;
         if (engine_aborted || st.stop_requested()) {
             if (st.stop_requested()) {
                 push_reason(StopReason::kCancelled);
@@ -1504,9 +1498,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             tier2_stage_emitted = true;
             emit_stage(SolveStage::kTier2Verifying, tracker.used_total());
         }
-        const uint32_t deep_visits = std::max(
-            options_.solver_config.default_max_visits * 2U,
-            problem.budget.min_candidate_visits * 2U);
+        const uint32_t deep_visits = options_.solver_config.default_max_visits;
         const std::array<ColoredMove, 1> root_line{
             ColoredMove{.color = fresh_ctx.survival_tracker.to_play(), .move = mv},
         };
@@ -2240,8 +2232,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             sc_in.tier2_status = t2_opt->status;
             sc_in.tier2_evidence_level = t2_opt->evidence_level;
             sc_in.tier2_settled = t2_opt->settled;
-            sc_in.critical_replies_verified =
-                t2_opt->settled || (t2_opt->branch_stop_reason == Tier2BranchStopReason::kRefuted);
+            sc_in.critical_replies_verified = t2_opt->settled;
             sc_in.branch_status_flipped =
                 (t2_opt->branch_stop_reason == Tier2BranchStopReason::kDepthLimit && !t2_opt->settled);
             sc_in.tier2_stop_reason = t2_opt->branch_stop_reason;
@@ -2326,7 +2317,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
 
         // P1-5 Path B / P1-3: Single-ko exchange witness construction & F3-calibrated branch pricing.
         const bool tier2_allows_ko =
-            !sc_in.branch_status_flipped &&
+            !short_circuit_winner && sc_in.tier2_settled && !sc_in.branch_status_flipped &&
             (sc_in.tier2_stop_reason == Tier2BranchStopReason::kSettled ||
              sc_in.tier2_stop_reason == Tier2BranchStopReason::kRefuted);
         if (tier2_allows_ko && sc_res.classification_reason == "missing_ko_exchange_witness" &&

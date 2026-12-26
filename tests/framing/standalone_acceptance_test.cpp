@@ -10,6 +10,9 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <boost/asio/io_context.hpp>
+#include <boost/process/v2/process.hpp>
 #endif
 
 #include <gtest/gtest.h>
@@ -108,12 +111,9 @@ int RunExecutableCaptureExitCode(
     }
     return -1;
 #else
-    std::string cmd = "\"" + exe.string() + "\"";
-    for (const std::string& a : args) {
-        cmd += " \"" + a + "\"";
-    }
-    cmd += " >nul 2>nul";
-    return std::system(cmd.c_str());
+    boost::asio::io_context io;
+    boost::process::v2::process child(io, exe, args);
+    return child.wait();
 #endif
 }
 
@@ -596,9 +596,24 @@ TEST(StandaloneAcceptanceTest, CliExecutableEndToEndExitCodesAndJsonReport) {
     EXPECT_EQ(missing_code, 2);
 }
 
+std::filesystem::path FrozenEnvironment(const char* name) {
+#ifdef _WIN32
+    const std::wstring key(name, name + std::char_traits<char>::length(name));
+    wchar_t* value = nullptr;
+    std::size_t bytes = 0;
+    if (_wdupenv_s(&value, &bytes, key.c_str()) != 0 || !value) return {};
+    std::filesystem::path path(value);
+    std::free(value);
+    return path;
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+
 TEST(StandaloneAcceptanceTest, OptionalFrozenDatasetAcceptanceHook) {
-    const char* env_path = std::getenv("TSUMEGO_WP4_STANDALONE_JSONL");
-    if (env_path == nullptr || *env_path == '\0') {
+    const auto env_path = FrozenEnvironment("TSUMEGO_WP4_STANDALONE_JSONL");
+    if (env_path.empty()) {
         GTEST_SKIP() << "TSUMEGO_WP4_STANDALONE_JSONL is unset (awaiting T0.6 freeze).";
     }
 
@@ -607,14 +622,10 @@ TEST(StandaloneAcceptanceTest, OptionalFrozenDatasetAcceptanceHook) {
     opts.expected_positive_count = 200U;
     opts.verify_color_swap_symmetry = true;
     opts.require_frozen_digest = true;
-    if (const char* env_sha = std::getenv("TSUMEGO_WP4_STANDALONE_SHA256");
-        env_sha != nullptr && *env_sha != '\0') {
-        opts.expected_file_sha256 = std::string(env_sha);
-    }
-    if (const char* env_sums = std::getenv("TSUMEGO_WP4_STANDALONE_SHA256SUMS");
-        env_sums != nullptr && *env_sums != '\0') {
-        opts.sha256sums_path = std::filesystem::path(env_sums);
-    }
+    const auto sha = FrozenEnvironment("TSUMEGO_WP4_STANDALONE_SHA256");
+    if (!sha.empty()) opts.expected_file_sha256 = sha.string();
+    const auto sums = FrozenEnvironment("TSUMEGO_WP4_STANDALONE_SHA256SUMS");
+    if (!sums.empty()) opts.sha256sums_path = sums;
 
     const auto res = RunStandaloneFramingAcceptanceFromFile(std::filesystem::path(env_path), opts);
     ASSERT_TRUE(res.has_value()) << res.error().message;

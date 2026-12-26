@@ -525,6 +525,7 @@ TEST(SekiAndMatrixTest, StabilityThresholdAndDeepeningMatrix) {
     };
 
     StatusClassificationInput base;
+    base.tier2_settled = true;
     base.problem = &problem;
     base.ctx = &(*ctx);
     base.resolved_polarity = ctx->target.resolved_polarity;
@@ -539,6 +540,24 @@ TEST(SekiAndMatrixTest, StabilityThresholdAndDeepeningMatrix) {
         EXPECT_FALSE(res.stability_deepening_required);
         EXPECT_EQ(res.status, LifeStatus::kUnconditionalAlive);
         EXPECT_EQ(res.evidence_level, EvidenceLevel::kEngineEstimated);
+    }
+
+    {
+        auto in = base;
+        // An exit reason without a settled result cannot authenticate either ownership extreme.
+        in.tier2_settled = false;
+        for (auto reason : {Tier2BranchStopReason::kSettled, Tier2BranchStopReason::kRefuted,
+                            Tier2BranchStopReason::kInsufficientEvidence}) {
+            in.tier2_stop_reason = reason;
+            for (float mean : {-0.70f, 0.70f}) {
+                in.strict_evidence = MakeProbeEvidence(ProbeVariant::kStrict, 64U, make_own(mean));
+                in.lenient_evidence = MakeProbeEvidence(ProbeVariant::kLenient, 64U, make_own(mean));
+                const auto pending = ClassifyCandidateStatus(in);
+                EXPECT_EQ(pending.status, LifeStatus::kUnknown);
+                EXPECT_EQ(pending.evidence_level, EvidenceLevel::kUnresolved);
+            }
+        }
+
     }
 
     // 2) diff == 0.10 (0.90 vs 0.80) -> MUST trigger deepening; unattempted remains kUnknown
@@ -734,6 +753,7 @@ TEST(SekiAndMatrixTest, GrayZoneAndFixedWitnessUnionSensitivity) {
         const std::vector<MoveOrPass> capture_pv = {Mv(5, 5), Mv(0, 2), Mv(6, 6), Mv(0, 0)};
 
         StatusClassificationInput in;
+        in.tier2_settled = true;
         in.problem = &deep_zone;
         in.ctx = &(*ctx);
         in.resolved_polarity = ctx->target.resolved_polarity;
@@ -798,6 +818,7 @@ TEST(SekiAndMatrixTest, GrayZoneAndFixedWitnessUnionSensitivity) {
         own_pos[Mv(0, 1).index] = 0.90f;
 
         StatusClassificationInput fake_zone_witness;
+        fake_zone_witness.tier2_settled = true;
         fake_zone_witness.problem = &problem;
         fake_zone_witness.ctx = &(*ctx);
         fake_zone_witness.resolved_polarity = ctx->target.resolved_polarity;
@@ -864,6 +885,7 @@ TEST(SekiAndMatrixTest, SingleKoWitnessValidationAndFavorableUnfavorableKo) {
     valid_witness.ko_replay_moves = {Mv(0, 2)};
 
     StatusClassificationInput base;
+    base.tier2_settled = true;
     base.problem = &problem;
     base.ctx = &(*ctx);
     base.resolved_polarity = ProblemPolarity::kKill;
@@ -1009,6 +1031,7 @@ TEST(SekiAndMatrixTest, SingleKoWitnessValidationAndFavorableUnfavorableKo) {
         }
         if (in_roi_a.has_value() && in_roi_b.has_value() && out_roi_move.has_value()) {
             StatusClassificationInput framed_in;
+            framed_in.tier2_settled = true;
             framed_in.problem = &framed_problem;
             framed_in.ctx = &(*framed_ctx);
             framed_in.framed = &(*framed);
@@ -1240,6 +1263,7 @@ TEST(SekiAndMatrixTest, OneVisitRuleProvenExemptAndBaselineClampedDisabled) {
 
         // kKeepOriginalChain: non-empty strict_evidence.pv[0] != candidate_move MUST be rejected (P1 #5).
         StatusClassificationInput sample_pv_mismatch;
+        sample_pv_mismatch.tier2_settled = true;
         sample_pv_mismatch.problem = &problem;
         sample_pv_mismatch.ctx = &(*ctx);
         sample_pv_mismatch.resolved_polarity = ctx->target.resolved_polarity;
@@ -1368,6 +1392,7 @@ TEST(SekiAndMatrixTest, ReviewRegressions_ContextBindingGateAndTier2RefutedConsi
         // P2 #7: Both probes -0.85 with sufficient visits and tier2_stop_reason = kRefuted -> kDead (kEngineEstimated).
         {
             StatusClassificationInput in;
+            in.tier2_settled = true;
             in.problem = &problem;
             in.ctx = &(*ctx);
             in.resolved_polarity = ProblemPolarity::kLive;
@@ -1640,6 +1665,7 @@ TEST(SekiAndMatrixTest, Round3ReviewRegressions_CarrierSekiEqualWitnessAndKoTerm
         kw.ko_replay_moves = {Mv(0, 4)};
 
         StatusClassificationInput in;
+        in.tier2_settled = true;
         in.problem = &zone_ko;
         in.ctx = &(*ctx);
         in.resolved_polarity = ProblemPolarity::kKill;
@@ -1728,6 +1754,7 @@ TEST(SekiAndMatrixTest, Round3ReviewRegressions_CarrierSekiEqualWitnessAndKoTerm
         fav_witness.ko_replay_moves = {Mv(0, 2)};
 
         StatusClassificationInput ko_in;
+        ko_in.tier2_settled = true;
         ko_in.problem = &problem;
         ko_in.ctx = &(*ctx);
         ko_in.resolved_polarity = ProblemPolarity::kKill;
@@ -1898,6 +1925,7 @@ TEST(SekiAndMatrixTest, Round4ReviewRegressions_PvReplayFailureEqualSubsetFlipAn
         kw.ko_replay_moves = {Mv(0, 4)};
 
         StatusClassificationInput in;
+        in.tier2_settled = true;
         in.problem = &zone_ko;
         in.ctx = &(*ctx);
         in.resolved_polarity = ProblemPolarity::kKill;
@@ -1965,6 +1993,7 @@ TEST(SekiAndMatrixTest, Round4ReviewRegressions_PvReplayFailureEqualSubsetFlipAn
         };
 
         StatusClassificationInput in;
+        in.tier2_settled = true;
         in.problem = &problem;
         in.ctx = &(*ctx);
         in.resolved_polarity = ProblemPolarity::kKill;
@@ -2137,6 +2166,7 @@ TEST(SekiAndMatrixTest, Round5ReviewRegressions_PvEndpointProofConflictAndKoReso
         };
 
         StatusClassificationInput in;
+        in.tier2_settled = true;
         in.problem = &ko_prob;
         in.ctx = &(*ctx);
         in.resolved_polarity = ProblemPolarity::kKill;
@@ -2218,6 +2248,7 @@ TEST(SekiAndMatrixTest, Round5ReviewRegressions_PvEndpointProofConflictAndKoReso
         nf_own_pos[Mv(4, 2).index] = 0.85f;
 
         StatusClassificationInput nf_in;
+        nf_in.tier2_settled = true;
         nf_in.problem = &nonfill_ko;
         nf_in.ctx = &(*nf_ctx);
         nf_in.resolved_polarity = ProblemPolarity::kKill;

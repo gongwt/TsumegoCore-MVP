@@ -331,8 +331,10 @@ std::string LineRefusal(const std::string_view number, const ProblemImportError&
     return fault.field == "line" ? at + fault.reason : at + fault.field + ": " + fault.reason;
 }
 
-int Run(const int argc, const char* const* argv) {
+int Run(const int argc, char** argv) {
     CLI::App app{"Solve the JSONL problems on stdin with KataGo, one summary line per problem on stdout."};
+    bool blind = false;
+    app.add_flag("--blind", blind, "require a pre_blind manifest with frozen solver settings");
     std::string manifestText;
     std::string tracesText;
     app.add_option("--manifest", manifestText, "engine_manifest.<os>.json: the engine to start (required)")
@@ -345,7 +347,7 @@ int Run(const int argc, const char* const* argv) {
         "Exit codes: 0 batch complete; 1 engine or I/O fault, or a problem ended with stop_reason\n"
         "kEngineError; 2 invocation or configuration error, or a line that is not one problem.");
     try {
-        app.parse(argc, argv);
+        app.parse(argc, app.ensure_utf8(argv));
     } catch (const CLI::ParseError& error) {
         const int code = app.exit(error);
         return code == 0 ? kComplete : kUsageOrConfiguration;
@@ -366,6 +368,7 @@ int Run(const int argc, const char* const* argv) {
     // identity the batch is bound to.
     ManifestLoadOptions document;
     document.verification = ManifestVerification::kIdentity;
+    document.require_pre_blind = blind;
     const Expected<EngineManifest, EngineError> read = LoadEngineManifest(manifest, document);
     if (!read) {
         return Refuse("engine manifest " + manifestText + ": " + read.error().message);

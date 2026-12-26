@@ -184,6 +184,20 @@ TEST(PolarityAndTargetTest, InvalidTargetCoordTargetZoneAndDisjointJointTargetRe
     }
 }
 
+TEST(PolarityAndTargetTest, MixedZoneSelectsOnlyTheUniquelyEnclosedGroup) {
+    for (const Color player : {Color::kBlack, Color::kWhite}) {
+        auto problem = MakeSolidEnclosedCornerProblem(player);
+        problem.target_zone = MaskFromSgf({"cc", "cd"});
+        problem.polarity = player == Color::kBlack ? ProblemPolarity::kLive : ProblemPolarity::kKill;
+        const auto target = ResolveProblemTarget(problem);
+        ASSERT_TRUE(target.has_value());
+        EXPECT_EQ(target->defender_color, Color::kBlack);
+        EXPECT_EQ(target->resolved_polarity, problem.polarity);
+        EXPECT_EQ(target->target_zone, *problem.target_zone);
+        EXPECT_EQ(target->original_target_stones, MaskFromSgf({"ca", "da", "cb", "db", "ac", "bc", "cc"}));
+    }
+}
+
 TEST(PolarityAndTargetTest, SameTargetBlockResolvesLiveAndKillAndRejectsPolarityContradiction) {
     // Same shape: Black to play -> kLive; White to play -> kKill
     {

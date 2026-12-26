@@ -59,7 +59,12 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
         if not bc.SHA256_RE.fullmatch(digest):
             problems.append(f"{path.name}: malformed line {line!r}")
             continue
-        listed[Path(rest).as_posix()] = digest
+        relative = Path(rest)
+        if (not rest or relative.is_absolute() or ".." in relative.parts or relative.as_posix() in listed
+                or not (path.parent / relative).resolve().is_relative_to(path.parent.resolve())):
+            problems.append(f"{path.name}: invalid or duplicate file {rest!r}")
+            continue
+        listed[relative.as_posix()] = digest
     for rel, digest in listed.items():
         target = path.parent / rel
         if not target.is_file():
@@ -77,7 +82,7 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
     return (not problems), problems
 
 
-def check_budget_tiers(records: list[tuple[int, dict[str, Any]]], catalog: dict[str, Any] | None) -> list[str]:
+def check_budget_tiers(records: list[tuple[int, str, dict[str, Any]]], catalog: dict[str, Any] | None) -> list[str]:
     """With a split-group catalog, every record must carry its group's frozen total_query_budget."""
     errors: list[str] = []
     if not catalog:
@@ -87,6 +92,8 @@ def check_budget_tiers(records: list[tuple[int, dict[str, Any]]], catalog: dict[
         return errors  # datasets without split groups (e.g. tune_200) have no frozen tier rule
     for _line_no, _raw, obj in records:
         group = group_of.get(obj.get("problem_id"))
+        if any(type(v) is not int for v in obj.get("budget", {}).values()):
+            errors.append(f"{obj.get('problem_id')}: budget fields require integer literals")
         explicit = (obj.get("budget") or {}).get("total_query_budget")
         if group in SPLIT_BUDGETS and explicit != SPLIT_BUDGETS[group]:
             errors.append(f"{obj.get('problem_id')}: group {group} must run with "
@@ -122,7 +129,7 @@ class _StderrTail:
     def write(self, text: str) -> None:
         self.lines.append(text)
         if self.file is not None:
-            self.file.write(text)
+            self.file.write(text.encode("utf-8"))
 
     def tail(self, count: int) -> list[str]:
         return list(self.lines)[-count:]
@@ -149,11 +156,12 @@ class Batch:
             if not required.is_file():
                 raise EvalRunError(f"{label}: file not found: {required}")
         try:
-            self.manifest = json.loads(self.manifest_path.read_bytes().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.manifest = bc.load_json_file(self.manifest_path)
+        except (ValueError, bc.DataError) as exc:
             raise EvalRunError(f"--manifest: invalid JSON ({exc})") from exc
         manifest_errors = jl.Validator.from_file(bc.SCHEMA_DIR / "engine_manifest.schema.json").validate(self.manifest)
-        manifest_errors += bc.check_manifest_semantics(self.manifest)
+        if not manifest_errors:
+            manifest_errors += bc.check_manifest_semantics(self.manifest)
         if manifest_errors:
             raise EvalRunError("invalid manifest: " + "; ".join(str(e) for e in manifest_errors[:5]))
         try:
@@ -163,6 +171,8 @@ class Batch:
         problem_schema = jl.Validator.from_file(bc.SCHEMA_DIR / "problem_jsonl.schema.json")
         for line_no, _raw, obj in self.records:
             errors = problem_schema.validate(obj)
+            if not errors and any(type(v) is not int for v in obj.get("budget", {}).values()):
+                raise EvalRunError(f"line {line_no}: budget fields require integer literals")
             if errors:
                 raise EvalRunError(f"{self.input_path.name}:{line_no}: {errors[0]}")
         self.catalog: dict[str, Any] | None = None
@@ -170,9 +180,11 @@ class Batch:
         if self.args.catalog:
             catalog_path = Path(self.args.catalog)
             try:
-                self.catalog = json.loads(catalog_path.read_bytes().decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.catalog = bc.load_json_file(catalog_path)
+            except (OSError, ValueError, bc.DataError) as exc:
                 raise EvalRunError(f"--catalog: {exc}") from exc
+            if jl.Validator.from_file(bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(self.catalog):
+                raise EvalRunError("invalid catalog")
             self.catalog_sha = bc.sha256_file(catalog_path)
             tier_errors = check_budget_tiers(self.records, self.catalog)
             if tier_errors:
@@ -183,7 +195,34 @@ class Batch:
             self.sha256sums_ok, problems = verify_sha256sums(Path(self.args.sha256sums), required)
             if not self.sha256sums_ok:
                 raise EvalRunError("SHA256SUMS verification failed: " + "; ".join(problems[:5]))
-        for out in (self.args.out_summary, self.args.out_traces, self.args.out_meta, self.args.stderr_out):
+        if self.args.blind:
+            if not (self.catalog and self.sha256sums_ok and self.args.out_meta and self.args.out_traces
+                    and self.args.submit_mode == "sequential" and self.manifest["freeze_stage"] == "pre_blind"
+                    and self.manifest.get("solver_config")):
+                raise EvalRunError("blind run requires pre_blind config, sequential mode, catalog, hashes, traces and metrics")
+            if (self.manifest["platform"]["os"] != detect_os() or
+                    (self.args.os and self.args.os != detect_os())):
+                raise EvalRunError("blind run must use the actual host OS and its manifest")
+            bc.check_catalog_labels(self.catalog)
+            ids = {obj["problem_id"] for _, _, obj in self.records}
+            if (self.catalog.get("dataset") != "blind_500" or len(self.records) != 500
+                    or len(ids) != 500 or len(self.catalog["problems"]) != 500
+                    or ids != {e["problem_id"] for e in self.catalog["problems"]}):
+                raise EvalRunError("blind catalog and input must bind the same 500 distinct problems")
+            for _, _, record in self.records:
+                bc.replay_history(bc.problem_view(record))
+        outputs = (self.args.out_summary, self.args.out_traces, self.args.out_meta, self.args.stderr_out)
+        protected = {Path(p).resolve() for p in (self.input_path, self.manifest_path, self.eval_bin,
+                                                 self.args.catalog, self.args.sha256sums) if p}
+        for out in outputs:
+            if out:
+                path = Path(out).resolve()
+                if self.args.blind and Path(out).exists():
+                    raise EvalRunError("blind run requires fresh output paths")
+                if path in protected:
+                    raise EvalRunError("output paths must be distinct from inputs and one another")
+                protected.add(path)
+        for out in outputs:
             if out:
                 target = Path(out)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -196,6 +235,8 @@ class Batch:
         args = self.args
         traces_path = Path(args.out_traces) if args.out_traces else None
         cmd = [str(self.eval_bin), *args.eval_pre_arg, "--manifest", str(self.manifest_path)]
+        if args.blind:
+            cmd.append("--blind")
         if traces_path is not None:
             cmd += ["--out-traces", str(traces_path)]
         env = dict(os.environ)
@@ -206,9 +247,17 @@ class Batch:
         if args.stderr_out:
             stderr.file = open(args.stderr_out, "wb")
         stdout_lines.start()
-        stderr_thread = threading.Thread(
-            target=lambda: [stderr.write(line.decode("utf-8", errors="replace"))
-                            for line in iter(proc.stderr.readline, b"")], daemon=True)
+        log_errors = []
+
+        def drain_stderr():
+            for line in iter(proc.stderr.readline, b""):
+                try:
+                    stderr.write(line.decode("utf-8", errors="replace"))
+                except OSError as exc:
+                    if not log_errors:
+                        log_errors.append(str(exc))
+
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         stderr_thread.start()
         window = max(1, args.jobs) if args.submit_mode == "pipelined" else 1
         self.window = window
@@ -248,8 +297,13 @@ class Batch:
         finally:
             if summary_file is not None:
                 summary_file.close()
+            stderr_thread.join(timeout=args.shutdown_timeout_s)
+            if stderr_thread.is_alive() or log_errors:
+                failure = failure or (log_errors[0] if log_errors else "stderr drain timed out")
             if stderr.file is not None:
-                stderr.file.close()
+                log = stderr.file
+                stderr.file = None
+                log.close()
         return_code = proc.returncode
         exit_code = return_code if return_code in (0, 1, 2) else 3
         if failure is not None:
@@ -346,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-traces")
     parser.add_argument("--out-meta")
     parser.add_argument("--catalog", help="scoring catalog; enables the frozen budget tier check")
+    parser.add_argument("--blind", action="store_true", help="require frozen blind inputs and sequential submission")
     parser.add_argument("--sha256sums", help="frozen hash manifest to re-verify (must list --input and --catalog)")
     parser.add_argument("--jobs", type=int, default=1, help="in-flight window for --submit-mode pipelined")
     parser.add_argument("--submit-mode", choices=["auto", "sequential", "pipelined"], default="auto")
@@ -364,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         args.jobs = 1
     try:
         return Batch(args).run()
-    except EvalRunError as exc:
+    except (EvalRunError, bc.DataError) as exc:
         print(f"run_eval_batch: error: {exc}", file=sys.stderr)
         return 3
     except OSError as exc:

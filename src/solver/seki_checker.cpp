@@ -215,6 +215,7 @@ struct DiagonalStats {
 }
 
 [[nodiscard]] std::string VerifyMutualSharedDameDeadlock(
+    const BoardHistory& history,
     const BoardState& board,
     const BoardTopology& topology,
     Color defender_color,
@@ -293,6 +294,10 @@ struct DiagonalStats {
                 failure_reason = "shared_dame_fill_illegal_or_suicide";
                 return;
             }
+            if (history.has_visited_layout(fill_tr->next_state)) {
+                failure_reason = "deadlock_probe_depends_on_superko";
+                return;
+            }
             if (fill_tr->captured_count > 0U) {
                 failure_reason = fill_tr->next_state.simple_ko_point.has_value()
                                      ? "shared_dame_fill_captures_with_ko"
@@ -315,6 +320,10 @@ struct DiagonalStats {
                 PlayMoveWithInfo(fill_tr->next_state, opp, MoveOrPass{atari_lib});
             if (!cap_tr.has_value()) {
                 failure_reason = "shared_dame_atari_uncapturable";
+                return;
+            }
+            if (history.has_visited_layout(cap_tr->next_state)) {
+                failure_reason = "deadlock_probe_depends_on_superko";
                 return;
             }
             if (cap_tr->next_state.simple_ko_point.has_value()) {
@@ -345,6 +354,10 @@ struct DiagonalStats {
                 if (play_tr.error().code == BoardErrorCode::kSimpleKoForbidden) {
                     failure_reason = "non_shared_liberty_blocked_by_simple_ko";
                 }
+                return;
+            }
+            if (history.has_visited_layout(play_tr->next_state)) {
+                failure_reason = "deadlock_probe_depends_on_superko";
                 return;
             }
             if (play_tr->captured_count > 0U) {
@@ -614,6 +627,7 @@ SekiCheckOutcome CheckSekiStructure(const SekiCheckInput& input) {
 
     // Step 2: Shared dame mutual deadlock verification (excluding throw-in / ko / snapback).
     const std::string deadlock_error = VerifyMutualSharedDameDeadlock(
+        replay_tracker.history(),
         unframed_board,
         *topology,
         defender_color,

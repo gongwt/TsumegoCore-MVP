@@ -598,7 +598,8 @@ TEST(SolverServiceTest, ASolveIsEndedByTheCallerAndTheServiceGoesOn) {
     HoldingEngine engine(HoldingEngine::Answer::kWithLatencies);
     std::unique_ptr<TsumegoSolverService> service = ServiceWith(engine);
     ASSERT_NE(service, nullptr);
-    const TsumegoProblem problem = EnclosedCorner();
+    TsumegoProblem problem = EnclosedCorner();
+    problem.budget.timeout_ms = DeadlineBeyondFraming(problem);
     CountingSink sink;
     {
         std::stop_source stop;
@@ -636,7 +637,8 @@ TEST(SolverServiceTest, AQueryCancelledByTheCallerCarriesTheTwoLatenciesOfItsRes
         HoldingEngine engine(answer);
         std::unique_ptr<TsumegoSolverService> service = ServiceWith(engine);
         ASSERT_NE(service, nullptr);
-        const TsumegoProblem problem = EnclosedCorner();
+        TsumegoProblem problem = EnclosedCorner();
+        problem.budget.timeout_ms = DeadlineBeyondFraming(problem);
         std::stop_source stop;
         StopWhenHeld whenHeld(engine, stop);
         const auto solved = service->Solve(problem, "cancelled-queries", stop.get_token());
@@ -734,7 +736,8 @@ TEST(SolverServiceTest, SeveralCallersSolveAtOnce) {
     std::unique_ptr<TsumegoSolverService> service = ServiceWith(engine);
     ASSERT_NE(service, nullptr);
     const TsumegoProblem settledByRule = Import(kTwoEyesRecord).problem;
-    const TsumegoProblem reachingTheEngine = EnclosedCorner();
+    TsumegoProblem reachingTheEngine = EnclosedCorner();
+    reachingTheEngine.budget.timeout_ms = DeadlineBeyondFraming(reachingTheEngine);
     constexpr int kCallers = 4;
     constexpr int kEach = 4;
     std::atomic<int> ruleTerminated{0};

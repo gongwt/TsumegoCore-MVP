@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tsumegocore/problem_jsonl.schema.json",
   "title": "TsumegoCore JSONL 题目输入（每行一个 JSON 对象）",
-  "description": "tsumego-eval / tsumego-cli 的题目交换格式。坐标一律使用 SGF 双字母 aa..ss（列字母在前），pass 编码为 \"pass\"；枚举使用 F4 枚举名。省略的可选字段取 TsumegoProblem 默认值，预算按 SolverConfig::default_budget 逐字段覆盖。校验子集见 bench/scripts/jsonschema_lite.py。",
+  "description": "tsumego-eval / tsumego-cli 的题目交换格式。坐标一律使用 SGF 双字母 aa..ss（列字母在前），pass 编码为 \"pass\"；枚举使用 F4 枚举名。省略的可选字段取 TsumegoProblem 默认值，预算按 SolverConfig::default_budget 逐字段覆盖。评测批输入必须为 19 路，预算必须写整数文字，违反任一条件时整批退出 2。校验子集见 bench/scripts/jsonschema_lite.py。",
   "type": "object",
   "additionalProperties": false,
   "required": ["problem_id", "sgf", "history_origin"],

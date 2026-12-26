@@ -1397,7 +1397,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
         out.lenient_target_ownership_mean = *l_zone;
         if (*s_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
             *l_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
-            !input.branch_status_flipped && IsSettledTier2StopReason(input.tier2_stop_reason)) {
+            input.tier2_settled && !input.branch_status_flipped && IsSettledTier2StopReason(input.tier2_stop_reason)) {
             out.status = LifeStatus::kDead;
             out.evidence_level = EvidenceLevel::kEngineEstimated;
             out.seki_check_reason = "skipped_empty_witness_confirmed_dead_in_zone";
@@ -1477,7 +1477,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
                     out.lenient_target_ownership_mean = *l_zone;
                     if (*s_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
                         *l_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
-                        !input.branch_status_flipped &&
+                        input.tier2_settled && !input.branch_status_flipped &&
                         IsSettledTier2StopReason(input.tier2_stop_reason)) {
                         out.stability_deepening_resolved = true;
                         out.status = LifeStatus::kDead;
@@ -1631,7 +1631,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
             out.seki_check_result = std::nullopt;
             out.seki_check_reason =
                 "not_triggered(strict=" + trig_strict.reason + ";lenient=" + trig_lenient.reason + ")";
-            if (input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
+            if (!input.tier2_settled || input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
                 out.status = LifeStatus::kUnknown;
                 out.evidence_level = EvidenceLevel::kUnresolved;
                 out.classification_reason = "unsettled_replies_prevent_alive_classification";
@@ -1793,7 +1793,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
             return FinalizeResult(std::move(out), input);
         }
 
-        if (input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
+        if (!input.tier2_settled || input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
             out.seki_check_reason = "skipped_ko_flip_unsettled";
             out.ko_diagnostic_reason = "tier2_unsettled_for_ko_classification";
             out.classification_reason = "tier2_unsettled_for_ko_classification";
@@ -1915,7 +1915,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
     // Rule 6: Both-dead (`<= theta_unconditional_dead`).
     if (active_strict_mean - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
         active_lenient_mean - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead) {
-        if (input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
+        if (!input.tier2_settled || input.branch_status_flipped || !IsSettledTier2StopReason(input.tier2_stop_reason)) {
             out.seki_check_reason = "skipped_both_dead_unsettled";
             out.classification_reason = "tier2_unsettled_for_dead_classification";
             return FinalizeResult(std::move(out), input, &pv_audit);

@@ -181,12 +181,13 @@ class CancelSampleGateTest(unittest.TestCase):
                 lines[0] = rewrite(lines[0].decode("utf-8")).encode("utf-8")
             paths["traces"].write_bytes(b"".join(lines))
             manifest_path = case_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(tf.sample_manifest()), encoding="utf-8")
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 code, report = sb.run_main_quiet([
                     "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
                     "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+                    "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
                     "--catalog", str(paths["catalog"]), "--enforce-l2-gates", "--enforce-l3-gates"])
             return code, report, stderr.getvalue()
 

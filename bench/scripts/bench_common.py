@@ -378,11 +378,102 @@ def problem_view(record: dict[str, Any]) -> ProblemView:
     )
 
 
+def replay_move(pos: Position, seen: set, color: str, move: str) -> Position:
+    """Replay one original-board move with positional superko. Pass is exempt."""
+    if color != pos.to_play:
+        raise DataError(f"wrong player for {color}[{move}]")
+    nxt = Position(19, opposite(color), pos.black.copy(), pos.white.copy())
+    if move == "pass":
+        return nxt
+    point = sgf_to_coord(move)
+    if point in pos.black or point in pos.white:
+        raise DataError(f"occupied move {move}")
+
+    def neighbors(p):
+        r, c = p
+        return {(i, j) for i, j in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)) if 0 <= i < 19 and 0 <= j < 19}
+
+    def surrounded(chain):
+        return all(not (neighbors(p) - nxt.black - nxt.white) for p in chain)
+
+    own, enemy = (nxt.black, nxt.white) if color == "B" else (nxt.white, nxt.black)
+    own.add(point)
+    for other in neighbors(point):
+        if other in enemy:
+            chain = _chain_at(nxt, other)
+            if surrounded(chain):
+                enemy.difference_update(chain)
+    if surrounded(_chain_at(nxt, point)):
+        raise DataError(f"suicide at {move}")
+    key = (frozenset(nxt.black), frozenset(nxt.white))
+    if key in seen:
+        raise DataError(f"positional superko at {move}")
+    seen.add(key)
+    return nxt
+
+
+def check_catalog_labels(catalog: dict[str, Any]) -> None:
+    """Apply to schema-validated catalogs before opening a blind run."""
+    for entry in catalog["problems"]:
+        moves = entry["accepted_first_moves"]
+        if len({m["move"] for m in moves}) != len(moves):
+            raise DataError(f"{entry['problem_id']}: duplicate accepted move")
+        if entry["group"] == "sente_score" and (not moves or any(
+                m.get("sente") is None or m.get("score_order") is None for m in moves)):
+            raise DataError(f"{entry['problem_id']}: missing sente/score order labels")
+    if catalog["dataset"] == "blind_500":
+        counts = {}
+        for entry in catalog["problems"]:
+            group = entry["group"]
+            counts[group] = counts.get(group, 0) + 1
+        if counts != {"basic_life_kill": 200, "ko_seki": 100, "sente_score": 80, "advanced": 120}:
+            raise DataError("blind_500 must have the frozen 200/100/80/120 group sizes")
+
+
+def replay_history(view: ProblemView) -> set:
+    pos = view.base_position or view.position
+    seen = {(frozenset(pos.black), frozenset(pos.white))}
+    for color, move in view.pre_moves:
+        pos = replay_move(pos, seen, color, move)
+    if pos != view.position:
+        raise DataError("pre_moves replay does not match the final board and PL")
+    return seen
+
+
+def solution_lines(view: ProblemView, sgf: str) -> list[list[list[str]]]:
+    """Validate every variation against the original position and its full history."""
+    root, _ = parse_sgf(sgf)
+    if _position_from_node(root, allow_moves=False) != view.position:
+        raise DataError("solution SGF root differs from the problem")
+    seen = replay_history(view)
+    pending = [(node, view.position, seen, []) for node in reversed(root.children)]
+    lines = []
+    while pending:
+        node, pos, history, prefix = pending.pop()
+        if any(node.get(prop) for prop in ("AB", "AW", "AE", "PL", "SZ")):
+            raise DataError("setup or PL inside a solution variation")
+        moves = [(p.ident, m or "pass") for p in node.props if p.ident in ("B", "W") for m in p.values]
+        if len(moves) != 1:
+            raise DataError("expected one move per solution node")
+        color, move = moves[0]
+        if not prefix and view.initial_ko_point is not None and move == coord_to_sgf(*view.initial_ko_point):
+            raise DataError("solution violates initial ko")
+        if len(prefix) >= 2 and prefix[-1][1] == prefix[-2][1] == "pass":
+            raise DataError("move after two passes")
+        branch = history.copy()
+        nxt = replay_move(pos, branch, color, move)
+        line = prefix + [[color, move]]
+        if not node.children:
+            lines.append(line)
+        pending.extend((child, nxt, branch, line) for child in reversed(node.children))
+    return lines
+
+
 def problem_keys(view: ProblemView) -> tuple[str, str]:
     """(isomorphism key, layout-only key) for a problem."""
     target: set[tuple[int, int]] = set(view.target_zone)
     if view.target_coord is not None:
-        target.add(view.target_coord)
+        target.update(_chain_at(view.position, view.target_coord))
     pos = view.position
     return (isomorphism_key(pos.black, pos.white, pos.to_play, target),
             layout_key(pos.black, pos.white, pos.to_play))
@@ -688,6 +779,10 @@ def _finite_float(text: str) -> Any:
     if not math.isfinite(value):
         raise ValueError(f"number {text} is not finite")
     return value
+
+
+def load_json_file(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant, parse_float=_finite_float)
 
 
 def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:

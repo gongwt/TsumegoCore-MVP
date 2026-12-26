@@ -151,7 +151,8 @@ enum class Tier2BranchStopReason : uint8_t {
     kBudgetExhausted = 3,
     kTimeout         = 4,
     kCancelled       = 5,
-    kEngineError     = 6
+    kEngineError     = 6,
+    kInsufficientEvidence = 7
 };
 
 struct Tier2BranchRecord {

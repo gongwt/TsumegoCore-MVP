@@ -897,7 +897,7 @@ double SamePercentile95(std::vector<double> samples) {
     if (samples.empty()) {
         return 0.0;
     }
-    const std::size_t index = static_cast<std::size_t>(0.95 * static_cast<double>(samples.size() - 1));
+    const std::size_t index = samples.size() - 1U - samples.size() / 20U;
     std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(index), samples.end());
     return samples[index];
 }

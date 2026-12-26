@@ -246,7 +246,7 @@
       "properties": {
         "root_candidate": { "$ref": "#/$defs/move" },
         "reached_plies": { "type": "integer", "minimum": 0, "maximum": 256, "description": "从候选子盘计 0，每追加一手加 1。" },
-        "branch_stop_reason": { "enum": ["kSettled", "kRefuted", "kDepthLimit", "kBudgetExhausted", "kTimeout", "kCancelled", "kEngineError"] },
+        "branch_stop_reason": { "enum": ["kSettled", "kRefuted", "kDepthLimit", "kInsufficientEvidence", "kBudgetExhausted", "kTimeout", "kCancelled", "kEngineError"] },
         "line": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/colored_move" } }
       }
     },

@@ -608,19 +608,18 @@ void CheckAnalysisConfig(const EngineManifest& manifest, const std::string& conf
     }
 }
 
-// "" when the variable is not set.
-std::string EnvironmentVariable(const char* name) {
+fs::path EngineRootEnvironment() {
 #if defined(_WIN32)
-    char* value = nullptr;
+    wchar_t* value = nullptr;
     std::size_t size = 0;
-    if (_dupenv_s(&value, &size, name) != 0 || value == nullptr) {
+    if (_wdupenv_s(&value, &size, L"TSUMEGO_ENGINE_ROOT") != 0 || !value) {
         return {};
     }
-    std::string text(value);
+    fs::path path(value);
     free(value);
-    return text;
+    return path;
 #else
-    const char* env = std::getenv(name);
+    const char* env = std::getenv("TSUMEGO_ENGINE_ROOT");
     return env != nullptr ? env : "";
 #endif
 }
@@ -629,7 +628,7 @@ fs::path ResolveEngineRoot(const fs::path& manifestPath, const std::string& exec
     if (!overrideRoot.empty()) {
         return overrideRoot;
     }
-    const std::string env = EnvironmentVariable("TSUMEGO_ENGINE_ROOT");
+    const auto env = EngineRootEnvironment();
     if (!env.empty()) {
         return fs::path(env);
     }

@@ -56,8 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _load_json(path: Path, errors: list[str]) -> Any:
     try:
-        return json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return bc.load_json_file(path)
+    except (OSError, ValueError, bc.DataError) as exc:
         errors.append(f"{path}: cannot load JSON ({exc})")
         return None
 
@@ -68,7 +68,10 @@ def _load_manifest(path: str, errors: list[str]) -> dict[str, Any] | None:
     if manifest is None:
         return None
     schema = jl.Validator.from_file(bc.SCHEMA_DIR / "engine_manifest.schema.json")
-    errors.extend(f"manifest {e}" for e in schema.validate(manifest))
+    faults = schema.validate(manifest)
+    if faults:
+        errors.extend(f"manifest {e}" for e in faults)
+        return None
     errors.extend(f"manifest: {e}" for e in bc.check_manifest_semantics(manifest))
     return manifest
 
@@ -97,10 +100,15 @@ def validate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     views: dict[str, bc.ProblemView] = {}
     records: dict[str, dict[str, Any]] = {}
     for line_no, _raw, obj in lines:
-        for err in schema.validate(obj):
-            errors.append(f"{input_path.name}:{line_no}: {err}")
+        faults = schema.validate(obj)
+        if faults:
+            errors.extend(f"{input_path.name}:{line_no}: {err}" for err in faults)
+            continue
         try:
             view = bc.problem_view(obj)
+            bc.replay_history(view)
+            if any(type(v) is not int for v in obj.get("budget", {}).values()):
+                raise bc.DataError("budget fields require integer literals")
         except bc.DataError as exc:
             errors.append(f"{input_path.name}:{line_no}: {exc}")
             continue
@@ -124,8 +132,10 @@ def validate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.catalog:
         catalog = _load_json(Path(args.catalog), errors)
         if catalog is not None:
-            for err in jl.Validator.from_file(bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(catalog):
-                errors.append(f"catalog: {err}")
+            faults = jl.Validator.from_file(bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(catalog)
+            if faults:
+                report["errors"] = errors + [f"catalog: {err}" for err in faults]
+                return 1, report
             if catalog.get("dataset") and f"{catalog['dataset']}.jsonl" != input_path.name:
                 errors.append(f"catalog dataset {catalog['dataset']!r} does not match input file {input_path.name!r}")
             for entry in catalog.get("problems", []):

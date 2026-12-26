@@ -257,6 +257,7 @@ std::optional<double> ComputeTargetOwnershipMean(
     ForEachPoint(witness_mask, [&](uint16_t idx) {
         sum += static_cast<double>(ownership_defender[idx]);
     });
+    if (!std::isfinite(sum)) return std::nullopt;
     return sum / static_cast<double>(count);
 }
 
@@ -436,7 +437,7 @@ RunTier1ProbeOrchestration(
         }
     };
 
-    std::array<std::optional<CandidateProbeBundle>, QueryBudgetTracker::kCandidateSlots> bundles;
+    std::vector<std::optional<CandidateProbeBundle>> bundles(QueryBudgetTracker::kCandidateSlots);
     std::array<bool, QueryBudgetTracker::kCandidateSlots> rule_checked{};
 
     auto ensure_bundle = [&](MoveOrPass mv) -> CandidateProbeBundle& {

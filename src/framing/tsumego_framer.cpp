@@ -1773,7 +1773,7 @@ Expected<FramedProbeSet, FramingFailure> FrameTsumegoProblem(
     const Color defender = ctx.target.defender_color;
 
     bool any_wall_benson_valid = false;
-    bool saw_history_conflict_on_valid_wall = false;
+    std::optional<FramingFailure> history_failure;
     std::optional<FramingFailure> last_failure;
 
     for (const WallCandidate& cand : wall_candidates) {
@@ -1796,8 +1796,7 @@ Expected<FramedProbeSet, FramingFailure> FrameTsumegoProblem(
         any_wall_benson_valid = true;
 
         if (!(cand.stones & history_avoid_mask).empty()) {
-            saw_history_conflict_on_valid_wall = true;
-            last_failure = MakeFailure(
+            history_failure = MakeFailure(
                 FramingError::kHistoryFrameConflict,
                 "Proposed iron wall overlaps historical base stones or pre_moves coordinates.",
                 HistoryAssumption::kVerifiedHistory);
@@ -1922,19 +1921,12 @@ Expected<FramedProbeSet, FramingFailure> FrameTsumegoProblem(
             return result_set;
         }
         if (last_failure.has_value() && last_failure->error == FramingError::kHistoryFrameConflict) {
-            saw_history_conflict_on_valid_wall = true;
+            history_failure = last_failure;
         }
     }
 
-    if (saw_history_conflict_on_valid_wall) {
-        return tl::unexpected(MakeFailure(
-            FramingError::kHistoryFrameConflict,
-            last_failure.has_value()
-                ? last_failure->detail
-                : "Framed history replay conflicts with historical base stones or pre_moves.",
-            HistoryAssumption::kVerifiedHistory,
-            last_failure.has_value() ? last_failure->failing_probe : std::nullopt,
-            last_failure.has_value() ? last_failure->offending_coord : std::nullopt));
+    if (history_failure) {
+        return tl::unexpected(std::move(*history_failure));
     }
     if (last_failure.has_value()) {
         return tl::unexpected(std::move(*last_failure));

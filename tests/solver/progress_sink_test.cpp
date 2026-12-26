@@ -349,7 +349,7 @@ TEST(ProgressSinkTest, NullVsNonNullReportEquivalenceAndSlowLatestWinsConsumer) 
         KataGoFramedSolverOptions opts;
         opts.problem_id = "equiv-001";
         opts.manifest_sha256 = std::string(64U, 'b');
-        opts.run_tier2_verification = false;
+        opts.run_tier2_verification = true;
         opts.run_fallback_sweep = false;
         opts.elapsed_ms_clock = [&clock_ms]() { return clock_ms.load(std::memory_order_relaxed); };
         KataGoFramedSolver solver(engine, opts);
@@ -368,8 +368,9 @@ TEST(ProgressSinkTest, NullVsNonNullReportEquivalenceAndSlowLatestWinsConsumer) 
     const SolveReport r_sink = run_solve(rec_sink.get());
 
     AssertSolveReportExactEqual(r_null, r_sink);
-    EXPECT_EQ(r_null.best_status, LifeStatus::kUnconditionalAlive);
-    EXPECT_EQ(r_sink.best_status, LifeStatus::kUnconditionalAlive);
+    // The mock suggests da, leaving W[aa] to capture the one-liberty chain in Tier-2.
+    EXPECT_EQ(r_null.best_status, LifeStatus::kDead);
+    EXPECT_EQ(r_sink.best_status, LifeStatus::kDead);
     EXPECT_EQ(rec_sink->completed_count, 1);
     ASSERT_FALSE(rec_sink->events.empty());
     EXPECT_EQ(rec_sink->events.back().stage, SolveStage::kCompleted);
@@ -399,7 +400,7 @@ TEST(ProgressSinkTest, NullVsNonNullReportEquivalenceAndSlowLatestWinsConsumer) 
             });
         KataGoFramedSolverOptions opts;
         opts.problem_id = "slow-consumer-001";
-        opts.run_tier2_verification = false;
+        opts.run_tier2_verification = true;
         opts.run_fallback_sweep = false;
         opts.elapsed_ms_clock = []() { return 15U; };
         KataGoFramedSolver solver(engine, opts);
@@ -426,7 +427,7 @@ TEST(ProgressSinkTest, NullVsNonNullReportEquivalenceAndSlowLatestWinsConsumer) 
             io, solver.async_solve(problem, ss.get_token(), &adapter), boost::asio::use_future);
         io.run();
         const SolveReport rep = fut.get();
-        EXPECT_EQ(rep.best_status, LifeStatus::kUnconditionalAlive);
+        EXPECT_EQ(rep.best_status, LifeStatus::kDead);
         consumer.join();
 
         EXPECT_EQ(adapter.completed_callbacks(), 1U);
@@ -479,7 +480,7 @@ TEST(ProgressSinkTest, LifecycleContractAcrossRootTerminalShortCircuitCancelTime
         EXPECT_EQ(obs.completed_after_drain, 1);
         sink.reset();
         EXPECT_TRUE(destroyed.load(std::memory_order_acquire));
-        EXPECT_FALSE(sink ? sink->callback_after_destroy.load() : false);
+        EXPECT_EQ(obs.completed_after_drain, obs.completed_at_resume);
     }
 
     // B) Candidate rule short-circuit (1-ply kill): best_moves[0] == goal_proving_move, kRuleTerminated
@@ -817,7 +818,7 @@ TEST(ProgressSinkTest, RefillEmitsProgressStageAndExportPreservesRealEvidence) {
     KataGoFramedSolverOptions opts;
     opts.problem_id = "refill-export-001";
     opts.manifest_sha256 = std::string(64U, 'b');
-    opts.run_tier2_verification = false;
+    opts.run_tier2_verification = true;
     opts.run_fallback_sweep = false;
     opts.elapsed_ms_clock = []() { return 5U; };
     KataGoFramedSolver solver(engine, opts);
@@ -832,7 +833,8 @@ TEST(ProgressSinkTest, RefillEmitsProgressStageAndExportPreservesRealEvidence) {
     EXPECT_EQ(rep.budget_stats.root_probe_queries, 2U);
     EXPECT_EQ(rep.budget_stats.focus_and_refill_queries, 2U);
     ASSERT_EQ(rep.best_moves.size(), 1U);
-    EXPECT_EQ(rep.best_moves[0].status, LifeStatus::kUnconditionalAlive);
+    EXPECT_EQ(rep.best_moves[0].status, LifeStatus::kDead);
+    EXPECT_EQ(rep.best_moves[0].evidence_level, EvidenceLevel::kEngineEstimated);
 
     // Export using indivisible SolveWithExportResult (both 4-arg and 5-arg overloads).
     const auto json_res = SerializeTrajectoryRecordJson(p, *ctx, res, "refill-export-001", std::string(64U, 'b'));
@@ -1490,15 +1492,15 @@ TEST(ProgressSinkTest, PerSolveExportContextIsolationAndMissingMetadataRejection
 
     const nlohmann::json p1 = nlohmann::json::parse(*j1_after);
     EXPECT_EQ(p1.at("query_diagnostics").at(0).at("elapsed_ms"), 0U);
-    bool saw_deepened_1600 = false;
+    bool saw_frozen_tier2 = false;
     for (const auto& qd : p1.at("query_diagnostics")) {
         EXPECT_TRUE(qd.at("queue_ms").is_null());
-        if (qd.at("stage") == "tier2" && qd.at("max_visits_requested") == 1600U &&
-            !qd.at("history_path").empty()) {
-            saw_deepened_1600 = true;
+        if (qd.at("stage") == "tier2" && !qd.at("history_path").empty()) {
+            EXPECT_EQ(qd.at("max_visits_requested"), 800U);
+            saw_frozen_tier2 = true;
         }
     }
-    EXPECT_TRUE(saw_deepened_1600);
+    EXPECT_TRUE(saw_frozen_tier2);
 
     // Missing export_context must be explicitly rejected.
     const auto missing_ctx_err = SerializeTrajectoryRecordJson(TrajectoryExportInput{
@@ -1937,7 +1939,7 @@ TEST(ProgressSinkTest, FallbackSweepEmitsMonotonicStages) {
         sink.events.begin(), sink.events.end(), [](const auto& lhs, const auto& rhs) {
             return static_cast<int>(lhs.stage) < static_cast<int>(rhs.stage);
         }));
-    const int completed_count = std::count_if(
+    const auto completed_count = std::count_if(
         sink.events.begin(), sink.events.end(), [](const auto& ev) {
             return ev.stage == SolveStage::kCompleted;
         });

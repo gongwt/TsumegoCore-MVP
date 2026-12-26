@@ -105,6 +105,8 @@ struct RawLine {
     std::string_view id;
     std::int64_t turn_number = 0;
     bool is_during_search = false;
+    bool has_turn = false;
+    bool has_phase = false;
     bool no_results = false;
     bool has_action = false;
     bool has_error = false;
@@ -163,6 +165,9 @@ simdjson::error_code ParseOwnership(ondemand::value value, std::array<float, kBo
         TSUMEGO_TRY(number.get<double>().get(raw));
         if (count == out.size()) {
             return Stop(line, "an ownership tensor has more than 361 values", simdjson::CAPACITY);
+        }
+        if (!std::isfinite(raw) || raw < -1.0 || raw > 1.0) {
+            return Stop(line, "ownership outside [-1,1]", simdjson::NUMBER_ERROR);
         }
         out[count++] = static_cast<float>(raw);
     }
@@ -267,8 +272,10 @@ simdjson::error_code ParseLine(ondemand::object root, RawLine& line) {
             line.has_id = true;
         } else if (key == "turnNumber") {
             TSUMEGO_TRY(value.get<std::int64_t>().get(line.turn_number));
+            line.has_turn = true;
         } else if (key == "isDuringSearch") {
             TSUMEGO_TRY(value.get<bool>().get(line.is_during_search));
+            line.has_phase = true;
         } else if (key == "noResults") {
             TSUMEGO_TRY(value.get<bool>().get(line.no_results));
         } else if (key == "action") {
@@ -396,6 +403,18 @@ Expected<KataGoPackage, EngineError> Parse(simdjson::ondemand::parser& parser, c
                                                 : "the package belongs to query " + Quoted(raw.id) + ", not to "
                                                       + Quoted(expected_id),
                                             id));
+    }
+    if (!raw.has_turn || raw.turn_number < 0 || !raw.has_phase) {
+        return tl::unexpected(ProtocolError("missing or invalid turnNumber/isDuringSearch", id));
+    }
+    const auto valid_eval = [](double rate, double score) {
+        return rate >= 0.0 && rate <= 1.0 && std::isfinite(score);
+    };
+    if (!valid_eval(raw.root_winrate, raw.root_lead) ||
+        std::any_of(raw.moves.begin(), raw.moves.end(), [&](const RawMove& m) {
+            return !valid_eval(m.winrate, m.lead);
+        })) {
+        return tl::unexpected(ProtocolError("invalid winrate or scoreLead", id));
     }
     package.id = std::string(raw.id);
     package.turn_number = raw.turn_number;

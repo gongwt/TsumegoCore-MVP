@@ -1673,7 +1673,7 @@ TEST_F(EvalCliTest, AnEngineThatDiesAtStartIsExitOne) {
 TEST_F(EvalCliTest, AnEngineThatDiesOnAQueryCostsItsProblemTheAnswerAndTheBatchTheExitCode) {
     const StandInEngine::Files standIn = UseStandIn("exit-on-query");
     const fs::path traces = directory_ / "traces.jsonl";
-    const std::string input = TwoEyes("settled-first") + "\n" + ReachingTheEngine("needs-the-engine") + "\n" +
+    const std::string input = TwoEyes("settled-first") + "\n" + WithBudget(ReachingTheEngine("needs-the-engine"), R"({"timeout_ms":60000})") + "\n" +
                               TwoEyes("settled-last") + "\n";
     const Outcome outcome = Run(WordsFor(standIn.manifest, traces), input, kStandInRun);
     ASSERT_TRUE(outcome.started) << outcome.fault;

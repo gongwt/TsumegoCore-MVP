@@ -740,7 +740,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
     {
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(*hist, roi_aa).has_value());
 
         // Outside-ROI engine estimate MUST NOT sneak in via kOriginalBoardRuleProof
@@ -772,7 +772,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
     {
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
 
         const auto pre_bind = tr.bind_roi_and_artificial_mask(roi_aa, art_ba);
         ASSERT_FALSE(pre_bind.has_value());
@@ -799,7 +799,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
         one_cfg.total_query_budget = 1U;
         auto tr_res = QueryBudgetTracker::create(one_cfg);
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
 
         const auto r1 = tr.try_reserve(QueryBudgetStage::kRootBaseProbes);
         ASSERT_TRUE(r1.has_value());
@@ -831,7 +831,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
     {
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(*hist).has_value());
 
         ASSERT_TRUE(tr.bind_roi_and_artificial_mask(roi_aa, BitMask361{}).has_value());
@@ -874,7 +874,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
 
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
 
         // Attempting kFramedProbe mark_evaluated before binding ROI must fail with kPreconditionNotMet
@@ -931,7 +931,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
 
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
         ASSERT_TRUE(tr.bind_framing(*framed1).has_value());
 
@@ -994,7 +994,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
 
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
         ASSERT_TRUE(tr.bind_framing(*framedA).has_value());
         const uint64_t genA = tr.framing_generation();
@@ -1082,7 +1082,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
 
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
         ASSERT_TRUE(tr.bind_framing(*framedA).has_value());
 
@@ -1160,7 +1160,7 @@ TEST(BudgetTrackerTest, ReviewRegressionsAndPositiveControls) {
 
         auto tr_res = QueryBudgetTracker::create(QueryBudgetConfig{});
         ASSERT_TRUE(tr_res.has_value());
-        QueryBudgetTracker tr = std::move(*tr_res);
+        QueryBudgetTracker& tr = *tr_res;
         ASSERT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
         ASSERT_TRUE(tr.bind_framing(*framedA).has_value());
 

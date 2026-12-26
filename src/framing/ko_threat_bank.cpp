@@ -970,6 +970,9 @@ bool FindValidColorPartition(
         return true;
     }
 
+    if (n >= 32U) {
+        return false;
+    }
     const uint32_t total_masks = 1U << n;
     for (uint32_t mask = 0U; mask < total_masks; ++mask) {
         if (first_count == second_count && (mask & 1U) == 0U) {
@@ -2309,15 +2312,17 @@ Expected<std::vector<KoThreatVerificationRecord>, KoThreatBankError> VerifyKoThr
             }
             auto hist = BoardHistory::from_setup(bank.board_with_bank, bank.slots[others[0]].owner);
             if (!hist) {
-                continue;
+                return tl::unexpected(MakeBankError(ThreatUnscorableReason::kMutualInterference,
+                    "Invalid starting board for cross-slot replay.", target_idx));
             }
             for (const std::size_t j : others) {
                 const KoThreatSlot& s = bank.slots[j];
-                if (hist->to_play() != s.owner) {
-                    (void)hist->play(MoveOrPass::pass());
+                if ((hist->to_play() != s.owner && !hist->play(MoveOrPass::pass())) ||
+                    !hist->play(ColoredMove{s.owner, MoveOrPass::from_coord(s.trigger_move)}) ||
+                    !hist->play(ColoredMove{s.responder(), MoveOrPass::from_coord(s.response_move)})) {
+                    return tl::unexpected(MakeBankError(ThreatUnscorableReason::kMutualInterference,
+                        "Illegal sibling action during cross-slot replay.", j));
                 }
-                (void)hist->play(ColoredMove{s.owner, MoveOrPass::from_coord(s.trigger_move)});
-                (void)hist->play(ColoredMove{s.responder(), MoveOrPass::from_coord(s.response_move)});
             }
             const KoThreatVerificationRecord ind_rec = EvaluateSingleSlotFourStep(
                 hist->board(),

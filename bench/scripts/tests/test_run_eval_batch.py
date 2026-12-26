@@ -109,6 +109,15 @@ class RunEvalBatchTest(unittest.TestCase):
         self.assertEqual(metrics["eval_bin"]["sha256"], bc.sha256_file(sys.executable))
         self.assertEqual(metrics["os"], reb.detect_os())
 
+    def test_stderr_file_and_alias_guard(self):
+        log = self.tmp / "engine.log"
+        result = self.run_cli("ok", "--stderr-out", str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"engine ready", log.read_bytes())
+        before = self.input.read_bytes()
+        self.assertNotEqual(self.run_cli("ok", "--out-traces", str(self.input)).returncode, 0)
+        self.assertEqual(before, self.input.read_bytes())
+
     def test_detected_os_tag_covers_every_supported_platform(self):
         for host, tag in (("win32", "windows"), ("darwin", "macos"), ("linux", "linux")):
             with self.subTest(host), mock.patch.object(reb.sys, "platform", host):

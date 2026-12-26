@@ -18,6 +18,7 @@ $comment are accepted and ignored.
 from __future__ import annotations
 
 import decimal
+import math
 import json
 import re
 import urllib.parse
@@ -73,7 +74,7 @@ def _shown(value: Any, as_json: bool = False) -> str:
 
 
 def is_json_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
 
 def type_matches(value: Any, type_name: str) -> bool:
@@ -317,7 +318,7 @@ class Validator:
                 self._validate(sub, value[name], path + (name,), errors)
         additional = schema.get("additionalProperties", True)
         if additional is False:
-            known = set(props) | set(schema.get("dependentRequired", {}))
+            known = set(props)
             for name in value:
                 if name not in known:
                     errors.append(ValidationError(format_path(path + (name,)), "unexpected property (additionalProperties is false)"))

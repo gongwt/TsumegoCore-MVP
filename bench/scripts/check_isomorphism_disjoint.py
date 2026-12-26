@@ -25,6 +25,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_common as bc  # noqa: E402
+import jsonschema_lite as jl  # noqa: E402
 
 SCRIPT = Path(__file__).resolve()
 
@@ -84,6 +85,30 @@ def run_check(args: argparse.Namespace) -> int:
                         *((f"intra[{i}]", p) for i, p in enumerate(args.intra or []))):
         if value:
             report.setdefault("sha256", {})[name] = bc.sha256_file(value)
+    catalogs = {"tune": args.tune_catalog, "blind": args.blind_catalog}
+    if any(catalogs.values()):
+        for source in [args.tune, args.blind, *(args.extra or [])]:
+            if source:
+                for _, _, record in bc.iter_jsonl(Path(source)):
+                    bc.replay_history(bc.problem_view(record))
+        versions = set()
+        for name, path in catalogs.items():
+            if not path or name not in files:
+                raise bc.DataError("both input/catalog pairs required for freeze audit")
+            doc = bc.load_json_file(Path(path))
+            errors = jl.Validator.from_file(bc.SCHEMA_DIR / "benchmark_catalog.schema.json").validate(doc)
+            if errors or doc["dataset"] != {"tune": "tune_200", "blind": "blind_500"}[name]:
+                raise bc.DataError(f"{name}: invalid catalog or dataset name")
+            bc.check_catalog_labels(doc)
+            if (not isinstance(doc, dict) or not doc.get("dataset_version") or
+                    len(doc.get("problems", [])) != len(files[name]) or
+                    {e["problem_id"] for e in doc["problems"]} != set(files[name])):
+                raise bc.DataError(f"{name}: catalog version or problem ids invalid")
+            versions.add(doc["dataset_version"])
+            report["sha256"][name + "_catalog"] = bc.sha256_file(path)
+        if len(versions) != 1:
+            raise bc.DataError("catalog dataset_version mismatch")
+        report["dataset_version"] = versions.pop()
     if args.report:
         _write_report(Path(args.report), report)
     for members in report["intra_set_collisions"]:
@@ -141,7 +166,7 @@ def selftest() -> int:
             ("unrelated shapes are disjoint", 0, "",
              [_record("a", corner_black, corner_white), _record("b", [(0, 2), (1, 2), (2, 2)], [(9, 9), (9, 10)])],
              [distinct]),
-            ("same shape with a different target is not a hard collision", 0, "layout_only_near_duplicates",
+            ("different points of the same chain collide", 1, "cross_set_collisions",
              [_record("a", corner_black, corner_white, target_coord=bc.coord_to_sgf(1, 2))],
              [_record("b", corner_black, corner_white, target_coord=bc.coord_to_sgf(0, 2))]),
         ]
@@ -169,7 +194,7 @@ def selftest() -> int:
                           ("color-swap invariance (stones + side to move)", key_a == key_swap),
                           ("side to move distinguishes keys", key_a != key_other),
                           ("layout key ignores target", bc.layout_key(set(corner_black), set(corner_white), "B")
-                           == bc.layout_key(set(corner_black), set(corner_white), "B"))):
+                           == bc.layout_key(set(rotated_black), set(rotated_white), "B"))):
             status = "ok" if ok else "FAIL"
             if not ok:
                 failures.append(label)
@@ -197,6 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--blind", help="blind set JSONL")
     parser.add_argument("--extra", action="append", help="additional set JSONL (e.g. wp4_standalone_cases.jsonl)")
     parser.add_argument("--intra", action="append", help="files checked only within themselves")
+    parser.add_argument("--blind-catalog")
+    parser.add_argument("--tune-catalog")
     parser.add_argument("--report", help="write the audit JSON here")
     parser.add_argument("--selftest", action="store_true", help="run deliberate-collision checks and exit 0 on success")
     return parser
@@ -209,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         return selftest()
     try:
         return run_check(args)
-    except bc.DataError as exc:
+    except (bc.DataError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

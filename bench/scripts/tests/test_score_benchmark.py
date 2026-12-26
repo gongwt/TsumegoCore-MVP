@@ -63,6 +63,36 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(sb.judge(summary("a", "kUnknown", "kUnresolved", []), entry("a", accepted),
                                   trace("a", [tf.candidate("pp", "kUnknown", "kUnresolved")]))["outcome"], "unresolved")
 
+    def test_pass_and_terminal_are_distinct(self):
+        gold = entry("a", {})
+        gold["root_status"] = "kDead"
+        root = summary("a", "kDead", "kRuleProven", [])
+        root["stop_reason"] = "kRuleTerminated"
+        self.assertTrue(sb.judge(root, gold, trace("a", []))["passed"])
+        move = summary("a", "kDead", "kEngineEstimated", ["pass"])
+        self.assertFalse(sb.judge(move, gold, trace("a", []))["passed"])
+        self.assertTrue(sb.judge(move, entry("a", {"pass": "kDead"}), trace("a", []))["passed"])
+
+    def test_history_replay_and_psk(self):
+        record = {"problem_id": "x", "sgf": "(;SZ[19]PL[W]AB[bb])",
+                  "history_origin": "kGameHistory", "pre_moves": [["B", "aa"]]}
+        with self.assertRaises(bc.DataError):
+            bc.replay_history(bc.problem_view(record))
+        record["sgf"] = "(;SZ[19]PL[W]AB[aa])"
+        view = bc.problem_view(record)
+        seen = bc.replay_history(view)
+        self.assertEqual(len(seen), 2)
+        with self.assertRaises(bc.DataError):
+            bc.replay_move(view.base_position, seen, "B", "aa")
+
+    def test_solution_variation_order_and_legality(self):
+        view = bc.problem_view({"problem_id": "x", "sgf": "(;SZ[19]PL[B]AW[cc])",
+                                "history_origin": "kSetupPosition"})
+        lines = bc.solution_lines(view, "(;SZ[19]PL[B]AW[cc](;B[aa];W[])(;B[bb]))")
+        self.assertEqual(lines, [[["B", "aa"], ["W", "pass"]], [["B", "bb"]]])
+        with self.assertRaises(bc.DataError):
+            bc.solution_lines(view, "(;SZ[19]PL[B]AW[cc](;B[aa])(;B[cc]))")
+
     def test_rule_proven_defects(self):
         accepted = {"pp": "kDead"}
         # A proven status on an accepted move that contradicts the gold label is a defect.
@@ -100,10 +130,11 @@ class EndToEndTest(unittest.TestCase):
         case_dir.mkdir()
         paths = sb._synthetic(case_dir, **kwargs)
         manifest_path = case_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(tf.sample_manifest()), encoding="utf-8")
+        manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
         code, report = sb.run_main_quiet([
             "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
             "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+            "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
             "--catalog", str(paths["catalog"]), "--report-dir", str(case_dir / "reports"), *flags])
         return code, report
 
@@ -112,10 +143,11 @@ class EndToEndTest(unittest.TestCase):
             tmp_path = pathlib.Path(tmp)
             code, report = self.run_case(tmp_path, "clean", ["--enforce-l2-gates", "--enforce-l3-gates"])
             self.assertEqual(code, 0)
-            stem = f"blind_500_windows_cuda-cudnn_{tf.sample_manifest()['manifest_sha256'][:8]}"
+            stem = f"blind_500_windows_cuda-cudnn_{tf.sample_manifest(True)['manifest_sha256'][:8]}"
             reports = tmp_path / "clean" / "reports"
             self.assertTrue((reports / f"{stem}.json").is_file())
             self.assertTrue((reports / f"{stem}.md").is_file())
+            self.assertEqual(report["coverage"]["defined_outputs"], 500)
             self.assertEqual(report["overall"]["passed"], 500)
             self.assertEqual(report["l3"]["regular_samples"], 380)
             self.assertEqual(report["evidence_single_candidate"], {"kEngineEstimated": 500})
@@ -129,6 +161,43 @@ class EndToEndTest(unittest.TestCase):
             text = (tmp_path / "slow" / "reports" / f"{stem}.md").read_text(encoding="utf-8")
             self.assertIn("未通过项", text)
 
+    def test_nonterminal_answer_to_root_gold_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = sb._synthetic(pathlib.Path(tmp))
+            gold = json.loads(paths["catalog"].read_text(encoding="utf-8"))
+            first = gold["problems"][0]
+            first.update(accepted_first_moves=[], root_status="kDead")
+            def first_row(name):
+                with paths[name].open(encoding="utf-8") as stream:
+                    return json.loads(stream.readline())
+            gold["problems"] = [first]
+            report = sb.score([first_row("summary")], [first_row("traces")], None, gold,
+                              tf.sample_manifest(True), "windows")
+            failure = report["failures"][first["problem_id"]]
+            self.assertIsNone(failure["accepted"])
+            self.assertEqual(failure["root_status"], "kDead")
+            self.assertEqual(report["overall"]["passed"], 0)
+
+    def test_gate_rejects_mixed_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            paths = sb._synthetic(base)
+            manifest = base / "manifest.json"
+            manifest.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
+            args = ["--os", "windows", "--manifest", str(manifest), "--enforce-l2-gates",
+                    "--sha256sums", str(paths["sums"])]
+            for name in ("summary", "traces", "metrics", "catalog", "input"):
+                args.extend(["--" + name, str(paths[name])])
+            metrics = json.loads(paths["metrics"].read_text(encoding="utf-8"))
+            for change in ({"submit_mode": "pipelined"}, {"jobs": 2},
+                           {"problems": metrics["problems"][:-1]}):
+                paths["metrics"].write_text(json.dumps({**metrics, **change}), encoding="utf-8")
+                self.assertEqual(sb.run_main_quiet(args)[0], 2)
+            paths["metrics"].write_text(json.dumps(metrics), encoding="utf-8")
+            with paths["traces"].open("ab") as out:
+                out.write(paths["traces"].read_bytes().splitlines()[0] + b"\n")
+            self.assertEqual(sb.run_main_quiet(args)[0], 2)
+
     def test_traces_and_summary_must_agree(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -141,7 +210,7 @@ class EndToEndTest(unittest.TestCase):
             lines[0] = bc.dump_json_line(first)
             paths["summary"].write_bytes(b"".join(lines))
             manifest_path = case_dir / "manifest.json"
-            manifest_path.write_text(json.dumps(tf.sample_manifest()), encoding="utf-8")
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
             with self.assertRaises(sb.InputError):
                 sb.run(sb.build_parser().parse_args([
                     "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),

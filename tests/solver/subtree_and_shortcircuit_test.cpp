@@ -118,8 +118,8 @@ TEST(SubtreeAndShortcircuitTest, DepthFourTruncationUnresolvedVsDepthSixRefutati
         SgfMove("ae"), // ply 6 (B) -> refuted leaf kDead!
     };
 
-    for (const uint32_t max_plies : {4U, 6U}) {
-        SCOPED_TRACE(max_plies == 4U ? "depth_4_truncated" : "depth_6_refutation_found");
+    for (const uint32_t max_plies : {2U, 4U, 6U}) {
+        SCOPED_TRACE(max_plies);
         TsumegoProblem prob;
         prob.initial_board = sealed_corner;
         prob.to_play = Color::kBlack;
@@ -161,6 +161,10 @@ TEST(SubtreeAndShortcircuitTest, DepthFourTruncationUnresolvedVsDepthSixRefutati
             const std::size_t reached = branch.empty() ? 0U : (branch.size() - 1U);
 
             KataGoResult r;
+            if (max_plies == 2U) {
+                r.no_results = true;
+                co_return r;
+            }
             r.root_visits = 800U;
             if (!on_refute_line) {
                 // Minimax-neutral tactical detours:
@@ -200,7 +204,12 @@ TEST(SubtreeAndShortcircuitTest, DepthFourTruncationUnresolvedVsDepthSixRefutati
         ASSERT_EQ(res->candidates.size(), 1U);
         ASSERT_EQ(res->tier2_branches.size(), 1U);
 
-        if (max_plies == 4U) {
+        if (max_plies == 2U) {
+            EXPECT_FALSE(res->candidates[0].settled);
+            EXPECT_EQ(res->candidates[0].status, LifeStatus::kUnknown);
+            EXPECT_EQ(res->candidates[0].branch_stop_reason, Tier2BranchStopReason::kInsufficientEvidence);
+            EXPECT_EQ(res->tier2_branches[0].branch_stop_reason, Tier2BranchStopReason::kInsufficientEvidence);
+        } else if (max_plies == 4U) {
             EXPECT_FALSE(res->candidates[0].settled);
             EXPECT_EQ(res->candidates[0].status, LifeStatus::kUnknown);
             EXPECT_EQ(res->candidates[0].evidence_level, EvidenceLevel::kUnresolved);

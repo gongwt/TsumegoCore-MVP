@@ -39,6 +39,11 @@ if(NOT TSUMEGO_HAS_CXX20_STOP_TOKEN_AND_JTHREAD)
         "Please upgrade your compiler toolchain (MSVC >= 19.34, GCC >= 12, Clang >= 15, or Homebrew LLVM/GCC on macOS).")
 endif()
 
+if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+   OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15))
+    message(FATAL_ERROR "GCC >= 12 or Clang >= 15 is required.")
+endif()
+
 add_library(tsumego_compiler_options INTERFACE)
 target_compile_features(tsumego_compiler_options INTERFACE cxx_std_20)
 if(MSVC)
@@ -230,6 +235,7 @@ target_compile_definitions(framing_standalone_acceptance_test PRIVATE
     TSUMEGO_FRAMING_ACCEPT_BIN="$<TARGET_FILE:tsumego-framing-accept>"
 )
 target_link_libraries(framing_standalone_acceptance_test PRIVATE
+    Boost::process
     tsumego_framing
     nlohmann_json::nlohmann_json
     GTest::gtest_main
@@ -307,22 +313,22 @@ target_link_libraries(progress_sink_test PRIVATE
 )
 
 include(GoogleTest)
-gtest_discover_tests(toolchain_smoke_test)
-gtest_discover_tests(contract_concepts_test)
-gtest_discover_tests(board_state_test)
-gtest_discover_tests(history_origin_test)
-gtest_discover_tests(sgf_codec_test)
-gtest_discover_tests(polarity_and_target_test)
-gtest_discover_tests(original_board_proof_test)
-gtest_discover_tests(ko_threat_bank_test)
-gtest_discover_tests(tsumego_framer_test)
-gtest_discover_tests(framing_standalone_acceptance_test)
-gtest_discover_tests(budget_tracker_test)
-gtest_discover_tests(probe_gate_test)
-gtest_discover_tests(subtree_and_shortcircuit_test)
-gtest_discover_tests(seki_and_matrix_test)
-gtest_discover_tests(ranker_s1_s9_test)
-gtest_discover_tests(progress_sink_test)
+gtest_discover_tests(toolchain_smoke_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(contract_concepts_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(board_state_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(history_origin_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(sgf_codec_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(polarity_and_target_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(original_board_proof_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(ko_threat_bank_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(tsumego_framer_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(framing_standalone_acceptance_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(budget_tracker_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(probe_gate_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(subtree_and_shortcircuit_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(seki_and_matrix_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(ranker_s1_s9_test PROPERTIES TIMEOUT 600)
+gtest_discover_tests(progress_sink_test PROPERTIES TIMEOUT 600)
 
 # T3.1: engine manifest loader, the independent C++ re-verification of bench/manifests/engine_manifest.<os>.json
 add_library(tsumego_engine_manifest STATIC
@@ -347,7 +353,7 @@ target_link_libraries(manifest_loader_test PRIVATE
     tsumego_engine_manifest
     GTest::gtest_main
 )
-gtest_discover_tests(manifest_loader_test)
+gtest_discover_tests(manifest_loader_test PROPERTIES TIMEOUT 600)
 
 # T3.2: KataGo v1.18.2 protocol codec (request serialization, simdjson response parsing, defender view)
 add_library(tsumego_engine_protocol STATIC
@@ -374,7 +380,7 @@ target_link_libraries(protocol_codec_test PRIVATE
     tsumego_engine_protocol
     GTest::gtest_main
 )
-gtest_discover_tests(protocol_codec_test)
+gtest_discover_tests(protocol_codec_test PROPERTIES TIMEOUT 600)
 
 # T3.3: KataGo daemon-pool client over Boost.Process v2 + Asio, with the Windows Job Object guard
 add_library(tsumego_engine_client STATIC

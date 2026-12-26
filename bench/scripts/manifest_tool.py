@@ -59,7 +59,7 @@ def precision_key_for(manifest: dict[str, Any]) -> str:
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_bytes().decode("utf-8"))
+    return bc.load_json_file(path)
 
 
 def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
@@ -176,9 +176,11 @@ def verify(manifest_path: Path, engine_root: str | None, skip_files: bool, stage
     errors: list[str] = []
     try:
         manifest = load_manifest(manifest_path)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, bc.DataError) as exc:
         return 2, {"errors": [f"{manifest_path}: {exc}"]}
     errors += [str(e) for e in jl.Validator.from_file(bc.SCHEMA_DIR / "engine_manifest.schema.json").validate(manifest)]
+    if errors:
+        return 2, {"errors": errors}
     errors += bc.check_manifest_semantics(manifest)
     if stage and manifest.get("freeze_stage") != stage:
         errors.append(f"freeze_stage is {manifest.get('freeze_stage')!r}, expected {stage!r}")

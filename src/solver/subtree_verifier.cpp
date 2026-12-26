@@ -142,7 +142,7 @@ bool IsSampleSufficient(
     return probe.komi.probe_qualitative_enabled &&
            ev.visits >= min_visits &&
            ev.ownership_defender.has_value() &&
-           ev.target_ownership_mean.has_value();
+           ev.target_ownership_mean.has_value() && std::isfinite(*ev.target_ownership_mean);
 }
 
 LocalProbeEval EvaluateLocalProbePair(
@@ -327,6 +327,7 @@ std::optional<double> ComputeSubtreeNodeOwnershipMean(
     ForEachPoint(witness_mask, [&](uint16_t idx) {
         sum += static_cast<double>(ownership_defender[idx]);
     });
+    if (!std::isfinite(sum)) return std::nullopt;
     return sum / static_cast<double>(count);
 }
 
@@ -1191,7 +1192,7 @@ RunTier2SubtreeVerification(
             -> boost::asio::awaitable<QueryFullOutput> {
         const FramedProbe& probe = framed.probe(pv);
         if (!probe.komi.probe_qualitative_enabled) {
-            co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kSettled};
+            co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kInsufficientEvidence};
         }
         if (result.engine_path_aborted) {
             co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kEngineError};
@@ -1407,7 +1408,7 @@ RunTier2SubtreeVerification(
         last_valid_res_id = res->id;
 
         if (kr.no_results) {
-            co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kSettled};
+            co_return QueryFullOutput{.stop_reason = Tier2BranchStopReason::kInsufficientEvidence};
         }
 
         ProbeSampleEvidence ev;
@@ -1787,7 +1788,7 @@ RunTier2SubtreeVerification(
         if (local_eval.komi_disabled || local_eval.missing_or_low_visits) {
             out.settled = false;
             out.status = LifeStatus::kUnknown;
-            out.branch_stop_reason = Tier2BranchStopReason::kSettled;
+            out.branch_stop_reason = Tier2BranchStopReason::kInsufficientEvidence;
             out.unresolved_reason = local_eval.reason;
             co_return out;
         }
@@ -1972,7 +1973,8 @@ RunTier2SubtreeVerification(
         if (child_launches.empty()) {
             out.settled = (local_eval.status != LifeStatus::kUnknown && !local_eval.probe_conflict);
             out.status = out.settled ? local_eval.status : LifeStatus::kUnknown;
-            out.branch_stop_reason = Tier2BranchStopReason::kSettled;
+            out.branch_stop_reason = out.settled ? Tier2BranchStopReason::kSettled
+                                                : Tier2BranchStopReason::kInsufficientEvidence;
             out.unresolved_reason = out.settled ? "" : "no_legal_critical_replies";
             co_return out;
         }
@@ -2203,7 +2205,8 @@ RunTier2SubtreeVerification(
             out.status = worst_c.status;
             out.refuted = worst_c.refuted ||
                           (local_rank > 0U && min_rank < local_rank) ||
-                          !DoesStatusSatisfyGoal(problem, resolved_polarity, out.status);
+                          (problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove &&
+                           !DoesStatusSatisfyGoal(problem, resolved_polarity, out.status));
             out.branch_stop_reason =
                 out.refuted ? Tier2BranchStopReason::kRefuted : Tier2BranchStopReason::kSettled;
             out.best_line = worst_c.best_line;

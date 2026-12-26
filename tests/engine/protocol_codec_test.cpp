@@ -589,7 +589,7 @@ TEST_F(ProtocolCodecTest, PaddedBuffersAreParsedInPlace) {
 TEST_F(ProtocolCodecTest, EscapedStringsAreUnescapedOnBothPaths) {
     KataGoQuery query = SampleQuery();
     query.query_id = "gen 2 \"副\"\\é";
-    const std::string line = R"({"id":"gen 2 \"副\"\\é","isDuringSearch":false,"noResults":true})";
+    const std::string line = R"({"id":"gen 2 \"副\"\\é","turnNumber":0,"isDuringSearch":false,"noResults":true})";
     auto package = Parse(line, query);
     ASSERT_TRUE(package.has_value()) << Message(package);
     EXPECT_EQ(package->id, query.query_id);
@@ -657,6 +657,20 @@ TEST_F(ProtocolCodecTest, APackageBindsTheQueryItsIdNames) {
     ASSERT_TRUE(echo.has_value()) << Message(echo);
     EXPECT_TRUE(echo->is_control_echo);
     EXPECT_TRUE(table.asked_for.empty());
+}
+
+TEST_F(ProtocolCodecTest, RejectsIncompleteAndOutOfRangeAnalysis) {
+    for (const char* field : {"turnNumber", "isDuringSearch"}) {
+        auto packet = FinalPackage();
+        packet.erase(field);
+        EXPECT_FALSE(Parse(packet.dump(), black_).has_value()) << field;
+    }
+    auto packet = FinalPackage();
+    packet["ownership"][0] = 1e39;
+    EXPECT_FALSE(Parse(packet.dump(), black_).has_value());
+    packet = FinalPackage();
+    packet["moveInfos"][0]["winrate"] = -0.01;
+    EXPECT_FALSE(Parse(packet.dump(), black_).has_value());
 }
 
 TEST_F(ProtocolCodecTest, MalformedLinesAreReadFailures) {

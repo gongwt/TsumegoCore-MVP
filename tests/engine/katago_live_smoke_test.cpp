@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -97,12 +98,12 @@ std::string Decimals(const double value) {
     return buffer;
 }
 
-// Same rank as the client's P95: the sample at floor(fraction * (n - 1)) of the sorted samples.
+// Same rank as the client's P95: the sample at ceil(fraction * n) - 1 of the sorted samples.
 double Percentile(std::vector<double> samples, const double fraction) {
     if (samples.empty()) {
         return 0.0;
     }
-    const std::size_t index = static_cast<std::size_t>(fraction * static_cast<double>(samples.size() - 1));
+    const std::size_t index = static_cast<std::size_t>(std::ceil(fraction * static_cast<double>(samples.size()))) - 1U;
     std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(index), samples.end());
     return samples[index];
 }

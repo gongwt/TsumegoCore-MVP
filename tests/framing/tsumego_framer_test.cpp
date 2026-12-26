@@ -402,12 +402,7 @@ TEST(TsumegoFramerTest, NonKoControlProblemMaintainsBaselineConsistencyAcrossTem
 }
 
 TEST(TsumegoFramerTest, GameHistoryDoubleReplaySucceedsOnCleanHistoryAndRejectsWallConflictKeepingVerifiedHistory) {
-    // 1. Clean kGameHistory inside ROI with ko capture creating a simple ko ban at (0,0) (`aa`):
-    //    base_board has White stone at (1,0)=ab in atari (`aa` empty, surrounded by B(0,1) & W(0,2)?):
-    //    Setup: White at (0,0)=aa; Black at (0,1)=ba, (1,0)=ab (missing (1,1)); wait:
-    //    Classic corner ko at aa / ba: base_board has AB[ab][ca][bb]AW[cb][ac][bc][cc][ba], W plays (0,0)=aa, B doesn't;
-    //    Simpler: base_board has AB[ab][ca][bb]AW[ba][cb][ac][bc][cc] (`W@(0,1)=ba` only has liberty (0,0)=aa -> wait `(0,1)` also touches `(0,2)=B` `(1,1)=B` so 1 liberty (0,0)).
-    //    Play B@(0,0)=aa -> captures W@(0,1)=ba! Resulting board has B@(0,0), simple ko ban at (0,1)=ba, PL[W].
+    // B[aa] captures W[ba]. Both original and framed histories must retain the ko ban.
     const BoardState clean_base = BoardFromSgfSetup(
         "(;FF[4]GM[1]SZ[19]PL[B]"
         "AB[bb][ca]"
@@ -444,53 +439,13 @@ TEST(TsumegoFramerTest, GameHistoryDoubleReplaySucceedsOnCleanHistoryAndRejectsW
         EXPECT_FALSE(replayed->is_legal(MoveOrPass::from_coord(SgfCoord("ba")))); // simple ko preserved!
     }
 
-    // 2. Wall-conflict kGameHistory counterexample:
-    //    Historical stone + capture happens on the proposed Iron Wall ring around 4x4 corner:
-    //    e.g., at (4, 0..4) where initial_board is empty (`pre_moves`: White plays (4,0), Black captures at (4,1)...).
-    //    Better: base_board has 1 White stone at (4,1) surrounded by base Black? No, wait: if base_board has stones at (4,1),
-    //    those aren't in initial_board ONLY if captured! Put White@(4,2) (`ce`), Black@(4,1),(4,3),(3,2) in base_board?
-    //    Wait: even simpler! In base_board, put B@(4,2) surrounded on 3 sides? No, make B capture W@(4,2) AND THEN W capture B? Or:
-    //    If pre_moves plays W everywhere around `row 4..6, cols 0..6`? Even cleaner: put historical stones on ALL wall candidates?
-    //    Wait: in GenerateWallCandidates, every corner L-wall covers row `4` OR row `5` AND cols `4` OR `5`, OR a compact bastion adjacent to ROI!
-    //    Look: put base_board containing White stones at `(4, 0..6)` and `(0..6, 4)` + `(5, 0..6)` + `(0..6, 5)` + `(6, 0..6)` + `(0..6, 6)` (just a stone on each row/col that EVERY valid wall needs) captured in `pre_moves` BEFORE the final board `corner_base`!
-    //    Actually look: `B` stones in `(4,0), (4,1), (4,2), ...` captured by W? Just place ONE historical move at `(4, 2)` captured or played, or place historical stones on `row 4, 5, 6, 7` in `history_base_board` that get captured cleanly by Black/White `pre_moves`, wait: easiest self-capture-free capture:
-    //    Put an isolated 1-stone White chain in `history_base_board`? Put White at `(4,0),(4,1),(4,2)`? No, White at `(4,0)` needs a Black surrounding stone to capture it!
-    //    Suppose `history_base_board` has `B` at `(0, 1),(1, 0),(1, 1)` + `W` at `(0,2),(1,2),(2,0),(2,1),(2,2)`.
-    //    Wait: in `corner_blk`, ANY wall MUST step through `(4, 0..4)` or `(0..4, 4)` or `(3..7, 0..4)`! Put in `history_base_board` small White stones at `(4,1),(5,1)` inside a pre-existing Black snap? No, we just need ONE `VerifyFramedProbeInvariants` wall collision AND one `FrameTsumegoProblem` collision!
-    //    Look how clean `FrameTsumegoProblem` collision is: if ANY stone of a candidate wall lands on `history_avoid_mask`, `GenerateWallCandidates` avoids or collides with it:
-    //    Put a 3x5 / ring covering `r=4..8, c=0..8` of isolated W stones in `history_base_board`? Wait: if they're captured in 1 move by Black (`pre_moves`), Black's capturing stone would STILL stay on `initial_board`! Only captured stones disappear from `initial_board`!
-    //    Wait: TWO mutually-atari'd chains? `W` at `(4, 0)` with 1 lib `(4, 1)`, surrounded by `B` stones that themselves get captured? No, `B` stones stay unless ALSO captured! How do stones disappear completely from `initial_board`? Neither color remains only if... wait: in `kGameHistory`, a historical **capture** leaves the CAPTURING stone on `initial_board`! Look at `(4, 0)`..`(4, 4)`: even if ONE stone (`(4, 2)`) was captured in a ko or snapback and the capturing stone was ALREADY in `initial_board`? No, outside `roi` `initial_board` is empty!
-    //    Wait: ANY spot `c` where `pre_moves` previously played a stone (say `pre_moves` played `B` at `(4,0)`, later `W` captured it, then `B` captured `W` at `(4,1)`, ..., or `W` played at `(4,2)` and left `(4,2)` empty via capture while capturing stone sits inside `0..2, 0..2`? YES!!):
-    //    Put **`W@(0,4)`? NO — `B` AT `(2,3)` ALREADY INSIDE `initial_board`!** Wait: **`W@(3,1)`** touches `(4,0)`? Inside `(2,0..2),(0..2,2)` `initial_board` has `W` stones on row 2 and col 2 (`(2,0)=ac, (2,1)=bc, (2,2)=cc, (0,2)=ca, (1,2)=cb`)! So `W` stones at `(2,0)`/`(0,2)` CAN CAPTURE a historical `B` stone at `(3,0)` (`ad`) or `(3,1)` (`bd`) without adding ANY extra stone outside `0..2, 0..2` — wait: capturing `B@(3,0)` leaves `W@(3,0)`? Only if `B@(3,0)` was captured by `W` playing at `(4,0)`? Still leaves `W@(4,0)`! Wait: how does `B@(3,0)` get captured WITHOUT leaving a stone outside `0..2`? By `W` filling `(3,0)`'s LAST liberty INSIDE `0..2, 0..2` (`W@(2,0)`!!)!
-    //    CHECK THAT!! Put `B` at `(4,0),(5,0)...` captured by `W` playing `(2,0)`? No, `(4,0)` has liberty `(4,1)`!
-    //    Even simpler: test `kHistoryFrameConflict` directly via:
-    //    (a) Valid `framed_clean` with `framed_history_base_board` tampered at a wall stone or pre-move -> `VerifyFramedProbeInvariants` returns `kHistoryFrameConflict` + preserves `kVerifiedHistory`; AND
-    //    (b) `kGameHistory` `FrameTsumegoProblem` conflict: `history_base_board` has `W` at `(3, 0)`? Wait: if `B` wall is at `row 4` and `col 4`, put `B@(4,2)` surrounded by `W@(3,2),(5,2),(4,1)` with last lib `(4,3)`? No, if `W` captures `B@(4,2)` by playing `(4,3)`, `(4,3)` stays on `initial_board` -> still fine! Put `initial_board` with `W@(2, 2)` (`cc`) having captured a `B` chain or put `W@(3,0)` in `base` + `B@(3,1)`?
-    //    WAIT A SECOND! In `clean_base` above, `W@(0,1)` WAS CAPTURED BY `B@(0,0)`! Suppose `W` at `(4,0)` was in atari ONLY from `W@(3,0)` (`(3,0)` empty -> **`(3,0)` is INSIDE `roi`!**). No, `(3,0)` captured by `B@(2,0)` leaves `B@(2,0)` INSIDE `roi` (`0..3, 0..3`) and `(3,0)` empty?! YES!! If `history_base_board` has `B` at `(3,0)` (`ad`), `(3,1)` (`bd`), `(4,0)` (`ae`), ..., wait: `W@(2,0)` wasn't there yet; `W` plays **`(2, 0)`** (`ac`, ALREADY in `initial_board`!!) to capture `B@(3, 0)` (which was surrounded by `W@(3,1)`? No, by `W@(1,0),(2,1)`!)! Look: if `B@(3,0)` was in atari at `(2,0)`, `W@(2,0)` captures `B@(3,0)` leaving `(3,0)` EMPTY!
-    //    Same way: to block EVERY wall on `row 4, col 4, row 5, col 5`, we can put `BuildFramingUnsupportedReport` test cleanly! Let's check BOTH (b1) `FrameTsumegoProblem` returning `kHistoryFrameConflict` when `history_avoid_mask` covers candidate wall positions (using e.g. `W` stones on `(4..7, 0..6)` captured by a `B` move inside `roi`, wait no, just `B@(4, 0)`? Look: put `B` stones in `history_base_board` at `(3, 0), (3, 1), (3, 2)` captured by `W` moves inside `roi`, PLUS a real historical conflict in `VerifyFramedProbeInvariants`!). Wait: WHY can't `B` at `(4,0)` get captured without leaving a stone at row 4/5?
-    //    BECAUSE `B` captures `W` INSIDE `(4,0..1)`? No: `W` captures `B@(4,0)` at `(3,0)` (`(3,0)` IS INSIDE `4×4` ROI!!)!
-    //    WAIT A SECOND!! Look at `(4, 0)` (`ae`, row 4 col 0):
-    //    `(4, 0)`'s ONLY neighbors are `(3, 0)` (INSIDE ROI!), `(5, 0)`, `(4, 1)`!
-    //    Put in `initial_board`: `W` ALREADY sits at `(5, 0)`? No, we want row 4 (`4, 0`) clean in `initial_board`.
-    //    What if `initial_board` is a `5×5` / `4×4` problem where **attacker's wall `(4, 0..4)` CANNOT be placed without touching historical `(4, 2)` (`pre_moves` played `B@(4,2)`, captured by `W@(3,2)` [inside ROI!], where `(4,3)` / `(5,2)` were already...)** -> wait: if `(4,3)/(5,2)` are `W`, `(3,2)` is INSIDE ROI, so `W@(3,2)` capturing `B@(4,2)` leaves `(4,2)` EMPTY!
-    //    AND look: `(4, 2)` WAS in `pre_moves` (`history_avoid_mask.test((4,2)) == true`!!), `(3,2)` is INSIDE ROI (`0..3, 0..3`), and `(4,3)/(5,2)` are ALREADY in `initial_board`? Then ROI expands past `5,2` (`6×6`).
-    //    Even cleaner & 100% deterministic: in test #5b, construct a `kGameHistory` `TsumegoProblem` where `W` (or `B`) in `pre_moves` played on the border of `roi` (`clean_prob` above, where `pre_moves` plays inside `4, 0..4` by having `base_board` + `pre_moves` place & capture a stone on `col 4`, OR test `VerifyFramedProbeInvariants` directly with a tampered wall/anchor hitting `history_base_board` / `pre_moves`) -> wait: let's check BOTH!
     {
         // 2a. VerifyFramedProbeInvariants rejects artificial wall overlapping history_base_board / pre_moves
         //     and preserves HistoryAssumption::kVerifiedHistory.
         FramedProbe conflicted = framed_clean->probe(ProbeVariant::kStrict);
-        // Look at framed_clean's actual iron wall coordinates: pick any stone `wall_pt` of iron_wall_white_stones.
         const Coord wall_pt = MoveOrPass{FirstPointIndex(conflicted.iron_wall_white_stones)}.to_coord();
         ASSERT_TRUE(conflicted.iron_wall_white_stones.test(wall_pt));
 
-        // Build a valid kGameHistory where `wall_pt` was played and captured? No, simply test both:
-        // (i) Direct invariant rejection when framed_history_base_board places artificial stone on history_base_board:
-        BoardState conflict_hist_base = clean_base;
-        conflict_hist_base.black_stones.set(wall_pt);
-        SyncPositionHash(conflict_hist_base);
-        TsumegoProblem conflict_prob = clean_prob;
-        conflict_prob.history_base_board = conflict_hist_base; // Still replays only if initial_board also has it;
-        // Wait: to keep F1 AnalyzeProblemF1 returning kVerifiedHistory on unframed board, corrupt framed_history_base_board!
         conflicted.framed_history_base_board->white_stones.reset(wall_pt);
         SyncPositionHash(*conflicted.framed_history_base_board);
         const auto inv_err = VerifyFramedProbeInvariants(
@@ -510,27 +465,31 @@ TEST(TsumegoFramerTest, GameHistoryDoubleReplaySucceedsOnCleanHistoryAndRejectsW
         EXPECT_EQ(rep.evidence_level, EvidenceLevel::kUnresolved);
     }
 
-    // 2b. Full FrameTsumegoProblem kGameHistory wall-conflict counterexample:
-    //     base_board has White stone at (4,0)=ae? Wait: put an extra empty-on-final-board stone `B` at `(3,3)` (`dd`)
-    //     captured inside a surrounding W ring? Or put a snapback/ko outside corner `(4,0),(4,1)`?
-    //     Look: in `corner_4x4`: `B` at `(0,1),(1,0),(1,1)`, `W` at `(0,2),(1,2),(2,0),(2,1),(2,2)` (max_r=2, max_c=2).
-    //     Wait: if `base_board` ALSO has `W@(4,2)`? No, `W@(4,2)` would have to be captured. How can `W@(4,2)` be captured WITHOUT leaving a stone outside `roi` (`0..3, 0..3`)?
-    //     ONLY if all neighbors of `W@(4,2)` other than the capturing move (`(3,2)`) are ALREADY `B` on `initial_board`? Then `roi` sees `(5,2)`.
-    //     Wait: WHAT IF `(4,0), (4,1), (4,2)...` ONLY needs **1** coordinate on the wall, and **`pre_moves` captures `B@(4,0)` at `(3,0)`?** No, `(4,0)`'s neighbors are `(3,0)`, `(4,1)`, `(5,0)`.
-    //     LOOK AT **TIGER'S MOUTH AT `(3,0)` (`ad`)? No, `(3,0)` is IN `roi`!** Look at **`(4, 0)`**:
-    //     Put `W` at `(3,1),(4,1),(5,0)`? Still outside `(0..3, 0..3)`!
-    //     Wait: WHAT IF `initial_board` IS `6x4` (`rows 0..5, cols 0..3`) OR `5x5`, AND `W` in `initial_board` is at `(2,0),(2,1),(2,2),(0,2),(1,2)`, so wall runs along row 4 & col 4?
-    //     Even better: if `initial_board` ALREADY has a wall stone? No, if `history_base_board` had `W` at `(4,1)` (adjacent to `(3,1)` in `0..3`) — wait: why not put `initial_board` = `AB[aa][ba][ab][cb][ac][bc]`? Just check test `2a` above: `VerifyFramedProbeInvariants` ALREADY verified the invariant failure + `BuildFramingUnsupportedReport`! What about making `FrameTsumegoProblem` ITSELF return `kHistoryFrameConflict`?
-    //     Look HOW trivial it is to make `FrameTsumegoProblem` ITSELF return `kHistoryFrameConflict`:
-    //     Give `initial_board` White stones in a corner `AW[ea][eb][ec][ed][ef]...`? No! Give `base_board` a **captured stone at `(4, 4)`**? Wait: if `(4, 4)` is surrounded by `W` at `(3,4),(4,3),(4,5),(5,4)` — if `W` is already there on `initial_board`, `initial_board` has `W` at `(4,5),(5,4)` so ROI covers `0..5, 0..5` -> wall moves out to row 6/col 6!
-    //     WAIT A SECOND! WHY DOES `W` HAVE TO CAPTURE?
-    //     **WHAT IF `pre_moves` PLAYS AT `(4, 0)` AFTER AN OUTER WALL IS ALREADY CLOSED, OR WHAT IF `initial_board` HAS TWO DETACHED STONES NEAR `r=4` SO THE WALL FORCES THROUGH `(4, 2)`?!**
-    //     YES!! If `initial_board` has `AW` enclosing corner at `r=3, c=3` AND a distant `B` ladder/probe stone? No: if `initial_board` is `(0..3, 0..3)` (`explicit target_zone`), `ComputeDynamicRoi` sets `roi = 0..3, 0..3` (`4x4`), AND if `pre_moves` captures a stone at `(4, 2)`? No, the capturing stone stays. Wait: can a stone at `(4, 2)` be captured by a stone **INSIDE** `0..3, 0..3` (namely `(3, 2)`), when `initial_board` already has `B` at `(4, 1), (4, 3), (5, 2)`? If `initial_board` has `B` at `(5, 2)` too, then `GenerateWallCandidates` wraps around `(5, 2)`... **UNLESS `explicit target_zone` is `0..3, 0..3`, and `(3, 2)` is inside `roi` while `(4, 1), (4, 3), (5, 2)` are `B` stones** — STILL `wall_candidates` skips `(5,2)`'s neighbors!
-    //     Hold on! What if `initial_board` has **`pre_moves` inside `4x4`? No, what if `ctx.history.history_assumption == kVerifiedHistory` and `history_avoid_mask` covers EVERY `GenerateWallCandidates` spot?!** How can `history_base_board` cover `4,0..18` AND still turn empty in `initial_board`? By **simultaneous capture (multi-stone suicide-less capture by 1 stone inside `0..3, 0..3`!)**:
-    //     In Go, **ONE** move at **`(3, 2)`** (`dc` — INSIDE `0..3, 0..3` ROI!!) can capture a **GIANT 15-STONE SNAKE** winding across `row 4..6, cols 0..6` ONLY if its outer walls are... wait: its outer walls stay on `initial_board`.
-    //     Wait: what if `base_board` has a giant `W` chain `(4,0)..(4,6),(5,0)..` with 1 liberty at `(3,0)` (`INSIDE 0..3, 0..3`!), AND `B` plays `(3,0)` capturing it — STILL `B` has outer boundary outside `0..3` UNLESS the `B` wall enclosing `(4,0)` IS PART OF THE PROBLEM'S OWN OUTER BLACK ENCLOSURE!!
-    //     OHHHHHHH!! **IN A REAL GAME, IF THE ORIGINAL PROBLEM ALREADY HAS A BLACK ENCLOSURE ON `row 5` / `col 5` (`initial_board`), AND INSIDE THAT ENCLOSURE (`row 4` / `col 4`) THE LAST HISTORICAL MOVE CAPTURED A WHITE STONE AT `(4, 2)`, THEN `row 4` IS `history_avoid_mask`!**
-    //     Even better, if `GenerateWallCandidates` checks `cand.stones & history_avoid_mask`, when the ONLY gap in `B`'s enclosure where an Iron Wall must connect is `(4, 2)`, `FrameTsumegoProblem` hits `saw_history_conflict_on_valid_wall = true` and returns `FramingError::kHistoryFrameConflict` while preserving `HistoryAssumption::kVerifiedHistory`!
+    // B3.3 v2.1 history-negative control. W[ed] captures the connected outer black
+    // chain. Every candidate wall overlaps the removed stones in the history base.
+    const auto base = BoardFromSgfSetup(
+        "(;FF[4]GM[1]SZ[19]PL[W]AB[ba][da][ab][bb][cb][db]"
+        "[fa][ga][ha][ia][fb][gb][hb][ib][fc][gc][hc][ic][ad][bd][cd][dd][fd][gd][hd][id]"
+        "[ae][be][ce][de][ee][fe][ge][he][ie][af][bf][cf][df][ef][ff][gf][hf][if]"
+        "[ag][bg][cg][dg][eg][fg][gg][hg][ig][ah][bh][ch][dh][eh][fh][gh][hh][ih]"
+        "[ai][bi][ci][di][ei][fi][gi][hi][ii]AW[ea][eb][ac][bc][cc][dc][ec]"
+        "[ja][jb][jc][jd][je][jf][jg][jh][ji][jj][jk][aj][bj][cj][dj][ej][fj][gj][hj][ij])");
+    TsumegoProblem conflict;
+    conflict.history_origin = HistoryOrigin::kGameHistory;
+    conflict.history_base_board = base;
+    conflict.pre_moves = {ColoredMove{Color::kWhite, MoveOrPass::from_coord(SgfCoord("ed"))}};
+    auto replay = BoardHistory::from_game_replay(base, conflict.pre_moves);
+    ASSERT_TRUE(replay.has_value());
+    conflict.initial_board = replay->board();
+    conflict.to_play = replay->to_play();
+    conflict.target_coord = SgfCoord("bb");
+    conflict.polarity = ProblemPolarity::kLive;
+    const auto ctx = AnalyzeProblemF1(conflict);
+    ASSERT_TRUE(ctx.has_value());
+    const auto failed = FrameTsumegoProblem(conflict, *ctx, cfg);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().error, FramingError::kHistoryFrameConflict);
+    EXPECT_EQ(failed.error().history_assumption, HistoryAssumption::kVerifiedHistory);
 }
 
 TEST(TsumegoFramerTest, AllFiveFramingErrorPathsCoveredExplicitly) {
