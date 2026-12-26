@@ -2689,4 +2689,28 @@ Expected<std::array<KoThreatProbeBank, 3>, KoThreatBankError> BuildThreeStateKoP
     };
 }
 
+Expected<std::pair<int32_t, int32_t>, KoThreatBankError> ScoreKoThreatSlotFootprintOnBoard(
+    const BoardState& full_board,
+    const KoThreatSlot& slot,
+    const BitMask361& allow_moves_black,
+    const BitMask361& allow_moves_white) {
+    if (SanitizeMask(slot.footprint).empty()) {
+        return tl::unexpected(KoThreatBankError{
+            .framing_error = FramingError::kKoBankInfeasible,
+            .reason = ThreatUnscorableReason::kNotSettled,
+            .message = "ko threat slot footprint is empty",
+        });
+    }
+    const LocalScoreOutcome outcome = ScoreSettledTemplateFootprint(
+        full_board, slot, allow_moves_black, allow_moves_white);
+    if (!outcome.settled) {
+        return tl::unexpected(KoThreatBankError{
+            .framing_error = FramingError::kKoBankInfeasible,
+            .reason = outcome.unscorable_reason,
+            .message = outcome.detail,
+        });
+    }
+    return std::make_pair(outcome.owner_points, outcome.responder_points);
+}
+
 } // namespace tsumego::v1

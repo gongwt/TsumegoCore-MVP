@@ -75,6 +75,7 @@ struct Tier2TTKey {
 
     ProbeVariant probe_variant = ProbeVariant::kStrict;
     std::array<double, 3> probe_calibrated_komis{};
+    std::array<bool, 3> probe_qualitative_enabled{true, true, true};
     uint64_t framing_generation = 0;
 
     ProblemPolarity resolved_polarity = ProblemPolarity::kLive;
@@ -112,6 +113,8 @@ struct Tier2TTEntry {
     EvidenceLevel max_evidence_level = EvidenceLevel::kUnresolved;
     bool settled = false;
     bool refuted = false;
+    bool is_upper_bound_only = false;
+    std::optional<LifeStatus> upper_bound_status;
     bool deep_rule_witness_seen = false;
     bool is_direct_rule_proof = false;
     bool ko_flip_observed = false;
@@ -129,6 +132,7 @@ struct Tier2TTEntry {
     std::optional<double> lenient_ownership_mean;
     std::optional<double> equal_ownership_mean;
     bool equal_from_caller_input = false;
+    bool base_from_caller_input = false;
 };
 
 struct Tier2TTLookupConstraint {
@@ -137,6 +141,8 @@ struct Tier2TTLookupConstraint {
     std::optional<double> supplied_equal_mean;
     std::optional<MoveOrPass> supplied_equal_pv_reply;
     bool supplied_observes_ko_flip = false;
+    bool supplied_base_from_caller = false;
+    bool allow_upper_bound = false;
 };
 
 /// Depth-aware Zobrist transposition table for bounded Tier-2 verification.
@@ -215,6 +221,8 @@ struct Tier2CandidateOutcome {
     bool satisfies_target = false;
     bool settled = false;
     bool refuted = false;
+    bool is_upper_bound_only = false;
+    std::optional<LifeStatus> upper_bound_status;
     bool deep_rule_witness_seen = false;
     bool cancelled_by_short_circuit = false;
     uint32_t max_reached_plies = 0;

@@ -68,6 +68,9 @@ struct KataGoResult {
     // 仅当本请求经 stop_token 取消、terminate 已完整写入、且原查询终包已到达时存在：排队期间取消、终包先于
     // terminate 写完即到达、完成之后才取消时为空；取消排空超时与进程故障以 EngineError 收尾，不返回结果。
     std::optional<KataGoCancelTiming> cancel_timing;
+    // SubmitOnStrand 入队至 SendTo 离队派发（或入队态取消/超时）的单调时钟耗时（毫秒）；
+    // 未排队即刻派发记 0；入队前拒收或模拟客户端未上报时保持 nullopt。
+    std::optional<uint32_t> queue_ms = std::nullopt;
 };
 
 enum class EngineErrorCode : uint8_t {
@@ -85,6 +88,7 @@ struct EngineError {
     std::string message;
     std::optional<std::string> query_id;
     std::optional<std::string> actual_rules;
+    std::optional<uint32_t> queue_ms = std::nullopt;
 };
 
 class IKataGoClient {

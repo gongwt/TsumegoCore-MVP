@@ -1211,6 +1211,8 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
     BitMask361 fixed_w;
     if (keep_original) {
         fixed_w = SanitizeMask(fresh_ctx.target.original_target_stones);
+        out.witness_mask_source = fixed_w.empty() ? WitnessMaskSource::kEmpty
+                                                  : WitnessMaskSource::kOriginalTargetStones;
     } else {
         BitMask361 strict_w;
         BitMask361 lenient_w;
@@ -1244,8 +1246,48 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
             return FinalizeResult(std::move(out), input);
         }
         fixed_w = SanitizeMask(strict_w | lenient_w);
+        out.witness_mask_source = fixed_w.empty() ? WitnessMaskSource::kEmpty
+                                                  : WitnessMaskSource::kLiveInZoneUnionPvWitness;
     }
     out.witness_union_mask = fixed_w;
+
+    // K3: Under kKeepOriginalChain, also reject non-empty strict/lenient probe PVs that depend on
+    // artificial/external/illegal moves (ko-flip paths validate their own F3 exchange witness below).
+    if (keep_original && !input.ko_witness.has_value()) {
+        auto check_non_ko_pv_clean = [&](const ProbeSampleEvidence& ev) -> std::string {
+            if (ev.pv.empty()) {
+                return {};
+            }
+            if (ev.pv[0] != input.candidate_move) {
+                return "pv_root_move_mismatch";
+            }
+            SurvivalTracker sim = fresh_ctx.survival_tracker;
+            std::string err;
+            if (!ReplaySimpleMoveSequence(
+                    sim, ev.pv, artificial_mask, roi_mask, has_valid_roi, &sim, &err)) {
+                return err;
+            }
+            return {};
+        };
+        const std::string s_pv_err = check_non_ko_pv_clean(input.strict_evidence);
+        const std::string l_pv_err = check_non_ko_pv_clean(input.lenient_evidence);
+        if (!s_pv_err.empty() || !l_pv_err.empty()) {
+            const auto sm = fixed_w.empty() ? std::optional<double>{}
+                                            : ComputeFixedMaskMean(fixed_w, input.strict_evidence);
+            const auto lm = fixed_w.empty() ? std::optional<double>{}
+                                            : ComputeFixedMaskMean(fixed_w, input.lenient_evidence);
+            const bool looks_like_ko_flip =
+                sm.has_value() && lm.has_value() &&
+                (*sm - kFloatBoundaryEpsilon <= input.config.theta_ko_dead &&
+                 *lm + kFloatBoundaryEpsilon >= input.config.theta_ko_alive);
+            if (!looks_like_ko_flip) {
+                out.seki_check_reason = "skipped_pv_artificial_or_illegal_dependency";
+                out.classification_reason = "pv_depends_on_artificial_or_external_move:" +
+                                            (!s_pv_err.empty() ? s_pv_err : l_pv_err);
+                return FinalizeResult(std::move(out), input);
+            }
+        }
+    }
 
     double active_strict_mean = 0.0;
     double active_lenient_mean = 0.0;
@@ -1398,6 +1440,7 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
         if (*s_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
             *l_zone - kFloatBoundaryEpsilon <= input.config.theta_unconditional_dead &&
             input.tier2_settled && !input.branch_status_flipped && IsSettledTier2StopReason(input.tier2_stop_reason)) {
+            out.witness_mask_source = WitnessMaskSource::kTargetZoneDeathFallback;
             out.status = LifeStatus::kDead;
             out.evidence_level = EvidenceLevel::kEngineEstimated;
             out.seki_check_reason = "skipped_empty_witness_confirmed_dead_in_zone";
@@ -1761,7 +1804,8 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
         out.ko_ignored_branch_summary = kw.ignored_branch.summary;
 
         if (!kw.has_single_ko_witness || kw.distinct_ko_count != 1U ||
-            kw.eternal_life_or_cycle_detected || kw.approach_extra_plies < 0 ||
+            kw.eternal_life_or_cycle_detected ||
+            (kw.approach_extra_plies.has_value() && *kw.approach_extra_plies < 0) ||
             !kw.first_capture_side.has_value() || !kw.first_threat_side.has_value() ||
             *kw.first_threat_side != OppositeColor(*kw.first_capture_side) ||
             !kw.exchange_delta_solver.has_value() || !std::isfinite(*kw.exchange_delta_solver) ||

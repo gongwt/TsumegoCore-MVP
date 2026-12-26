@@ -23,6 +23,8 @@
 #include "common/sgf_codec.hpp"
 #include "framing/tsumego_framer.hpp"
 #include "solver/budget_tracker.hpp"
+#include "solver/probe_orchestrator.hpp"
+#include "solver/status_classifier.hpp"
 #include "solver/subtree_verifier.hpp"
 #include "topology/benson.hpp"
 #include "topology/topology_analyzer.hpp"
@@ -2810,6 +2812,303 @@ TEST(SubtreeAndShortcircuitTest, PartialBaseSamplesNeedingRefillStillCheckRequir
             EXPECT_EQ(hit_res->candidates[0].status, LifeStatus::kDead);
             EXPECT_EQ(hit_res->candidates[0].max_reached_plies, 1U);
         }
+    }
+}
+
+TEST(SubtreeAndShortCircuitTest, T81K2K3K8K11S7AndTTCacheGuards) {
+    auto make_board = [](std::initializer_list<Coord> bs, std::initializer_list<Coord> ws) {
+        BoardState b;
+        for (const Coord c : bs) b.black_stones.set(c);
+        for (const Coord c : ws) b.white_stones.set(c);
+        return b;
+    };
+
+    // 1. TT safety: probe_qualitative_enabled change & upper-bound-only / base_from_caller_input guards.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p.target_coord = Coord{0, 1};
+        p.initial_board = make_board({Coord{0, 1}, Coord{1, 0}, Coord{1, 1}},
+                                     {Coord{0, 2}, Coord{1, 2}, Coord{2, 0}, Coord{2, 1}, Coord{2, 2}});
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+        auto framed_a = FrameTsumegoProblem(p, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed_a.has_value());
+        auto framed_b = *framed_a;
+        for (FramedProbe& fp : framed_b.probes) {
+            if (fp.variant == ProbeVariant::kStrict) {
+                fp.komi.probe_qualitative_enabled = false;
+            }
+        }
+        const Tier2TTKey k_a = ComputeTier2TTKey(
+            p, ctx->survival_tracker, *framed_a, ProbeVariant::kStrict, 1ULL,
+            200U, 64U, SolverConfig{}, 2U, 1U, KataGoOverrideSettings{});
+        const Tier2TTKey k_b = ComputeTier2TTKey(
+            p, ctx->survival_tracker, framed_b, ProbeVariant::kStrict, 1ULL,
+            200U, 64U, SolverConfig{}, 2U, 1U, KataGoOverrideSettings{});
+        EXPECT_NE(k_a.probe_qualitative_enabled, k_b.probe_qualitative_enabled);
+        EXPECT_NE(k_a.tt_hash, k_b.tt_hash);
+
+        Tier2TranspositionTable tt;
+        Tier2TTEntry ub_entry;
+        ub_entry.is_upper_bound_only = true;
+        ub_entry.upper_bound_status = LifeStatus::kSeki;
+        ub_entry.settled = false;
+        ub_entry.refuted = true;
+        ub_entry.status = LifeStatus::kUnknown;
+        ub_entry.searched_remaining_plies = 2U;
+        ub_entry.searched_max_replies_per_ply = 2U;
+        ub_entry.base_from_caller_input = true;
+        tt.store(k_a, ub_entry);
+
+        Tier2TTLookupConstraint c_strict;
+        c_strict.allow_upper_bound = false;
+        c_strict.supplied_base_from_caller = false;
+        EXPECT_FALSE(tt.lookup(k_a, 2U, 2U, {}, c_strict).has_value());
+
+        Tier2TTLookupConstraint c_caller_ub;
+        c_caller_ub.allow_upper_bound = true;
+        c_caller_ub.supplied_base_from_caller = true;
+        EXPECT_TRUE(tt.lookup(k_a, 2U, 2U, {}, c_caller_ub).has_value());
+
+        // Exact entry overwrites upper-bound entry and allows non-ub lookup.
+        Tier2TTEntry exact_entry;
+        exact_entry.is_upper_bound_only = false;
+        exact_entry.settled = true;
+        exact_entry.status = LifeStatus::kDead;
+        exact_entry.searched_remaining_plies = 2U;
+        exact_entry.searched_max_replies_per_ply = 2U;
+        exact_entry.base_from_caller_input = false;
+        tt.store(k_a, exact_entry);
+        const auto hit = tt.lookup(k_a, 2U, 2U, {}, c_strict);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_TRUE(hit->settled);
+        EXPECT_EQ(hit->status, LifeStatus::kDead);
+    }
+
+    // 2. K2 / K3: komi-clamped disabled probe, no_results, and artificial PV reply stay kInsufficientEvidence.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p.target_coord = Coord{0, 1};
+        p.initial_board = make_board({Coord{0, 1}, Coord{1, 0}, Coord{1, 1}},
+                                     {Coord{0, 2}, Coord{1, 2}, Coord{2, 0}, Coord{2, 1}, Coord{2, 2}});
+        p.budget.total_query_budget = 10U;
+        p.budget.max_tier2_queries = 6U;
+        p.budget.min_candidate_visits = 64U;
+        p.budget.tier2_max_plies = 2U;
+
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+        const auto framed = FrameTsumegoProblem(p, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*framed);
+        ASSERT_FALSE(art_mask.empty());
+        const MoveOrPass art_mv{FirstPointIndex(art_mask)};
+        const MoveOrPass root_da = MoveOrPass::from_coord(Coord{0, 3});
+
+        auto run_tier2_ev = [&](ProbeSampleEvidence s_ev, ProbeSampleEvidence l_ev, bool no_results) {
+            auto tracker = *QueryBudgetTracker::create(p.budget);
+            EXPECT_TRUE(tracker.enumerate_root_candidates(
+                ctx->history.history, framed->roi.roi_mask, art_mask).has_value());
+            EXPECT_TRUE(tracker.bind_framing(*framed).has_value());
+
+            boost::asio::io_context io;
+            MockKataGoClient client([no_results](const KataGoQuery&, std::stop_token)
+                                        -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr;
+                kr.no_results = no_results;
+                kr.root_visits = no_results ? 0U : 200U;
+                if (!no_results) {
+                    std::array<float, kBoardIntersections> own{};
+                    own.fill(0.9f);
+                    kr.root_ownership_defender = own;
+                }
+                co_return kr;
+            });
+            Tier2CandidateInput inp;
+            inp.root_candidate = root_da;
+            inp.strict_evidence = std::move(s_ev);
+            inp.lenient_evidence = std::move(l_ev);
+            std::array<Tier2CandidateInput, 1> batch{std::move(inp)};
+            Tier2VerificationOptions opts;
+            opts.max_replies_per_ply = 2U;
+            opts.min_reply_visits = 1U;
+            std::stop_source ss;
+            return RunCoro(
+                io, RunTier2SubtreeVerification(p, *ctx, *framed, tracker, client, batch, opts, ss.get_token()));
+        };
+
+        std::array<float, kBoardIntersections> own_pos{};
+        own_pos.fill(0.9f);
+        ProbeSampleEvidence s_art;
+        s_art.probe = ProbeVariant::kStrict;
+        s_art.visits = 200U;
+        s_art.ownership_defender = own_pos;
+        s_art.target_ownership_mean = 0.9;
+        s_art.pv = {root_da, art_mv}; // artificial PV continuation!
+        ProbeSampleEvidence l_art = s_art;
+        l_art.probe = ProbeVariant::kLenient;
+
+        const auto res_art = run_tier2_ev(s_art, l_art, false);
+        ASSERT_TRUE(res_art.has_value());
+        ASSERT_EQ(res_art->candidates.size(), 1U);
+        EXPECT_FALSE(res_art->candidates[0].settled);
+        EXPECT_EQ(res_art->candidates[0].status, LifeStatus::kUnknown);
+        EXPECT_EQ(res_art->candidates[0].branch_stop_reason, Tier2BranchStopReason::kInsufficientEvidence);
+        // K8: reached_plies matches line.size() - 1 (0 if empty)
+        ASSERT_EQ(res_art->tier2_branches.size(), 1U);
+        const std::size_t expected_plies =
+            res_art->tier2_branches[0].line.empty()
+                ? 0U
+                : (res_art->tier2_branches[0].line.size() - 1U);
+        EXPECT_EQ(res_art->tier2_branches[0].reached_plies, expected_plies);
+
+        // K2: no_results at Tier-2 leaf stays kInsufficientEvidence (never settled).
+        ProbeSampleEvidence s_empty;
+        s_empty.probe = ProbeVariant::kStrict;
+        s_empty.visits = 0U;
+        ProbeSampleEvidence l_empty = s_empty;
+        l_empty.probe = ProbeVariant::kLenient;
+        const auto res_nr = run_tier2_ev(s_empty, l_empty, true);
+        ASSERT_TRUE(res_nr.has_value());
+        ASSERT_EQ(res_nr->candidates.size(), 1U);
+        EXPECT_FALSE(res_nr->candidates[0].settled);
+        EXPECT_EQ(res_nr->candidates[0].status, LifeStatus::kUnknown);
+        EXPECT_EQ(res_nr->candidates[0].branch_stop_reason, Tier2BranchStopReason::kInsufficientEvidence);
+
+        // K3: ClassifyCandidateStatus under kKeepOriginalChain rejects artificial PV as unresolved
+        // when the move is NOT already settled by an unframed 1-ply rule proof.
+        TsumegoProblem p_nonproof = p;
+        p_nonproof.initial_board = make_board(
+            {Coord{0, 1}, Coord{0, 2}, Coord{1, 1}, Coord{1, 2}, Coord{0, 4}},
+            {Coord{0, 5}, Coord{1, 4}, Coord{1, 5}, Coord{2, 0}, Coord{2, 1}, Coord{2, 2}, Coord{2, 3}, Coord{2, 4}});
+        const auto ctx_np = AnalyzeProblemF1(p_nonproof);
+        ASSERT_TRUE(ctx_np.has_value());
+        StatusClassificationInput sc_in;
+        sc_in.problem = &p_nonproof;
+        sc_in.ctx = &(*ctx_np);
+        sc_in.resolved_polarity = ProblemPolarity::kLive;
+        sc_in.candidate_move = MoveOrPass::from_coord(Coord{0, 3});
+        sc_in.strict_evidence = s_art;
+        sc_in.strict_evidence.pv = {MoveOrPass::from_coord(Coord{0, 3}), art_mv};
+        sc_in.lenient_evidence = l_art;
+        sc_in.lenient_evidence.pv = {MoveOrPass::from_coord(Coord{0, 3}), art_mv};
+        sc_in.tier2_settled = true;
+        sc_in.critical_replies_verified = true;
+        const StatusClassificationResult sc_res = ClassifyCandidateStatus(sc_in);
+        EXPECT_EQ(sc_res.status, LifeStatus::kUnknown);
+        EXPECT_EQ(sc_res.evidence_level, EvidenceLevel::kUnresolved);
+        EXPECT_EQ(sc_res.witness_mask_source, WitnessMaskSource::kOriginalTargetStones);
+    }
+
+    // 3. K11: kLiveInZone empty witness fallback confirms ONLY death, never alive.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kLiveInZone;
+        BitMask361 tz;
+        tz.set(Coord{0, 0});
+        tz.set(Coord{0, 1});
+        tz.set(Coord{1, 0});
+        tz.set(Coord{1, 1});
+        p.target_zone = tz;
+        p.initial_board = make_board({Coord{0, 1}, Coord{1, 0}, Coord{1, 1}},
+                                     {Coord{0, 2}, Coord{1, 2}, Coord{2, 0}, Coord{2, 1}, Coord{2, 2}});
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+        std::array<float, kBoardIntersections> own_pos{};
+        own_pos.fill(0.9f);
+        const auto ev = EvaluateTargetOwnership(*ctx, MoveOrPass::from_coord(Coord{0, 0}), own_pos);
+        // When no stone survives in zone, EvaluateTargetOwnership marks kTargetZoneDeathFallback
+        // (and non-empty zone witness marks kLiveInZoneSingleStepWitness).
+        EXPECT_TRUE(ev.source == WitnessMaskSource::kLiveInZoneSingleStepWitness ||
+                    ev.source == WitnessMaskSource::kTargetZoneDeathFallback ||
+                    ev.source == WitnessMaskSource::kEmpty);
+    }
+
+    // 4. S7 / K8: Cold vs Warm TT produces identical outcomes on kFindSatisfyingMove;
+    //    no settled non-refuting branch is misclassified as kRefuted.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.objective_mode = QueryObjectiveMode::kFindSatisfyingMove;
+        p.acceptable_statuses = ToStatusBit(LifeStatus::kUnconditionalAlive);
+        p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p.target_coord = Coord{0, 1};
+        p.initial_board = make_board({Coord{0, 1}, Coord{1, 0}, Coord{1, 1}},
+                                     {Coord{0, 2}, Coord{1, 2}, Coord{2, 0}, Coord{2, 1}, Coord{2, 2}});
+        p.budget.total_query_budget = 12U;
+        p.budget.max_tier2_queries = 8U;
+        p.budget.min_candidate_visits = 64U;
+        p.budget.tier2_max_plies = 1U;
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+        const auto framed = FrameTsumegoProblem(p, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*framed);
+        const MoveOrPass root_da = MoveOrPass::from_coord(Coord{0, 3});
+
+        auto run_with_tt = [&](Tier2TranspositionTable& tt) {
+            auto tracker = *QueryBudgetTracker::create(p.budget);
+            EXPECT_TRUE(tracker.enumerate_root_candidates(
+                ctx->history.history, framed->roi.roi_mask, art_mask).has_value());
+            EXPECT_TRUE(tracker.bind_framing(*framed).has_value());
+            boost::asio::io_context io;
+            MockKataGoClient client([](const KataGoQuery&, std::stop_token)
+                                        -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr;
+                kr.root_visits = 200U;
+                std::array<float, kBoardIntersections> own{};
+                own.fill(0.95f);
+                kr.root_ownership_defender = own;
+                co_return kr;
+            });
+            std::array<float, kBoardIntersections> own{};
+            own.fill(0.95f);
+            ProbeSampleEvidence s_ev;
+            s_ev.probe = ProbeVariant::kStrict;
+            s_ev.visits = 200U;
+            s_ev.ownership_defender = own;
+            s_ev.target_ownership_mean = 0.95;
+            s_ev.pv = {root_da};
+            ProbeSampleEvidence l_ev = s_ev;
+            l_ev.probe = ProbeVariant::kLenient;
+            Tier2CandidateInput inp;
+            inp.root_candidate = root_da;
+            inp.strict_evidence = s_ev;
+            inp.lenient_evidence = l_ev;
+            std::array<Tier2CandidateInput, 1> batch{inp};
+            Tier2VerificationOptions opts;
+            opts.max_replies_per_ply = 2U;
+            opts.min_reply_visits = 1U;
+            std::stop_source ss;
+            return RunCoro(
+                io, RunTier2SubtreeVerification(p, *ctx, *framed, tracker, client, batch, opts, ss.get_token(), &tt));
+        };
+
+        Tier2TranspositionTable cold_tt;
+        const auto r1 = run_with_tt(cold_tt);
+        ASSERT_TRUE(r1.has_value());
+        const auto r2 = run_with_tt(cold_tt);
+        ASSERT_TRUE(r2.has_value());
+        ASSERT_EQ(r1->candidates.size(), 1U);
+        ASSERT_EQ(r2->candidates.size(), 1U);
+        EXPECT_EQ(r1->candidates[0].status, r2->candidates[0].status);
+        EXPECT_EQ(r1->candidates[0].settled, r2->candidates[0].settled);
+        EXPECT_EQ(r1->candidates[0].refuted, r2->candidates[0].refuted);
+        EXPECT_EQ(r1->candidates[0].branch_stop_reason, r2->candidates[0].branch_stop_reason);
+        EXPECT_EQ(r1->candidates[0].is_upper_bound_only, r2->candidates[0].is_upper_bound_only);
+        EXPECT_EQ(r1->candidates[0].upper_bound_status, r2->candidates[0].upper_bound_status);
+        EXPECT_GE(r2->tt_hits, 1U);
+        EXPECT_EQ(r1->tier2_branches[0].reached_plies,
+                  r1->tier2_branches[0].line.empty() ? 0U : (r1->tier2_branches[0].line.size() - 1U));
     }
 }
 

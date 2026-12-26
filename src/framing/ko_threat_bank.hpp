@@ -195,4 +195,12 @@ struct KoThreatInjectionRequest {
 [[nodiscard]] Expected<std::array<KoThreatProbeBank, 3>, KoThreatBankError> BuildThreeStateKoProbes(
     const KoThreatInjectionRequest& base_req);
 
+/// Scores a settled template slot's footprint on a concrete board state using the exact same F3
+/// ownership/area counting routine used by four-step verification.
+[[nodiscard]] Expected<std::pair<int32_t, int32_t>, KoThreatBankError> ScoreKoThreatSlotFootprintOnBoard(
+    const BoardState& full_board,
+    const KoThreatSlot& slot,
+    const BitMask361& allow_moves_black,
+    const BitMask361& allow_moves_white);
+
 } // namespace tsumego::v1

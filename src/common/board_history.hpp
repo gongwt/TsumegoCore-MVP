@@ -71,11 +71,16 @@ public:
     /// current superko-banned points, and search context hash (bijective across all 64-bit values).
     [[nodiscard]] uint64_t tt_hash(uint64_t search_context_hash = 0ULL) const noexcept;
 
-    [[nodiscard]] BitMask361 superko_banned_mask() const noexcept { return superko_banned_mask_; }
+    [[nodiscard]] BitMask361 superko_banned_mask() const noexcept {
+        ensure_superko_bans();
+        return superko_banned_mask_;
+    }
     [[nodiscard]] bool is_superko_banned(uint16_t idx) const noexcept {
+        ensure_superko_bans();
         return superko_banned_mask_.test(idx);
     }
     [[nodiscard]] bool is_superko_banned(Coord coord) const noexcept {
+        ensure_superko_bans();
         return superko_banned_mask_.test(coord);
     }
     /// Checks whether `candidate` matches any visited stone layout by its 19x19 `black_stones`
@@ -99,15 +104,18 @@ private:
     explicit BoardHistory(BoardStateMachine machine) noexcept;
     [[nodiscard]] bool has_visited_synced_layout(const BoardState& synced_state) const noexcept;
     void record_layout_if_new(const BoardState& state);
-    void recompute_superko_bans();
+    void ensure_superko_bans() const noexcept;
+    void recompute_superko_bans() const noexcept;
 
     BoardState initial_board_;
     Color initial_to_play_ = Color::kBlack;
     BoardStateMachine machine_;
     std::vector<ColoredMove> move_history_;
     std::vector<StoneLayoutSnapshot> unique_layouts_;
+    std::vector<uint64_t> unique_layout_hashes_;
     BitMask361 ever_occupied_or_played_;
-    BitMask361 superko_banned_mask_;
+    mutable BitMask361 superko_banned_mask_;
+    mutable bool superko_bans_dirty_ = false;
     uint64_t psk_set_hash_ = 0ULL;
 };
 

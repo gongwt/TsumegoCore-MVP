@@ -2389,6 +2389,52 @@ TEST_F(KataGoClientMockTest, KillingTheHostLeavesNoEngineProcessBehind) {
 }
 #endif
 
+TEST_F(KataGoClientMockTest, QueueMsSamplesRealWaitForQueuedAndZeroForImmediateDispatch) {
+    const Mock mock = NewMock();
+    WriteScenario(mock, Scenario({
+        Rule("first", json{{"final_delay_ms", 160}}),
+        Rule("second", json{{"final_delay_ms", 10}}),
+        Rule("queued-cancel", json{{"final_delay_ms", 10}}),
+    }));
+    KataGoClientOptions options = Options(mock);
+    options.max_in_flight = 1u;
+    options.max_queue = 4u;
+    options.queue_timeout = std::chrono::seconds(2);
+    Session session;
+    std::unique_ptr<KataGoClient> client = Start(std::move(options));
+    ASSERT_NE(client, nullptr);
+
+    std::stop_source stop1;
+    std::stop_source stop2;
+    std::stop_source stop3;
+    std::future<Outcome> f1 = session.Start(Analyze(*client, Query("first", 20), stop1));
+    ASSERT_TRUE(WaitFor(mock, [](const Events& events) {
+        return IndexOf(events, [](const LogEvent& e) { return Received(e, ":first"); }) != kNone;
+    }));
+    std::future<Outcome> f2 = session.Start(Analyze(*client, Query("second", 20), stop2));
+    // Give f2 a moment to sit in queue while f1 holds the single slot, then enqueue f3 and cancel it queued.
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    std::future<Outcome> f3 = session.Start(Analyze(*client, Query("queued-cancel", 20), stop3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    stop3.request_stop();
+
+    const Outcome o3 = Get(f3, std::chrono::seconds(5));
+    const Outcome o1 = Get(f1, std::chrono::seconds(5));
+    const Outcome o2 = Get(f2, std::chrono::seconds(5));
+
+    ASSERT_TRUE(o1.ok) << Describe(o1);
+    ASSERT_TRUE(o2.ok) << Describe(o2);
+    ASSERT_TRUE(o3.ok) << Describe(o3);
+    EXPECT_TRUE(o3.result.was_cancelled);
+
+    ASSERT_TRUE(o1.result.queue_ms.has_value());
+    EXPECT_EQ(*o1.result.queue_ms, 0u);
+    ASSERT_TRUE(o2.result.queue_ms.has_value());
+    EXPECT_GE(*o2.result.queue_ms, 80u);
+    ASSERT_TRUE(o3.result.queue_ms.has_value());
+    EXPECT_GE(*o3.result.queue_ms, 15u);
+}
+
 int main(int argc, char** argv) {
     // A process that must not hang must not sit on a runtime dialog either: whatever ends the process says
     // why first. Unbuffered output, so that nothing is lost when it does.

@@ -37,7 +37,7 @@ struct KoExchangeWitnessInput {
     bool eternal_life_or_cycle_detected = false;
     std::optional<Color> first_capture_side;
     std::optional<Color> first_threat_side;
-    int32_t approach_extra_plies = 0;
+    std::optional<int32_t> approach_extra_plies;
     std::optional<double> exchange_delta_solver;
     KoBranchSummary answered_branch;
     KoBranchSummary ignored_branch;
@@ -106,6 +106,7 @@ struct StatusClassificationResult {
     double lenient_target_ownership_mean = 0.0;
     std::optional<double> equal_target_ownership_mean;
     BitMask361 witness_union_mask;
+    WitnessMaskSource witness_mask_source = WitnessMaskSource::kEmpty;
     KoDiagnosticRecord ko_diagnostic;
     std::string ko_answered_branch_summary;
     std::string ko_ignored_branch_summary;

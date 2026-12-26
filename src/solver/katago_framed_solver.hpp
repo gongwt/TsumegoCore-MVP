@@ -29,6 +29,35 @@ struct PerQueryCancelTimings {
     std::optional<double> stop_confirm_ms;
 };
 
+enum class PostSelectionFaultInjection : uint8_t {
+    kNone                = 0,
+    kTier2Error          = 1,
+    kRankerError         = 2,
+    kPartitionCheckError = 3,
+};
+
+struct StagePerfCounters {
+    uint64_t wall_us = 0;
+    uint64_t thread_cpu_us = 0;
+    uint32_t queries = 0;
+    uint64_t visits = 0;
+    uint64_t queue_ms = 0;
+};
+
+struct SolverStagePerfStats {
+    StagePerfCounters root_rule_check;
+    StagePerfCounters framing;
+    StagePerfCounters tier1_probes;
+    StagePerfCounters stability_deepening;
+    StagePerfCounters tier2_verification;
+    StagePerfCounters classification_and_ko_sente;
+    StagePerfCounters fallback_sweep;
+    StagePerfCounters ranking_and_distill;
+    uint64_t tt_hits = 0;
+    uint64_t tt_misses = 0;
+    uint32_t f1_analyze_calls = 0;
+};
+
 struct KataGoFramedSolverOptions {
     SolverConfig solver_config;
     FramingConfig framing_config;
@@ -44,6 +73,8 @@ struct KataGoFramedSolverOptions {
     std::function<uint32_t()> elapsed_ms_clock;
     std::function<std::optional<PerQueryCancelTimings>(const std::string& query_id)>
         query_cancel_timing_provider;
+    PostSelectionFaultInjection inject_post_selection_fault = PostSelectionFaultInjection::kNone;
+    SolverStagePerfStats* perf_stats_out = nullptr;
 };
 
 /// Non-blocking single-slot latest-wins adapter bridging synchronous `on_progress`

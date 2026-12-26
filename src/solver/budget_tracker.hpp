@@ -102,6 +102,7 @@ enum class UncheckedReason : uint8_t {
     kCancelled           = 6,
     kEngineError         = 7,
     kFramingUnsupported  = 8,
+    kStageQuotaExhausted = 9,
 };
 
 struct UncheckedCandidateEntry {
@@ -383,20 +384,20 @@ private:
     bool entered_move_selection_ = false;
     std::optional<BoardHistory> root_history_;
     std::vector<MoveOrPass> legal_root_moves_;
-    std::array<bool, kCandidateSlots> in_root_set_{};
+    std::vector<uint8_t> in_root_set_;
 
     bool roi_bound_ = false;
     BitMask361 roi_mask_;
     BitMask361 artificial_probe_moves_;
     std::optional<FramingIdentity> bound_framing_identity_;
 
-    std::array<CandidateBucket, kCandidateSlots> buckets_{};
-    std::array<std::optional<CandidateEvalOrigin>, kCandidateSlots> eval_origins_{};
-    std::array<std::optional<MoveEvalSummary>, kCandidateSlots> eval_summaries_;
-    std::array<UncheckedReason, kCandidateSlots> unchecked_reasons_{};
-    std::array<int32_t, kCandidateSlots> focus_scores_{};
-    std::array<double, kCandidateSlots> strict_priors_{};
-    std::array<double, kCandidateSlots> lenient_priors_{};
+    std::vector<CandidateBucket> buckets_;
+    std::vector<std::optional<CandidateEvalOrigin>> eval_origins_;
+    std::vector<std::optional<MoveEvalSummary>> eval_summaries_;
+    std::vector<UncheckedReason> unchecked_reasons_;
+    std::vector<int32_t> focus_scores_;
+    std::vector<double> strict_priors_;
+    std::vector<double> lenient_priors_;
 
     std::vector<CandidatePriorityItem> queue_;
 };

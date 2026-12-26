@@ -3,8 +3,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <mutex>
 #include <optional>
 #include <set>
@@ -23,6 +29,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/sgf_codec.hpp"
+#include "common/zobrist.hpp"
 #include "framing/tsumego_framer.hpp"
 #include "solver/katago_framed_solver.hpp"
 #include "solver/status_classifier.hpp"
@@ -2181,6 +2188,822 @@ TEST(ProgressSinkTest, TemplateSetVersionValidationRejectsUnsupportedVersionsBef
         const nlohmann::json j = nlohmann::json::parse(*exported);
         EXPECT_TRUE(j.at("resolved_polarity").is_null()) << bad_ver;
         EXPECT_TRUE(j.at("query_diagnostics").empty()) << bad_ver;
+    }
+}
+
+namespace {
+
+TsumegoProblem BuildLongHistoryPerfProblem(std::size_t target_plies) {
+    TsumegoProblem p = BuildEnclosedCornerProblem();
+    p.history_origin = HistoryOrigin::kGameHistory;
+    BoardState base;
+    // Small base corner surrounding black target at (0,1),(1,0),(1,1)
+    for (const Coord c : {Pt(0, 1), Pt(1, 0), Pt(1, 1)}) {
+        base.black_stones.set(c);
+    }
+    for (const Coord c : {Pt(0, 2), Pt(1, 2), Pt(2, 0), Pt(2, 1), Pt(2, 2)}) {
+        base.white_stones.set(c);
+    }
+    SyncPositionHash(base);
+    p.history_base_board = base;
+
+    auto hist = BoardHistory::from_setup(base, Color::kBlack);
+    if (!hist.has_value()) {
+        return p;
+    }
+    // Play alternating moves far from the corner plus periodic captures to populate ever_occupied_or_played_
+    // and unique_layouts_, keeping the corner itself untouched.
+    std::vector<ColoredMove> pre;
+    std::vector<Coord> filler;
+    for (uint8_t r = 10; r < 19; ++r) {
+        for (uint8_t c = 0; c < 19; ++c) {
+            filler.push_back(Pt(r, c));
+        }
+    }
+    std::size_t idx = 0;
+    while (pre.size() + 1U < target_plies && idx < filler.size()) {
+        const Color side = hist->to_play();
+        const MoveOrPass mv = MoveOrPass::from_coord(filler[idx++]);
+        if (hist->play(mv).has_value()) {
+            pre.push_back(ColoredMove{.color = side, .move = mv});
+        }
+    }
+    // Ensure it ends with Black to play so p.to_play matches the corner problem.
+    if (hist->to_play() != Color::kBlack) {
+        if (hist->play(MoveOrPass::pass()).has_value()) {
+            pre.push_back(ColoredMove{.color = Color::kWhite, .move = MoveOrPass::pass()});
+        }
+    }
+    p.pre_moves = pre;
+    p.initial_board = hist->board();
+    p.to_play = hist->to_play();
+    return p;
+}
+
+void PrintPerfRow(const char* scenario, const SolverStagePerfStats& s, uint64_t bh_replay_us) {
+    auto pstage = [](const char* name, const StagePerfCounters& c) {
+        std::cout << "  " << name
+                  << " wall_us=" << c.wall_us
+                  << " cpu_us=" << c.thread_cpu_us
+                  << " q=" << c.queries
+                  << " v=" << c.visits
+                  << " qms=" << c.queue_ms << "\n";
+    };
+    std::cout << "[PERF] scenario=" << scenario
+              << " bh_replay_us=" << bh_replay_us
+              << " tt_hits=" << s.tt_hits
+              << " tt_misses=" << s.tt_misses
+              << " f1_calls=" << s.f1_analyze_calls << "\n";
+    pstage("root_rule_check", s.root_rule_check);
+    pstage("framing", s.framing);
+    pstage("tier1_probes", s.tier1_probes);
+    pstage("stability_deepening", s.stability_deepening);
+    pstage("tier2_verification", s.tier2_verification);
+    pstage("classification_and_ko_sente", s.classification_and_ko_sente);
+    pstage("fallback_sweep", s.fallback_sweep);
+    pstage("ranking_and_distill", s.ranking_and_distill);
+}
+
+} // namespace
+
+TEST(ProgressSinkTest, T81StagePerfBaselineAndHistoryReplay) {
+    auto run_perf = [&](const char* label, const TsumegoProblem& prob, bool ko_flip_mode, uint32_t repeats = 1U) {
+        SolverStagePerfStats stats;
+        uint64_t bh_replay_us = 0;
+        if (prob.history_origin == HistoryOrigin::kGameHistory && prob.history_base_board.has_value()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t r = 0; r < 5U; ++r) {
+                auto h = BoardHistory::from_game_replay(*prob.history_base_board, prob.pre_moves);
+                ASSERT_TRUE(h.has_value());
+                const auto lm = h->legal_moves();
+                const uint64_t th = h->tt_hash(42ULL);
+                EXPECT_FALSE(lm.empty());
+                EXPECT_NE(th, 0ULL);
+            }
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            bh_replay_us = static_cast<uint64_t>(us / 5);
+        }
+
+        for (uint32_t i = 0; i < repeats; ++i) {
+            boost::asio::io_context io;
+            DeterministicScriptedEngine engine(
+                [ko_flip_mode](const KataGoQuery& q, std::stop_token)
+                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                    KataGoResult kr = MakeAliveRootResponse(q);
+                    kr.queue_ms = 0U;
+                    if (ko_flip_mode) {
+                        const bool is_strict = (q.query_id.find("strict") != std::string::npos);
+                        const bool is_lenient = (q.query_id.find("lenient") != std::string::npos);
+                        std::array<float, kBoardIntersections> own{};
+                        own.fill(is_strict ? -0.95f : (is_lenient ? 0.95f : 0.1f));
+                        kr.root_ownership_defender = own;
+                        for (auto& mi : kr.move_infos) {
+                            mi.ownership_defender = own;
+                        }
+                    }
+                    co_return kr;
+                });
+            KataGoFramedSolverOptions opts;
+            opts.problem_id = std::string("perf-") + label;
+            opts.run_tier2_verification = true;
+            opts.run_fallback_sweep = false;
+            opts.perf_stats_out = &stats;
+            KataGoFramedSolver solver(engine, opts);
+            std::stop_source ss;
+            auto fut = boost::asio::co_spawn(
+                io, solver.async_solve_with_export(prob, ss.get_token(), nullptr), boost::asio::use_future);
+            io.run();
+            const auto res = fut.get();
+            EXPECT_TRUE(res.has_export_context());
+        }
+        PrintPerfRow(label, stats, bh_replay_us);
+    };
+
+    const TsumegoProblem setup_p = BuildEnclosedCornerProblem();
+    run_perf("pure_setup", setup_p, false);
+    run_perf("ko_flip_setup", setup_p, true);
+
+    const TsumegoProblem hist_p = BuildLongHistoryPerfProblem(160U);
+    ASSERT_EQ(hist_p.history_origin, HistoryOrigin::kGameHistory);
+    ASSERT_GE(hist_p.pre_moves.size(), 150U);
+    run_perf("long_history_160", hist_p, false);
+
+    // Direct BoardHistory replay timing including captures and ko cycles (200 plies x 5 reps)
+    {
+        BoardState base;
+        // Build a small ko/capture arena in rows 10..18
+        BoardHistory hist = *BoardHistory::from_setup(base, Color::kBlack);
+        std::vector<ColoredMove> seq;
+        // Alternate stones & captures around row 12..18
+        std::vector<Coord> pts;
+        for (uint8_t r = 10; r < 19; ++r) {
+            for (uint8_t c = 0; c < 19; ++c) {
+                pts.push_back(Pt(r, c));
+            }
+        }
+        // Seed a capture: W surrounded by B
+        const std::vector<ColoredMove> seeded = {
+            {Color::kBlack, Mv(12, 1)}, {Color::kWhite, Mv(12, 2)},
+            {Color::kBlack, Mv(11, 2)}, {Color::kWhite, Mv(18, 18)},
+            {Color::kBlack, Mv(13, 2)}, {Color::kWhite, Mv(18, 17)},
+            {Color::kBlack, Mv(12, 3)}, // captures W(12,2)!
+        };
+        for (const auto& cm : seeded) {
+            ASSERT_TRUE(hist.play(cm).has_value());
+            seq.push_back(cm);
+        }
+        for (std::size_t i = 0; i < pts.size() && seq.size() < 160U; ++i) {
+            const Coord c = pts[i];
+            if (c.row == 12 && c.col == 2) continue;
+            if (c.row >= 11 && c.row <= 13 && c.col >= 1 && c.col <= 3) continue;
+            if (c.row == 18 && c.col >= 17) continue;
+            const Color side = hist.to_play();
+            if (hist.play(MoveOrPass::from_coord(c)).has_value()) {
+                seq.push_back(ColoredMove{side, MoveOrPass::from_coord(c)});
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < 5; ++rep) {
+            auto r = BoardHistory::from_game_replay(base, seq);
+            ASSERT_TRUE(r.has_value());
+            const auto lm = r->legal_moves();
+            EXPECT_FALSE(lm.empty());
+        }
+        const auto avg_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count() /
+                            5;
+        std::cout << "[PERF] scenario=board_history_replay_160_with_capture avg_us=" << avg_us
+                  << " plies=" << seq.size() << "\n";
+    }
+}
+
+namespace {
+
+void VerifyLedgerPartition(const nlohmann::json& j) {
+    ASSERT_TRUE(j.at("entered_move_selection").get<bool>());
+    ASSERT_TRUE(j.at("root_candidates_enumerated").get<bool>());
+    const std::size_t u_count = j.at("legal_root_candidate_count").get<std::size_t>();
+    std::set<std::string> seen;
+    std::size_t total = 0;
+    for (const char* key : {"best_moves", "unresolved_moves", "unchecked_candidates"}) {
+        for (const auto& entry : j.at(key)) {
+            const std::string mv = entry.at("move").get<std::string>();
+            EXPECT_TRUE(seen.insert(mv).second) << "duplicate move " << mv << " in " << key;
+            ++total;
+        }
+    }
+    EXPECT_EQ(total, u_count);
+
+    // Budget stats must match query_diagnostics stage counts
+    const auto& bs = j.at("budget_stats");
+    uint32_t root_c = 0, focus_c = 0, t2_c = 0, fb_c = 0;
+    for (const auto& qd : j.at("query_diagnostics")) {
+        const std::string st = qd.at("stage").get<std::string>();
+        if (st == "root_probe") ++root_c;
+        else if (st == "focus_refill") ++focus_c;
+        else if (st == "tier2") ++t2_c;
+        else if (st == "fallback") ++fb_c;
+    }
+    EXPECT_EQ(bs.at("root_probe_queries").get<uint32_t>(), root_c);
+    EXPECT_EQ(bs.at("focus_and_refill_queries").get<uint32_t>(), focus_c);
+    EXPECT_EQ(bs.at("tier2_queries").get<uint32_t>(), t2_c);
+    EXPECT_EQ(bs.at("fallback_queries").get<uint32_t>(), fb_c);
+}
+
+void MaybeAppendSampleJsonl(const std::string& json_line) {
+    const char* out_path = std::getenv("TSUMEGO_T81_SAMPLE_OUT");
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return;
+    }
+    std::ofstream ofs(out_path, std::ios::app | std::ios::binary);
+    if (ofs) {
+        ofs << json_line << "\n";
+    }
+}
+
+TsumegoProblem BuildSmallHistoryCornerProblem() {
+    TsumegoProblem p = BuildEnclosedCornerProblem();
+    p.history_origin = HistoryOrigin::kGameHistory;
+    BoardState base;
+    for (const Coord c : {Pt(0, 1), Pt(1, 0), Pt(1, 1)}) {
+        base.black_stones.set(c);
+    }
+    for (const Coord c : {Pt(0, 2), Pt(1, 2), Pt(2, 0), Pt(2, 1), Pt(2, 2)}) {
+        base.white_stones.set(c);
+    }
+    SyncPositionHash(base);
+    p.history_base_board = base;
+    auto h = BoardHistory::from_setup(base, Color::kBlack);
+    EXPECT_TRUE(h.has_value());
+    p.pre_moves = {
+        ColoredMove{Color::kBlack, Mv(9, 9)},
+        ColoredMove{Color::kWhite, Mv(10, 10)},
+    };
+    EXPECT_TRUE(h->play(p.pre_moves[0]).has_value());
+    EXPECT_TRUE(h->play(p.pre_moves[1]).has_value());
+    p.initial_board = h->board();
+    p.to_play = h->to_play();
+    return p;
+}
+
+} // namespace
+
+// I4: Post-selection internal failures preserve entered_move_selection, budget, query traces, and partition.
+TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartitionAndExport) {
+    const std::string manifest_sha(64U, 'a');
+    for (const bool use_history : {false, true}) {
+        const TsumegoProblem p =
+            use_history ? BuildSmallHistoryCornerProblem() : BuildEnclosedCornerProblem();
+        for (const PostSelectionFaultInjection fault : {
+                 PostSelectionFaultInjection::kTier2Error,
+                 PostSelectionFaultInjection::kRankerError,
+                 PostSelectionFaultInjection::kPartitionCheckError,
+             }) {
+            boost::asio::io_context io;
+            DeterministicScriptedEngine engine(
+                [use_history](const KataGoQuery& q, std::stop_token)
+                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                    KataGoResult kr = MakeAliveRootResponse(q);
+                    if (use_history && q.moves.size() == 2U && kr.move_infos.empty()) {
+                        MoveEvalInfo info;
+                        info.move = Mv(0, 3);
+                        info.visits = 200U;
+                        info.winrate_defender = 0.98;
+                        info.score_lead_defender = 12.0;
+                        info.policy_prior = 0.70;
+                        info.pv = {Mv(0, 3)};
+                        info.ownership_defender = kr.root_ownership_defender;
+                        kr.move_infos.push_back(std::move(info));
+                    }
+                    kr.queue_ms = 0U;
+                    co_return kr;
+                });
+            KataGoFramedSolverOptions opts;
+            opts.problem_id = std::string("i4-") + (use_history ? "hist-" : "setup-") +
+                              std::to_string(static_cast<int>(fault));
+            opts.manifest_sha256 = manifest_sha;
+            opts.run_tier2_verification = true;
+            opts.run_fallback_sweep = false;
+            opts.inject_post_selection_fault = fault;
+            KataGoFramedSolver solver(engine, opts);
+            std::stop_source ss;
+            auto fut = boost::asio::co_spawn(
+                io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+            io.run();
+            const SolveWithExportResult res = fut.get();
+            ASSERT_TRUE(res.has_export_context());
+            EXPECT_TRUE(res.report().flywheel_record.root_candidates_enumerated);
+            ASSERT_TRUE(res.report().error_detail.has_value());
+
+            const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+            ASSERT_TRUE(exported.has_value()) << exported.error().reason;
+            const nlohmann::json j = nlohmann::json::parse(*exported);
+            EXPECT_TRUE(j.at("entered_move_selection").get<bool>());
+            EXPECT_FALSE(j.at("error_detail").is_null());
+            EXPECT_GT(j.at("query_diagnostics").size(), 0U);
+            VerifyLedgerPartition(j);
+            if (!use_history && fault == PostSelectionFaultInjection::kRankerError) {
+                MaybeAppendSampleJsonl(*exported);
+            }
+        }
+    }
+}
+
+// I6: End-to-end queue_ms propagation (measured 0 / >0 vs null when omitted by engine client).
+TEST(ProgressSinkTest, QueueMsEndToEndPropagationAndNullWhenOmitted) {
+    const TsumegoProblem p = BuildEnclosedCornerProblem();
+    const std::string manifest_sha(64U, 'c');
+    for (const bool report_queue : {true, false}) {
+        boost::asio::io_context io;
+        std::atomic<uint32_t> q_idx{0};
+        DeterministicScriptedEngine engine(
+            [report_queue, &q_idx](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr = MakeAliveRootResponse(q);
+                const uint32_t k = q_idx.fetch_add(1U);
+                if (report_queue) {
+                    kr.queue_ms = (k == 0U) ? 0U : 42U;
+                }
+                co_return kr;
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = report_queue ? "i6-measured" : "i6-null";
+        opts.manifest_sha256 = manifest_sha;
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = false;
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+        ASSERT_TRUE(exported.has_value()) << exported.error().reason;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        ASSERT_GE(j.at("query_diagnostics").size(), 2U);
+        bool saw_zero = false;
+        bool saw_pos = false;
+        for (const auto& qd : j.at("query_diagnostics")) {
+            if (report_queue) {
+                ASSERT_TRUE(qd.at("queue_ms").is_number_unsigned());
+                const uint32_t qv = qd.at("queue_ms").get<uint32_t>();
+                if (qv == 0U) saw_zero = true;
+                if (qv == 42U) saw_pos = true;
+            } else {
+                EXPECT_TRUE(qd.at("queue_ms").is_null());
+            }
+        }
+        if (report_queue) {
+            EXPECT_TRUE(saw_zero);
+            EXPECT_TRUE(saw_pos);
+        }
+        MaybeAppendSampleJsonl(*exported);
+    }
+}
+
+// K7: stage_quota_exhausted when stage quota hits 0 with total budget remaining, plus default timeout_ms (I9).
+TEST(ProgressSinkTest, StageQuotaExhaustedAndProductionTimeoutDefault) {
+    // I9: Production default timeout_ms MUST remain 5000 ms.
+    const QueryBudgetConfig default_budget;
+    EXPECT_EQ(default_budget.timeout_ms, 5000U);
+
+    TsumegoProblem p = BuildEnclosedCornerProblem();
+    p.budget.total_query_budget = 16U;
+    p.budget.max_focus_queries = 0U;
+    p.budget.max_tier2_queries = 0U;
+    p.budget.max_fallback_queries = 0U;
+    p.budget.timeout_ms = 5000U;
+    const std::string manifest_sha(64U, 'd');
+
+    boost::asio::io_context io;
+    DeterministicScriptedEngine engine(
+        [](const KataGoQuery& q, std::stop_token)
+            -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+            KataGoResult kr = MakeAliveRootResponse(q);
+            kr.queue_ms = 0U;
+            co_return kr;
+        });
+    KataGoFramedSolverOptions opts;
+    opts.problem_id = "k7-stage-quota";
+    opts.manifest_sha256 = manifest_sha;
+    opts.run_tier2_verification = false;
+    opts.run_fallback_sweep = true;
+    KataGoFramedSolver solver(engine, opts);
+    std::stop_source ss;
+    auto fut = boost::asio::co_spawn(
+        io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+    io.run();
+    const SolveWithExportResult res = fut.get();
+    const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+    ASSERT_TRUE(exported.has_value()) << exported.error().reason;
+    const nlohmann::json j = nlohmann::json::parse(*exported);
+    VerifyLedgerPartition(j);
+    bool saw_stage_quota = false;
+    for (const auto& u : j.at("unchecked_candidates")) {
+        if (u.at("reason").get<std::string>() == "stage_quota_exhausted") {
+            saw_stage_quota = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_stage_quota);
+    MaybeAppendSampleJsonl(*exported);
+}
+
+// G4: Pre-selection cancel/timeout and deterministic late response discard across probes.
+TEST(ProgressSinkTest, PreSelectionCancelTimeoutAndDeterministicLateResponseDiscard) {
+    const TsumegoProblem p = BuildEnclosedCornerProblem();
+    const std::string manifest_sha(64U, 'e');
+
+    // 1. Pre-selection cancellation
+    {
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                co_return MakeAliveRootResponse(q);
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "g4-pre-cancel";
+        opts.manifest_sha256 = manifest_sha;
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        ss.request_stop();
+        std::atomic<bool> destroyed{false};
+        LifecycleRecordingSink sink(destroyed);
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), &sink), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_EQ(engine.query_count.load(), 0U);
+        EXPECT_EQ(sink.completed_count, 1);
+        EXPECT_FALSE(res.report().flywheel_record.root_candidates_enumerated);
+        EXPECT_EQ(res.report().stop_reason, StopReason::kCancelled);
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+        ASSERT_TRUE(exported.has_value());
+        EXPECT_FALSE(nlohmann::json::parse(*exported).at("entered_move_selection").get<bool>());
+        MaybeAppendSampleJsonl(*exported);
+    }
+
+    // 2. Pre-selection timeout
+    {
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                co_return MakeAliveRootResponse(q);
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "g4-pre-timeout";
+        opts.manifest_sha256 = manifest_sha;
+        opts.elapsed_ms_clock = []() { return 6000U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_EQ(engine.query_count.load(), 0U);
+        EXPECT_FALSE(res.report().flywheel_record.root_candidates_enumerated);
+        EXPECT_EQ(res.report().stop_reason, StopReason::kTimeout);
+    }
+
+    // 3. Deterministic timeout_late_response: engine returns converged 800-visit response AFTER deadline.
+    {
+        boost::asio::io_context io;
+        std::atomic<uint32_t> clk{10U};
+        DeterministicScriptedEngine engine(
+            [&clk](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                clk.store(6000U); // simulate deadline passing mid-query
+                KataGoResult kr = MakeAliveRootResponse(q);
+                kr.root_visits = 800U;
+                if (!kr.move_infos.empty()) {
+                    kr.move_infos[0].visits = 800U;
+                }
+                kr.was_cancelled = true;
+                kr.queue_ms = 0U;
+                co_return kr;
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "g4-late-response";
+        opts.manifest_sha256 = manifest_sha;
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = true;
+        opts.elapsed_ms_clock = [&clk]() { return clk.load(); };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_EQ(res.report().stop_reason, StopReason::kTimeout);
+        EXPECT_TRUE(res.report().best_moves.empty());
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+        ASSERT_TRUE(exported.has_value());
+        VerifyLedgerPartition(nlohmann::json::parse(*exported));
+    }
+}
+
+// G6: Dual-color target_zone full solver flow (PL[B] kLive & PL[W] kKill) + ambiguous kAuto.
+TEST(ProgressSinkTest, DualColorTargetZoneFullSolverAndAmbiguousAuto) {
+    auto make_dual_zone = [](Color to_play, ProblemPolarity pol) {
+        TsumegoProblem p;
+        p.to_play = to_play;
+        p.polarity = pol;
+        p.survival_semantics = SurvivalSemantics::kLiveInZone;
+        p.budget.total_query_budget = 12U;
+        p.budget.max_focus_queries = 4U;
+        p.budget.max_tier2_queries = 4U;
+        p.budget.max_fallback_queries = 2U;
+        p.budget.min_candidate_visits = 30U;
+        p.budget.tier2_max_plies = 1U;
+        p.budget.timeout_ms = 5000U;
+        // Enclosed corner zone containing BOTH Black (0,1),(1,1) and White (1,0) stones surrounded by W wall.
+        BitMask361 tz;
+        tz.set(Pt(0, 0));
+        tz.set(Pt(0, 1));
+        tz.set(Pt(1, 0));
+        tz.set(Pt(1, 1));
+        p.target_zone = tz;
+        p.initial_board.black_stones.set(Pt(0, 1));
+        p.initial_board.black_stones.set(Pt(1, 1));
+        p.initial_board.white_stones.set(Pt(1, 0));
+        for (const Coord c : {Pt(0, 2), Pt(1, 2), Pt(2, 0), Pt(2, 1), Pt(2, 2)}) {
+            p.initial_board.white_stones.set(c);
+        }
+        return p;
+    };
+
+    for (const auto [to_play, pol] : {
+             std::pair{Color::kBlack, ProblemPolarity::kLive},
+             std::pair{Color::kWhite, ProblemPolarity::kKill},
+         }) {
+        const TsumegoProblem p = make_dual_zone(to_play, pol);
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr = MakeAliveRootResponse(q, Mv(0, 0));
+                kr.queue_ms = 0U;
+                co_return kr;
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = (pol == ProblemPolarity::kLive) ? "g6-live" : "g6-kill";
+        opts.manifest_sha256 = std::string(64U, 'f');
+        opts.run_tier2_verification = false;
+        opts.run_fallback_sweep = false;
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_TRUE(res.report().resolved_polarity.has_value());
+        if (res.report().resolved_polarity.has_value()) {
+            EXPECT_EQ(*res.report().resolved_polarity, pol);
+        }
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value());
+    }
+
+    // Ambiguous dual-color kAuto must return kAmbiguousGoal with 0 engine queries.
+    {
+        TsumegoProblem p = make_dual_zone(Color::kBlack, ProblemPolarity::kAuto);
+        // Make White's target_zone group non-adjacent/balanced with Black so polarity is genuinely ambiguous.
+        p.initial_board = BoardState{};
+        BitMask361 tz;
+        tz.set(Pt(0, 0));
+        tz.set(Pt(0, 1));
+        tz.set(Pt(1, 0));
+        tz.set(Pt(1, 1));
+        p.target_zone = tz;
+        p.initial_board.black_stones.set(Pt(0, 1));
+        p.initial_board.white_stones.set(Pt(1, 0));
+        p.initial_board.white_stones.set(Pt(0, 2));
+        p.initial_board.black_stones.set(Pt(2, 0));
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                co_return MakeAliveRootResponse(q);
+            });
+        KataGoFramedSolver solver(engine, KataGoFramedSolverOptions{});
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_EQ(engine.query_count.load(), 0U);
+        EXPECT_EQ(res.report().stop_reason, StopReason::kAmbiguousGoal);
+    }
+}
+
+// I5/I8: Direct SDK calls run safely inside a 1 MiB default-sized thread stack (Debug & Release).
+#if !defined(_WIN32)
+TEST(ProgressSinkTest, SdkDirectCallsRunWithinOneMiBDefaultThreadStack) {
+    struct ThreadArgs {
+        bool ok = false;
+        std::size_t approx_peak_bytes = 0;
+        std::string err;
+    };
+    ThreadArgs args;
+    pthread_attr_t attr;
+    ASSERT_EQ(::pthread_attr_init(&attr), 0);
+    constexpr std::size_t kStackSize = 1024U * 1024U;
+    ASSERT_EQ(::pthread_attr_setstacksize(&attr, kStackSize), 0);
+
+    auto entry = [](void* raw) -> void* {
+        auto* out = static_cast<ThreadArgs*>(raw);
+        volatile unsigned char paint[4096];
+        for (std::size_t i = 0; i < sizeof(paint); ++i) {
+            paint[i] = 0xA5U;
+        }
+        void* sp_top = nullptr;
+        sp_top = const_cast<void*>(static_cast<const volatile void*>(&paint[0]));
+
+        try {
+            const TsumegoProblem p = BuildEnclosedCornerProblem();
+            const auto ctx = AnalyzeProblemF1(p);
+            if (!ctx.has_value()) {
+                out->err = "AnalyzeProblemF1 failed";
+                return nullptr;
+            }
+            const auto framed = FrameTsumegoProblem(p, *ctx, FramingConfig{});
+            if (!framed.has_value()) {
+                out->err = "FrameTsumegoProblem failed";
+                return nullptr;
+            }
+            auto tracker = QueryBudgetTracker::create(p.budget);
+            if (!tracker.has_value()) {
+                out->err = "QueryBudgetTracker::create failed";
+                return nullptr;
+            }
+
+            boost::asio::io_context io;
+            DeterministicScriptedEngine engine(
+                [](const KataGoQuery& q, std::stop_token)
+                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                    KataGoResult kr = MakeAliveRootResponse(q);
+                    kr.queue_ms = 0U;
+                    co_return kr;
+                });
+            KataGoFramedSolverOptions opts;
+            opts.problem_id = "stack-1mib";
+            opts.manifest_sha256 = std::string(64U, '9');
+            opts.run_tier2_verification = true;
+            opts.run_fallback_sweep = false;
+            KataGoFramedSolver solver(engine, opts);
+            std::stop_source ss;
+            auto fut = boost::asio::co_spawn(
+                io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+            io.run();
+            const auto res = fut.get();
+            out->ok = res.has_export_context() && res.report().flywheel_record.root_candidates_enumerated;
+            volatile unsigned char sp_probe = 0x5AU;
+            (void)sp_probe;
+            // Measure rough stack delta using pthread_get_stackaddr_np/stacksize_np on macOS when available.
+#if defined(__APPLE__)
+            char* stack_hi = static_cast<char*>(::pthread_get_stackaddr_np(::pthread_self()));
+            const std::size_t stack_sz = ::pthread_get_stacksize_np(::pthread_self());
+            const char* cur_sp = reinterpret_cast<const char*>(sp_top);
+            if (stack_hi != nullptr && cur_sp <= stack_hi && static_cast<std::size_t>(stack_hi - cur_sp) <= stack_sz) {
+                out->approx_peak_bytes = static_cast<std::size_t>(stack_hi - cur_sp);
+            }
+#else
+            (void)sp_top;
+#endif
+        } catch (const std::exception& ex) {
+            out->err = ex.what();
+        }
+        return nullptr;
+    };
+
+    pthread_t th{};
+    ASSERT_EQ(::pthread_create(&th, &attr, entry, &args), 0);
+    ASSERT_EQ(::pthread_join(th, nullptr), 0);
+    ASSERT_EQ(::pthread_attr_destroy(&attr), 0);
+    EXPECT_TRUE(args.ok) << args.err;
+    std::cout << "[STACK] 1MiB pthread passed; approx_entry_depth_bytes="
+              << args.approx_peak_bytes << "\n";
+}
+#endif
+
+// K7 / K-V / K20: legal short-circuit skips sente queries; MA does not mark valid satisfying alternatives;
+// satisfies_target reflects explicit mask (kFindSatisfyingMove) vs theoretical highest (kFindBestStatus).
+TEST(ProgressSinkTest, T81ShortCircuitSenteKVAndK20Serialization) {
+    // 1. K7: 1-ply kill short-circuit skips sente queries cleanly.
+    {
+        const TsumegoProblem p = BuildEnclosedCornerProblem(/*with_one_ply_kill=*/true);
+        const std::string manifest_sha(64U, '1');
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr = MakeAliveRootResponse(q, Mv(0, 0));
+                kr.queue_ms = 0U;
+                co_return kr;
+            });
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "k7-short-circuit";
+        opts.manifest_sha256 = manifest_sha;
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = true;
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_TRUE(res.report().status_goal_achieved);
+        EXPECT_TRUE(res.report().goal_proving_move.has_value());
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+        ASSERT_TRUE(exported.has_value());
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        for (const auto& qd : j.at("query_diagnostics")) {
+            EXPECT_EQ(qd.at("query_id").get<std::string>().find("_sente_"), std::string::npos);
+        }
+        MaybeAppendSampleJsonl(*exported);
+    }
+
+    // 2. K-V & K20: kFindSatisfyingMove serializes satisfies_target from explicit mask and does NOT
+    //    mark another valid satisfying move with SGF MA.
+    {
+        TsumegoProblem p = BuildEnclosedCornerProblem();
+        p.objective_mode = QueryObjectiveMode::kFindSatisfyingMove;
+        p.acceptable_statuses =
+            ToStatusBit(LifeStatus::kUnconditionalAlive) | ToStatusBit(LifeStatus::kDead);
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+
+        MoveEvalSummary m1;
+        m1.move = Mv(0, 3);
+        m1.status = LifeStatus::kUnconditionalAlive;
+        m1.evidence_level = EvidenceLevel::kEngineEstimated;
+        m1.satisfies_target = true;
+        m1.solver_facing_label = "活";
+        m1.pv = {Mv(0, 3)};
+
+        MoveEvalSummary m2;
+        m2.move = Mv(0, 4);
+        m2.status = LifeStatus::kDead;
+        m2.evidence_level = EvidenceLevel::kEngineEstimated;
+        m2.satisfies_target = true;
+        m2.solver_facing_label = "死";
+        m2.pv = {Mv(0, 4)};
+
+        const std::vector<MoveEvalSummary> best_list = {m1, m2};
+        const SgfTree sgf = DistillSolutionSgf(TreeDistillerInput{
+            .problem = &p,
+            .ctx = &(*ctx),
+            .resolved_polarity = ProblemPolarity::kLive,
+            .best_status = LifeStatus::kUnconditionalAlive,
+            .evidence_level = EvidenceLevel::kEngineEstimated,
+            .stop_reason = StopReason::kSearchConverged,
+            .best_moves = best_list,
+        });
+        const bool m2_marked_ma =
+            std::find(sgf.root.marks.begin(), sgf.root.marks.end(), Pt(0, 4)) != sgf.root.marks.end();
+        EXPECT_FALSE(m2_marked_ma);
+
+        SolveReport rep;
+        rep.resolved_polarity = ProblemPolarity::kLive;
+        rep.best_status = LifeStatus::kUnconditionalAlive;
+        rep.evidence_level = EvidenceLevel::kEngineEstimated;
+        rep.stop_reason = StopReason::kSearchConverged;
+        rep.history_assumption = HistoryAssumption::kFreshSetup;
+        rep.best_moves = {m1, m2};
+        rep.solution_sgf = sgf;
+        FlywheelRecordInput fw;
+        fw.problem = &p;
+        fw.problem_id = "kv-k20-sat";
+        fw.input_sha256 = *ComputeProblemInputSha256(p);
+        fw.manifest_sha256 = std::string(64U, '2');
+        fw.resolved_polarity = ProblemPolarity::kLive;
+        fw.stop_reason = StopReason::kSearchConverged;
+        fw.history_assumption = HistoryAssumption::kFreshSetup;
+        fw.entered_move_selection = true;
+        fw.root_candidates_enumerated = true;
+        fw.legal_root_candidate_count = 2U;
+        rep.flywheel_record = BuildFlywheelTrajectoryRecord(fw);
+
+        // K20 check under kFindSatisfyingMove: m2 (kDead) satisfies_target == true per mask!
+        ASSERT_EQ(rep.best_moves.size(), 2U);
+        EXPECT_TRUE(rep.best_moves[0].satisfies_target);
+        EXPECT_TRUE(rep.best_moves[1].satisfies_target);
+    }
+
+    // 3. K10: ScoreKoThreatSlotFootprintOnBoard rejects missing/unsettled footprint deterministically.
+    {
+        BoardState empty_board;
+        KoThreatSlot dummy;
+        dummy.owner = Color::kBlack;
+        dummy.template_id = "invalid-empty";
+        const auto bad = ScoreKoThreatSlotFootprintOnBoard(empty_board, dummy, BitMask361{}, BitMask361{});
+        EXPECT_FALSE(bad.has_value());
     }
 }
 

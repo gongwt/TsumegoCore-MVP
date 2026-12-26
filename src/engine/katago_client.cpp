@@ -266,6 +266,9 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         bool settled = false;   // the outcome was delivered
         bool retired = false;   // removed from every table
         bool warmup = false;
+        std::optional<Clock::time_point> t_enqueued;
+        bool waited_in_queue = false;
+        std::optional<std::uint32_t> queue_ms;
         std::optional<Clock::time_point> t_stop;
         std::optional<Clock::time_point> t_terminate_written;
         std::optional<Clock::time_point> t_final_arrived;  // set with the stop confirmation sample
@@ -702,6 +705,15 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
     }
 
     // When no process can take requests any more and none will be restarted, the queue is failed for good.
+    // The client is closing or broken: record measured wait if still queued.
+    static std::uint32_t ElapsedQueueMs(const Clock::time_point start, const Clock::time_point end) noexcept {
+        if (end <= start) {
+            return 0U;
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+        return (ms <= 0) ? 0U : static_cast<std::uint32_t>(ms);
+    }
+
     void FailIfBroken(const std::string& reason) {
         if (broken_) {
             return;
@@ -713,9 +725,13 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             return;
         }
         broken_ = true;
+        const Clock::time_point now = Clock::now();
         while (!queue_.empty()) {
             const RequestPtr request = queue_.front();
             queue_.pop_front();
+            if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+                request->queue_ms = ElapsedQueueMs(*request->t_enqueued, now);
+            }
             Complete(request, MakeError(EngineErrorCode::kProtocolError, "the engine cannot start: " + reason));
         }
     }
@@ -1016,12 +1032,18 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             return;
         }
         submitted_.emplace(request->sequence, request);
+        request->t_enqueued = Clock::now();
+        request->waited_in_queue = false;
+        request->queue_ms.reset();
         queue_.push_back(request);
         Stat([size = queue_.size()](KataGoClientStats& stats) { stats.queue_peak = std::max(stats.queue_peak, size); });
         RefreshLoads();
         ArmDeadline(request, options_.queue_timeout);
         request->stop_callback.emplace(stop, StopSink{this, request->sequence});
         Dispatch();
+        if (request->state == RequestState::kQueued && !request->settled) {
+            request->waited_in_queue = true;
+        }
     }
 
     // Hands a request to one process. The wire id is minted here, so it carries the process generation and
@@ -1038,6 +1060,11 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             Complete(request, MakeError(EngineErrorCode::kProtocolError,
                                         "the engine would reject the query: " + line.error().message));
             return false;
+        }
+        if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+            request->queue_ms = request->waited_in_queue
+                                    ? ElapsedQueueMs(*request->t_enqueued, Clock::now())
+                                    : 0U;
         }
         request->state = RequestState::kRunning;
         request->occupies_slot = true;
@@ -1147,6 +1174,9 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         }
         request->t_stop = requested;
         if (request->state == RequestState::kQueued) {
+            if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+                request->queue_ms = ElapsedQueueMs(*request->t_enqueued, requested);
+            }
             std::erase(queue_, request);  // never sent, so nothing to drain
             Complete(request, CancelledBeforeDispatch());
             Dispatch();
@@ -1214,6 +1244,9 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
             return;
         }
         if (request->state == RequestState::kQueued) {
+            if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+                request->queue_ms = ElapsedQueueMs(*request->t_enqueued, Clock::now());
+            }
             Stat([](KataGoClientStats& stats) { ++stats.queue_timeouts; });
             std::erase(queue_, request);
             Complete(request, MakeError(EngineErrorCode::kQueueBackpressureTimeout,
@@ -1255,6 +1288,11 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         request->settled = true;
         if (!outcome.has_value()) {
             outcome.error().query_id = request->caller_id;  // the caller knows its own ids, not the ones on the wire
+            if (request->queue_ms.has_value() && !outcome.error().queue_ms.has_value()) {
+                outcome.error().queue_ms = request->queue_ms;
+            }
+        } else if (request->queue_ms.has_value() && !outcome->queue_ms.has_value()) {
+            outcome->queue_ms = request->queue_ms;
         }
         request->stop_callback.reset();
         // The outcome is stored and published first. The caller reads it once its wait has ended, and a post
@@ -1440,9 +1478,13 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         closing_ = true;
         CancelTimer(*idle_timer_);
         const EngineError error = MakeError(EngineErrorCode::kProtocolError, "the engine client is closed");
+        const Clock::time_point close_now = Clock::now();
         while (!queue_.empty()) {
             const RequestPtr request = queue_.front();
             queue_.pop_front();
+            if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+                request->queue_ms = ElapsedQueueMs(*request->t_enqueued, close_now);
+            }
             Complete(request, error);
         }
         std::vector<RequestPtr> held;
@@ -1493,9 +1535,13 @@ struct KataGoClient::Core : std::enable_shared_from_this<Core> {
         }
         const EngineError error = MakeError(EngineErrorCode::kProcessCrashed, message);
         Verdict(error);
+        const Clock::time_point close_now = Clock::now();
         while (!queue_.empty()) {
             const RequestPtr request = queue_.front();
             queue_.pop_front();
+            if (request->t_enqueued.has_value() && !request->queue_ms.has_value()) {
+                request->queue_ms = ElapsedQueueMs(*request->t_enqueued, close_now);
+            }
             Complete(request, error);
         }
         std::vector<RequestPtr> held;

@@ -100,6 +100,7 @@ void BoardHistory::record_layout_if_new(const BoardState& state) {
     }
     const StoneLayoutSnapshot snap = MakeSnapshot(state);
     unique_layouts_.push_back(snap);
+    unique_layout_hashes_.push_back(snap.position_hash);
     uint64_t contrib = Mix64(snap.position_hash ^ 0x9E3779B97F4A7C15ULL);
     if (contrib == 0ULL) {
         contrib = 0x9E3779B97F4A7C15ULL;
@@ -107,14 +108,44 @@ void BoardHistory::record_layout_if_new(const BoardState& state) {
     psk_set_hash_ ^= contrib;
 }
 
-void BoardHistory::recompute_superko_bans() {
+void BoardHistory::ensure_superko_bans() const noexcept {
+    if (!superko_bans_dirty_) {
+        return;
+    }
+    recompute_superko_bans();
+    superko_bans_dirty_ = false;
+}
+
+void BoardHistory::recompute_superko_bans() const noexcept {
     superko_banned_mask_ = BitMask361{};
+    const Color mover = machine_.to_play();
+    const BitMask361 opp_stones =
+        (mover == Color::kBlack)
+            ? SanitizeMask(machine_.state().white_stones)
+            : SanitizeMask(machine_.state().black_stones);
+    const uint64_t cur_hash = machine_.position_hash();
     const BitMask361 candidates = EmptyPoints(machine_.state()) & ever_occupied_or_played_;
     ForEachPoint(candidates, [&](uint16_t idx) {
         const Coord coord = MoveOrPass{idx}.to_coord();
         if (machine_.state().simple_ko_point.has_value() &&
             *machine_.state().simple_ko_point == coord) {
             return;
+        }
+        // Exact zero-false-negative pruning: if no opponent stone is orthogonally adjacent,
+        // a legal move at idx cannot capture anything, so its resulting hash is strictly
+        // cur_hash ^ ZobristStoneKey(mover, idx). Suicide is not PSK.
+        if ((OrthogonalNeighbors(idx) & opp_stones).empty()) {
+            const uint64_t next_hash = cur_hash ^ ZobristStoneKey(mover, idx);
+            bool hash_seen = false;
+            for (const uint64_t h : unique_layout_hashes_) {
+                if (h == next_hash) {
+                    hash_seen = true;
+                    break;
+                }
+            }
+            if (!hash_seen) {
+                return;
+            }
         }
         BoardStateMachine probe = machine_;
         auto transition = probe.play(MoveOrPass{idx});
@@ -212,6 +243,7 @@ Expected<BoardHistory, HistoryError> BoardHistory::from_game_replay(
 }
 
 uint64_t BoardHistory::tt_hash(uint64_t search_context_hash) const noexcept {
+    ensure_superko_bans();
     uint64_t h = machine_.position_hash();
     h ^= ZobristSideToMoveKey(machine_.to_play());
     h ^= ZobristSimpleKoKey(machine_.state().simple_ko_point);
@@ -256,13 +288,22 @@ bool BoardHistory::is_legal(MoveOrPass move) const noexcept {
     if (move.is_pass()) {
         return true;
     }
-    if (superko_banned_mask_.test(move.index)) {
+    if (!machine_.is_legal(move)) {
         return false;
     }
-    return machine_.is_legal(move);
+    if (!ever_occupied_or_played_.test(move.index)) {
+        return true;
+    }
+    if (!superko_bans_dirty_) {
+        return !superko_banned_mask_.test(move.index);
+    }
+    BoardStateMachine probe = machine_;
+    auto transition = probe.play(move);
+    return transition.has_value() && !has_visited_synced_layout(transition->next_state);
 }
 
 std::vector<MoveOrPass> BoardHistory::legal_moves() const {
+    ensure_superko_bans();
     std::vector<MoveOrPass> moves = machine_.legal_moves();
     std::erase_if(moves, [&](MoveOrPass m) {
         return !m.is_pass() && superko_banned_mask_.test(m.index);
@@ -279,7 +320,7 @@ Expected<MoveTransition, HistoryError> BoardHistory::play(MoveOrPass move) {
             "move",
             "MoveOrPass index is out of valid range [0, 361]."));
     }
-    if (!move.is_pass() && superko_banned_mask_.test(move.index)) {
+    if (!superko_bans_dirty_ && !move.is_pass() && superko_banned_mask_.test(move.index)) {
         const Coord c = move.to_coord();
         return tl::unexpected(MakeHistoryError(
             HistoryErrorCode::kSuperkoForbidden,
@@ -291,7 +332,8 @@ Expected<MoveTransition, HistoryError> BoardHistory::play(MoveOrPass move) {
     }
 
     const Color played_color = machine_.to_play();
-    auto transition = machine_.play(move);
+    BoardStateMachine next_machine = machine_;
+    auto transition = next_machine.play(move);
     if (!transition) {
         return tl::unexpected(FromBoardError(
             transition.error(),
@@ -299,13 +341,24 @@ Expected<MoveTransition, HistoryError> BoardHistory::play(MoveOrPass move) {
             HistoryAssumption::kFreshSetup,
             "move"));
     }
+    if (!move.is_pass() && has_visited_synced_layout(transition->next_state)) {
+        const Coord c = move.to_coord();
+        return tl::unexpected(MakeHistoryError(
+            HistoryErrorCode::kSuperkoForbidden,
+            StopReason::kInvalidHistory,
+            HistoryAssumption::kFreshSetup,
+            "move",
+            "Positional superko forbids move at (" + std::to_string(c.row) + "," +
+                std::to_string(c.col) + ")."));
+    }
 
+    machine_ = std::move(next_machine);
     if (!move.is_pass()) {
         ever_occupied_or_played_.set(move.index);
     }
     move_history_.push_back(ColoredMove{.color = played_color, .move = move});
     record_layout_if_new(machine_.state());
-    recompute_superko_bans();
+    superko_bans_dirty_ = true;
     return std::move(*transition);
 }
 

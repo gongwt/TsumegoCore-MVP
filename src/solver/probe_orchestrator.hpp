@@ -30,6 +30,21 @@ enum class CandidateGateStatus : uint8_t {
     kUnresolvedEngineError        = 4,
 };
 
+enum class WitnessMaskSource : uint8_t {
+    kOriginalTargetStones        = 0,
+    kLiveInZoneSingleStepWitness = 1,
+    kLiveInZoneNodeWitness       = 2,
+    kLiveInZoneUnionPvWitness    = 3,
+    kTargetZoneDeathFallback     = 4,
+    kEmpty                       = 5,
+};
+
+struct TargetOwnershipEvaluation {
+    std::optional<double> mean;
+    BitMask361 mask;
+    WitnessMaskSource source = WitnessMaskSource::kEmpty;
+};
+
 struct ProbeSampleEvidence {
     ProbeVariant probe = ProbeVariant::kStrict;
     bool from_single_step_refill = false;
@@ -40,6 +55,7 @@ struct ProbeSampleEvidence {
     double policy_prior = 0.0;
     std::optional<std::array<float, kBoardIntersections>> ownership_defender;
     std::optional<double> target_ownership_mean;
+    WitnessMaskSource witness_mask_source = WitnessMaskSource::kEmpty;
     std::vector<MoveOrPass> pv;
     uint64_t reservation_id = 0;
     std::string query_id;
@@ -121,6 +137,23 @@ struct ProbeOrchestrationResult {
     const ResolvedProblemContext& ctx,
     MoveOrPass candidate_move,
     const std::array<float, kBoardIntersections>& ownership_defender);
+
+/// Evaluates `ownership_defender` together with the exact witness mask and its provenance source.
+[[nodiscard]] TargetOwnershipEvaluation EvaluateTargetOwnership(
+    const ResolvedProblemContext& ctx,
+    MoveOrPass candidate_move,
+    const std::array<float, kBoardIntersections>& ownership_defender);
+
+/// Evaluates whether `(strict_ev, lenient_ev)` exhibits a strict one-way ko flip
+/// (`strict <= theta_ko_dead && lenient >= theta_ko_alive`) on a single shared comparable mask W.
+[[nodiscard]] bool CheckSharedMaskKoFlip(
+    const ResolvedProblemContext& ctx,
+    MoveOrPass candidate_move,
+    const ProbeSampleEvidence& strict_ev,
+    const ProbeSampleEvidence& lenient_ev,
+    const SolverConfig& solver_config,
+    const BitMask361& roi_mask,
+    const BitMask361& artificial_mask);
 
 /// Executes concurrent `strict` + `lenient` root probes, conditional `equal` ko probe, unframed 1-ply
 /// F1 independent verification (`kRuleProven` exempt from visits gate), and per-`(candidate x probe)`

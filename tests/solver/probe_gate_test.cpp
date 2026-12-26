@@ -1497,4 +1497,185 @@ TEST(ProbeGateTest, CancelledFinalPacketWithPositiveVisitsMarksUnresolvedWhileEm
     }
 }
 
+TEST(ProbeGateTest, T81RefillEngineErrorsEqualRefillAndDisabledProbeCoverage) {
+    auto make_problem = []() {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p.target_coord = SgfCoord("ba");
+        p.initial_board = BoardFromSgfSetup("(;GM[1]FF[4]SZ[19]AB[ba][ab][bb]AW[ca][cb][ac][bc][cc])");
+        p.budget.total_query_budget = 12U;
+        p.budget.max_focus_queries = 6U;
+        p.budget.max_tier2_queries = 2U;
+        p.budget.max_fallback_queries = 2U;
+        p.budget.min_candidate_visits = 64U;
+        p.budget.timeout_ms = 5000U;
+        return p;
+    };
+
+    const MoveOrPass cand_da = SgfMove("da");
+
+    // 1. Refill EngineError (kRulesOverridden and kProcessCrashed) aborts cleanly and stays unresolved.
+    for (const EngineErrorCode err_code : {EngineErrorCode::kRulesOverridden, EngineErrorCode::kProcessCrashed}) {
+        TsumegoProblem prob = make_problem();
+        const auto ctx = AnalyzeProblemF1(prob);
+        ASSERT_TRUE(ctx.has_value());
+        const auto framed = FrameTsumegoProblem(prob, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed.has_value());
+        auto tracker = *QueryBudgetTracker::create(prob.budget);
+        ASSERT_TRUE(tracker.enumerate_root_candidates(
+            ctx->history.history, framed->roi.roi_mask, ExtractArtificialProbeMoves(*framed)).has_value());
+        ASSERT_TRUE(tracker.bind_framing(*framed).has_value());
+
+        boost::asio::io_context io;
+        MockKataGoClient client([&](const KataGoQuery& q, std::stop_token)
+                                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+            if (!q.moves.empty()) {
+                co_return tl::unexpected(EngineError{
+                    .code = err_code,
+                    .message = "refill failure",
+                    .query_id = q.query_id,
+                    .actual_rules = (err_code == EngineErrorCode::kRulesOverridden)
+                                        ? std::optional<std::string>("japanese")
+                                        : std::nullopt,
+                });
+            }
+            KataGoResult r;
+            r.root_visits = 200U;
+            r.root_ownership_defender = UniformOwnership(0.85f);
+            MoveEvalInfo mi;
+            mi.move = cand_da;
+            mi.visits = 10U; // below min_candidate_visits=64 -> triggers single-step refill
+            mi.ownership_defender = UniformOwnership(0.85f);
+            mi.pv = {cand_da};
+            r.move_infos.push_back(mi);
+            co_return r;
+        });
+
+        ProbeOrchestrationOptions opts;
+        opts.include_focus_candidates = false;
+        opts.explicit_candidates = {cand_da};
+        std::stop_source ss;
+        const auto res = RunCoro(
+            io, RunTier1ProbeOrchestration(prob, *ctx, *framed, tracker, client, opts, ss.get_token()));
+        ASSERT_TRUE(res.has_value());
+        EXPECT_TRUE(res->engine_path_aborted);
+        EXPECT_EQ(res->rules_overridden, err_code == EngineErrorCode::kRulesOverridden);
+        EXPECT_EQ(res->stop_reason, StopReason::kEngineError);
+        EXPECT_TRUE(res->gate_passed_candidates.empty());
+        EXPECT_TRUE(tracker.verify_invariants().has_value());
+    }
+
+    // 2. Equal single-step refill: sufficient pass AND low-visit/zero-budget fail.
+    for (const bool sufficient_equal : {true, false}) {
+        TsumegoProblem prob = make_problem();
+        if (!sufficient_equal) {
+            prob.budget.max_focus_queries = 0U; // blocks equal refill
+        }
+        const auto ctx = AnalyzeProblemF1(prob);
+        ASSERT_TRUE(ctx.has_value());
+        const auto framed = FrameTsumegoProblem(prob, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed.has_value());
+        auto tracker = *QueryBudgetTracker::create(prob.budget);
+        ASSERT_TRUE(tracker.enumerate_root_candidates(
+            ctx->history.history, framed->roi.roi_mask, ExtractArtificialProbeMoves(*framed)).has_value());
+        ASSERT_TRUE(tracker.bind_framing(*framed).has_value());
+
+        boost::asio::io_context io;
+        MockKataGoClient client([&](const KataGoQuery& q, std::stop_token)
+                                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+            const bool is_strict = q.query_id.find("_strict_") != std::string::npos;
+            const bool is_lenient = q.query_id.find("_lenient_") != std::string::npos;
+            const float own_val = is_strict ? -0.90f : (is_lenient ? 0.90f : 0.15f);
+            KataGoResult r;
+            r.root_visits = q.moves.empty() ? 200U : (sufficient_equal ? 120U : 16U);
+            r.root_ownership_defender = UniformOwnership(own_val);
+            if (q.moves.empty()) {
+                MoveEvalInfo mi;
+                mi.move = cand_da;
+                mi.visits = (is_strict || is_lenient) ? 100U : 16U; // equal root low -> needs refill
+                mi.ownership_defender = UniformOwnership(own_val);
+                mi.pv = {cand_da};
+                r.move_infos.push_back(mi);
+            }
+            co_return r;
+        });
+
+        ProbeOrchestrationOptions opts;
+        opts.include_focus_candidates = false;
+        opts.explicit_candidates = {cand_da};
+        std::stop_source ss;
+        const auto res = RunCoro(
+            io, RunTier1ProbeOrchestration(prob, *ctx, *framed, tracker, client, opts, ss.get_token()));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->candidates.size(), 1U);
+        EXPECT_TRUE(res->candidates[0].ko_flip_observed);
+        if (sufficient_equal) {
+            ASSERT_TRUE(res->candidates[0].equal_evidence.has_value());
+            EXPECT_GE(res->candidates[0].equal_evidence->visits, 64U);
+        } else {
+            EXPECT_EQ(res->gate_passed_candidates.size(), 0U);
+        }
+        EXPECT_TRUE(tracker.verify_invariants().has_value());
+    }
+
+    // 3. Komi-clamped disabled probe skips wasted refill while still allowing kRuleProven.
+    {
+        TsumegoProblem prob = make_problem();
+        // 1-ply kill position so cand is rule-proven
+        prob.to_play = Color::kWhite;
+        prob.polarity = ProblemPolarity::kKill;
+        prob.target_coord = SgfCoord("ba");
+        prob.initial_board = BoardFromSgfSetup(
+            "(;GM[1]FF[4]SZ[19]AB[ba]AW[ca][bb][da][cb][ac][bc][cc])");
+        const auto ctx = AnalyzeProblemF1(prob);
+        ASSERT_TRUE(ctx.has_value());
+        auto framed = FrameTsumegoProblem(prob, *ctx, FramingConfig{});
+        ASSERT_TRUE(framed.has_value());
+        // Disable strict probe qualitative flag (simulate komi clamp).
+        for (FramedProbe& fp : framed->probes) {
+            if (fp.variant == ProbeVariant::kStrict) {
+                fp.komi.probe_qualitative_enabled = false;
+            }
+        }
+        auto tracker = *QueryBudgetTracker::create(prob.budget);
+        ASSERT_TRUE(tracker.enumerate_root_candidates(
+            ctx->history.history, framed->roi.roi_mask, ExtractArtificialProbeMoves(*framed)).has_value());
+        ASSERT_TRUE(tracker.bind_framing(*framed).has_value());
+
+        boost::asio::io_context io;
+        uint32_t refill_queries = 0;
+        MockKataGoClient client([&](const KataGoQuery& q, std::stop_token)
+                                    -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+            if (!q.moves.empty()) {
+                ++refill_queries;
+            }
+            KataGoResult r;
+            r.root_visits = 200U;
+            r.root_ownership_defender = UniformOwnership(-0.90f);
+            MoveEvalInfo mi;
+            mi.move = SgfMove("aa");
+            mi.visits = 5U;
+            mi.ownership_defender = UniformOwnership(-0.90f);
+            mi.pv = {mi.move};
+            r.move_infos.push_back(mi);
+            co_return r;
+        });
+
+        ProbeOrchestrationOptions opts;
+        opts.include_focus_candidates = false;
+        opts.explicit_candidates = {SgfMove("aa")};
+        std::stop_source ss;
+        const auto res = RunCoro(
+            io, RunTier1ProbeOrchestration(prob, *ctx, *framed, tracker, client, opts, ss.get_token()));
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(refill_queries, 0U);
+        ASSERT_EQ(res->candidates.size(), 1U);
+        ASSERT_TRUE(res->candidates[0].rule_proof.has_value());
+        EXPECT_TRUE(res->candidates[0].rule_proof->proven);
+        EXPECT_TRUE(tracker.verify_invariants().has_value());
+    }
+}
+
 } // namespace
