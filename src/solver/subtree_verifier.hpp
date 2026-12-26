@@ -131,8 +131,15 @@ struct Tier2TTEntry {
     std::optional<double> strict_ownership_mean;
     std::optional<double> lenient_ownership_mean;
     std::optional<double> equal_ownership_mean;
+    bool strict_from_caller_input = false;
+    bool lenient_from_caller_input = false;
     bool equal_from_caller_input = false;
-    bool base_from_caller_input = false;
+    WitnessMaskSource strict_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource lenient_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource equal_witness_source = WitnessMaskSource::kEmpty;
+    BitMask361 strict_witness_mask;
+    BitMask361 lenient_witness_mask;
+    BitMask361 equal_witness_mask;
 };
 
 struct Tier2TTLookupConstraint {
@@ -141,7 +148,16 @@ struct Tier2TTLookupConstraint {
     std::optional<double> supplied_equal_mean;
     std::optional<MoveOrPass> supplied_equal_pv_reply;
     bool supplied_observes_ko_flip = false;
-    bool supplied_base_from_caller = false;
+    bool supplied_strict_sufficient = false;
+    bool supplied_lenient_sufficient = false;
+    bool supplied_equal_sufficient = false;
+    WitnessMaskSource supplied_strict_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource supplied_lenient_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource supplied_equal_witness_source = WitnessMaskSource::kEmpty;
+    BitMask361 supplied_strict_witness_mask;
+    BitMask361 supplied_lenient_witness_mask;
+    BitMask361 supplied_equal_witness_mask;
+    bool caller_pv_blocks_tt_hit = false;
     bool allow_upper_bound = false;
 };
 

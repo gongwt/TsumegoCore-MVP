@@ -359,6 +359,42 @@ SubtreeNodeOwnershipEval EvaluateSubtreeNodeOwnership(
     return out;
 }
 
+struct EffectiveWitnessDomain {
+    WitnessMaskSource source = WitnessMaskSource::kEmpty;
+    BitMask361 mask;
+};
+
+EffectiveWitnessDomain ResolveEffectiveWitnessDomain(
+    const SurvivalTracker& node_tracker,
+    const ProbeSampleEvidence& ev) noexcept {
+    EffectiveWitnessDomain dom;
+    SubtreeNodeOwnershipEval node_eval;
+    if (ev.ownership_defender.has_value()) {
+        node_eval = EvaluateSubtreeNodeOwnership(node_tracker, *ev.ownership_defender);
+    } else if (node_tracker.target().survival_semantics == SurvivalSemantics::kKeepOriginalChain) {
+        node_eval.mask = SanitizeMask(node_tracker.target().original_target_stones);
+        node_eval.source = node_eval.mask.empty() ? WitnessMaskSource::kEmpty
+                                                  : WitnessMaskSource::kOriginalTargetStones;
+    } else {
+        const SurvivalSnapshot snap = node_tracker.snapshot();
+        node_eval.mask = SanitizeMask(snap.attributed_zone_witness_stones);
+        if (!node_eval.mask.empty()) {
+            node_eval.source = WitnessMaskSource::kLiveInZoneNodeWitness;
+        } else {
+            node_eval.mask = SanitizeMask(node_tracker.target().target_zone);
+            node_eval.source = node_eval.mask.empty() ? WitnessMaskSource::kEmpty
+                                                      : WitnessMaskSource::kTargetZoneDeathFallback;
+        }
+    }
+    dom.source = (ev.witness_mask_source != WitnessMaskSource::kEmpty)
+                     ? ev.witness_mask_source
+                     : node_eval.source;
+    dom.mask = (dom.source == WitnessMaskSource::kTargetZoneDeathFallback)
+                   ? SanitizeMask(node_tracker.target().target_zone)
+                   : node_eval.mask;
+    return dom;
+}
+
 enum class PvReplyInspectionKind : uint8_t {
     kNone                 = 0,
     kLegalInRoi           = 1,
@@ -399,18 +435,6 @@ PvReplyInspection InspectNextPvReply(
         return {PvReplyInspectionKind::kIllegalOrPsk, mv};
     }
     return {PvReplyInspectionKind::kLegalInRoi, mv};
-}
-
-std::optional<MoveOrPass> ExtractNextLegalPvReply(
-    const SurvivalTracker& node_tracker,
-    MoveOrPass root_cand,
-    uint32_t reached_plies,
-    const BitMask361& clean_roi,
-    const BitMask361& artificial_mask,
-    const std::optional<ProbeSampleEvidence>& ev) noexcept {
-    const PvReplyInspection insp =
-        InspectNextPvReply(node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, ev);
-    return (insp.kind == PvReplyInspectionKind::kLegalInRoi) ? insp.move : std::nullopt;
 }
 
 bool DoesUpperBoundExcludeGoal(
@@ -628,6 +652,22 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
         return std::nullopt;
     }
     if (!entry.is_direct_rule_proof) {
+        if (constraint.caller_pv_blocks_tt_hit) {
+            ++misses_;
+            return std::nullopt;
+        }
+        // R1-2: Strict per-probe caller provenance equality prevents borrowing a settled
+        // cached conclusion when either side dropped below sufficiency or switched source.
+        if (entry.strict_from_caller_input != constraint.supplied_strict_sufficient ||
+            entry.lenient_from_caller_input != constraint.supplied_lenient_sufficient) {
+            ++misses_;
+            return std::nullopt;
+        }
+        if (entry.ko_flip_observed &&
+            entry.equal_from_caller_input != constraint.supplied_equal_sufficient) {
+            ++misses_;
+            return std::nullopt;
+        }
         for (const MoveOrPass req : required_replies) {
             if (!req.is_valid()) {
                 continue;
@@ -656,21 +696,29 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
             ++misses_;
             return std::nullopt;
         }
+        if (constraint.supplied_strict_sufficient &&
+            (entry.strict_witness_source != constraint.supplied_strict_witness_source ||
+             entry.strict_witness_mask != constraint.supplied_strict_witness_mask)) {
+            ++misses_;
+            return std::nullopt;
+        }
+        if (constraint.supplied_lenient_sufficient &&
+            (entry.lenient_witness_source != constraint.supplied_lenient_witness_source ||
+             entry.lenient_witness_mask != constraint.supplied_lenient_witness_mask)) {
+            ++misses_;
+            return std::nullopt;
+        }
+        if (constraint.supplied_equal_sufficient &&
+            (entry.equal_witness_source != constraint.supplied_equal_witness_source ||
+             entry.equal_witness_mask != constraint.supplied_equal_witness_mask)) {
+            ++misses_;
+            return std::nullopt;
+        }
         if (constraint.supplied_observes_ko_flip) {
             if (!entry.ko_flip_observed || !entry.equal_ownership_mean.has_value()) {
                 ++misses_;
                 return std::nullopt;
             }
-        }
-        if (entry.ko_flip_observed &&
-            !constraint.supplied_equal_mean.has_value() &&
-            entry.equal_from_caller_input) {
-            ++misses_;
-            return std::nullopt;
-        }
-        if (entry.base_from_caller_input && !constraint.supplied_base_from_caller) {
-            ++misses_;
-            return std::nullopt;
         }
         if ((entry.ko_flip_observed || constraint.supplied_observes_ko_flip) &&
             constraint.supplied_equal_pv_reply.has_value() &&
@@ -1516,8 +1564,26 @@ RunTier2SubtreeVerification(
             ev.target_ownership_mean = node_eval.mean;
             ev.witness_mask_source = node_eval.source;
         }
-        if (!kr.move_infos.empty() && !kr.move_infos.front().pv.empty()) {
-            ev.pv = kr.move_infos.front().pv;
+        if (!kr.move_infos.empty()) {
+            const MoveEvalInfo* best_reply = nullptr;
+            for (const MoveEvalInfo& info : kr.move_infos) {
+                if (best_reply == nullptr || info.visits > best_reply->visits ||
+                    (info.visits == best_reply->visits &&
+                     (info.policy_prior > best_reply->policy_prior ||
+                      (info.policy_prior == best_reply->policy_prior &&
+                       info.move.index < best_reply->move.index)))) {
+                    best_reply = &info;
+                }
+            }
+            if (best_reply != nullptr) {
+                std::vector<MoveOrPass> tail = best_reply->pv;
+                if (tail.empty() || tail.front() != best_reply->move) {
+                    if (best_reply->move.is_valid()) {
+                        tail.insert(tail.begin(), best_reply->move);
+                    }
+                }
+                ev.pv = std::move(tail);
+            }
         }
         ev.reservation_id = res->id;
         ev.query_id = query->query_id;
@@ -1693,14 +1759,29 @@ RunTier2SubtreeVerification(
             IsSampleSufficient(*pre_equal, min_visits, framed.probe(ProbeVariant::kEqual));
 
         Tier2TTLookupConstraint tt_constraint;
+        tt_constraint.supplied_strict_sufficient = pre_strict_sufficient;
+        tt_constraint.supplied_lenient_sufficient = pre_lenient_sufficient;
+        tt_constraint.supplied_equal_sufficient = pre_equal_sufficient;
         if (pre_strict_sufficient) {
             tt_constraint.supplied_strict_mean = *pre_strict->target_ownership_mean;
+            const EffectiveWitnessDomain s_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_strict);
+            tt_constraint.supplied_strict_witness_source = s_dom.source;
+            tt_constraint.supplied_strict_witness_mask = s_dom.mask;
         }
         if (pre_lenient_sufficient) {
             tt_constraint.supplied_lenient_mean = *pre_lenient->target_ownership_mean;
+            const EffectiveWitnessDomain l_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_lenient);
+            tt_constraint.supplied_lenient_witness_source = l_dom.source;
+            tt_constraint.supplied_lenient_witness_mask = l_dom.mask;
         }
         if (pre_equal_sufficient) {
             tt_constraint.supplied_equal_mean = *pre_equal->target_ownership_mean;
+            const EffectiveWitnessDomain e_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_equal);
+            tt_constraint.supplied_equal_witness_source = e_dom.source;
+            tt_constraint.supplied_equal_witness_mask = e_dom.mask;
         }
         if (pre_strict_sufficient && pre_lenient_sufficient &&
             CheckSharedMaskKoFlip(
@@ -1713,26 +1794,38 @@ RunTier2SubtreeVerification(
                 artificial_mask)) {
             tt_constraint.supplied_observes_ko_flip = true;
         }
-        tt_constraint.supplied_base_from_caller =
-            (pre_strict_sufficient || pre_lenient_sufficient);
         tt_constraint.allow_upper_bound = false;
-        tt_constraint.supplied_equal_pv_reply = ExtractNextLegalPvReply(
-            node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, pre_equal);
 
         std::vector<MoveOrPass> required_replies;
-        auto push_required_pv = [&](const std::optional<ProbeSampleEvidence>& ev) {
-            const std::optional<MoveOrPass> req_mv = ExtractNextLegalPvReply(
+        auto inspect_and_register_caller_pv = [&](const std::optional<ProbeSampleEvidence>& ev,
+                                                  bool is_equal_probe) {
+            const PvReplyInspection insp = InspectNextPvReply(
                 node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, ev);
-            if (req_mv.has_value() &&
-                std::find(required_replies.begin(), required_replies.end(), *req_mv) ==
+            if (insp.kind == PvReplyInspectionKind::kLegalInRoi && insp.move.has_value()) {
+                if (is_equal_probe) {
+                    tt_constraint.supplied_equal_pv_reply = insp.move;
+                }
+                if (std::find(required_replies.begin(), required_replies.end(), *insp.move) ==
                     required_replies.end()) {
-                required_replies.push_back(*req_mv);
+                    required_replies.push_back(*insp.move);
+                }
+            } else if (insp.kind == PvReplyInspectionKind::kIllegalOrPsk) {
+                tt_constraint.caller_pv_blocks_tt_hit = true;
+            } else if (insp.kind == PvReplyInspectionKind::kExternalOrArtificial) {
+                if (!(tt_constraint.supplied_observes_ko_flip &&
+                      node_tracker.board().simple_ko_point.has_value())) {
+                    tt_constraint.caller_pv_blocks_tt_hit = true;
+                }
             }
         };
-        push_required_pv(pre_strict);
-        push_required_pv(pre_lenient);
-        if (tt_constraint.supplied_observes_ko_flip) {
-            push_required_pv(pre_equal);
+        if (pre_strict_sufficient) {
+            inspect_and_register_caller_pv(pre_strict, false);
+        }
+        if (pre_lenient_sufficient) {
+            inspect_and_register_caller_pv(pre_lenient, false);
+        }
+        if (tt_constraint.supplied_observes_ko_flip && pre_equal_sufficient) {
+            inspect_and_register_caller_pv(pre_equal, true);
         }
         auto push_extra_req = [&](MoveOrPass req_mv) {
             if (!req_mv.is_valid() || !node_tracker.is_legal(req_mv)) {
@@ -1903,11 +1996,18 @@ RunTier2SubtreeVerification(
         }
 
         // K11: empty zone witness fallback may ONLY confirm death (<= theta_unconditional_dead).
+        const EffectiveWitnessDomain strict_eff_dom =
+            strict_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *strict_ev)
+                                  : EffectiveWitnessDomain{};
+        const EffectiveWitnessDomain lenient_eff_dom =
+            lenient_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *lenient_ev)
+                                   : EffectiveWitnessDomain{};
+        const EffectiveWitnessDomain equal_eff_dom =
+            equal_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *equal_ev)
+                                 : EffectiveWitnessDomain{};
         if (node_tracker.target().survival_semantics == SurvivalSemantics::kLiveInZone &&
-            ((strict_ev.has_value() &&
-              strict_ev->witness_mask_source == WitnessMaskSource::kTargetZoneDeathFallback) ||
-             (lenient_ev.has_value() &&
-              lenient_ev->witness_mask_source == WitnessMaskSource::kTargetZoneDeathFallback))) {
+            (strict_eff_dom.source == WitnessMaskSource::kTargetZoneDeathFallback ||
+             lenient_eff_dom.source == WitnessMaskSource::kTargetZoneDeathFallback)) {
             if (local_eval.status != LifeStatus::kDead) {
                 out.settled = false;
                 out.status = LifeStatus::kUnknown;
@@ -1922,8 +2022,15 @@ RunTier2SubtreeVerification(
             entry.strict_ownership_mean = local_eval.strict_mean;
             entry.lenient_ownership_mean = local_eval.lenient_mean;
             entry.equal_ownership_mean = local_eval.equal_mean;
+            entry.strict_from_caller_input = pre_strict_sufficient;
+            entry.lenient_from_caller_input = pre_lenient_sufficient;
             entry.equal_from_caller_input = pre_equal_sufficient;
-            entry.base_from_caller_input = (pre_strict_sufficient || pre_lenient_sufficient);
+            entry.strict_witness_source = strict_eff_dom.source;
+            entry.lenient_witness_source = lenient_eff_dom.source;
+            entry.equal_witness_source = equal_eff_dom.source;
+            entry.strict_witness_mask = strict_eff_dom.mask;
+            entry.lenient_witness_mask = lenient_eff_dom.mask;
+            entry.equal_witness_mask = equal_eff_dom.mask;
         };
 
         // Merge move_infos from strict, lenient, and (when ko flip observed) equal to determine critical replies.

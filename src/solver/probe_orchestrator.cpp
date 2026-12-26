@@ -1362,12 +1362,13 @@ RunTier1ProbeOrchestration(
             }
             if (best_reply != nullptr) {
                 refill_pv.push_back(bundle.move);
-                if (!best_reply->pv.empty()) {
-                    refill_pv.insert(
-                        refill_pv.end(), best_reply->pv.begin(), best_reply->pv.end());
-                } else if (best_reply->move.is_valid()) {
-                    refill_pv.push_back(best_reply->move);
+                std::vector<MoveOrPass> tail = best_reply->pv;
+                if (tail.empty() || tail.front() != best_reply->move) {
+                    if (best_reply->move.is_valid()) {
+                        tail.insert(tail.begin(), best_reply->move);
+                    }
                 }
+                refill_pv.insert(refill_pv.end(), tail.begin(), tail.end());
             }
         }
         ev.reservation_id = res->id;
@@ -1376,8 +1377,7 @@ RunTier1ProbeOrchestration(
         if (pv == ProbeVariant::kStrict) {
             if (bundle.strict_evidence.has_value()) {
                 ev.policy_prior = bundle.strict_evidence->policy_prior;
-                ev.pv = !bundle.strict_evidence->pv.empty() ? bundle.strict_evidence->pv
-                                                            : std::move(refill_pv);
+                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.strict_evidence->pv;
             } else {
                 ev.pv = std::move(refill_pv);
             }
@@ -1385,8 +1385,7 @@ RunTier1ProbeOrchestration(
         } else if (pv == ProbeVariant::kLenient) {
             if (bundle.lenient_evidence.has_value()) {
                 ev.policy_prior = bundle.lenient_evidence->policy_prior;
-                ev.pv = !bundle.lenient_evidence->pv.empty() ? bundle.lenient_evidence->pv
-                                                             : std::move(refill_pv);
+                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.lenient_evidence->pv;
             } else {
                 ev.pv = std::move(refill_pv);
             }
@@ -1394,8 +1393,7 @@ RunTier1ProbeOrchestration(
         } else {
             if (bundle.equal_evidence.has_value()) {
                 ev.policy_prior = bundle.equal_evidence->policy_prior;
-                ev.pv = !bundle.equal_evidence->pv.empty() ? bundle.equal_evidence->pv
-                                                           : std::move(refill_pv);
+                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.equal_evidence->pv;
             } else {
                 ev.pv = std::move(refill_pv);
             }

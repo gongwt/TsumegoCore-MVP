@@ -304,6 +304,43 @@ void PopulateReferenceStateMetadata(
     return "root_probe";
 }
 
+[[nodiscard]] std::string InferExecStageFromQueryId(
+    const std::string& budget_stage,
+    const std::string& query_id) {
+    if (query_id.find("_stab_") != std::string::npos) {
+        return "stability_deepening";
+    }
+    if (query_id.find("_sente_") != std::string::npos ||
+        query_id.find("_sente_ref_") != std::string::npos ||
+        query_id.find("_ko_ans_") != std::string::npos ||
+        query_id.find("_ko_ign_") != std::string::npos) {
+        return "classification_and_ko_sente";
+    }
+    if (query_id.find("_t2_") != std::string::npos || budget_stage == "tier2") {
+        return "tier2_verification";
+    }
+    if (query_id.find("_fb_") != std::string::npos || budget_stage == "fallback") {
+        return "fallback_sweep";
+    }
+    return "tier1_probes";
+}
+
+[[nodiscard]] std::string ExecStageFromAuxTag(const std::string& tag, const std::string& budget_stage) {
+    if (tag == "stab") {
+        return "stability_deepening";
+    }
+    if (tag == "sente" || tag == "sente_ref" || tag == "ko_ans" || tag == "ko_ign") {
+        return "classification_and_ko_sente";
+    }
+    if (budget_stage == "fallback") {
+        return "fallback_sweep";
+    }
+    if (budget_stage == "tier2") {
+        return "tier2_verification";
+    }
+    return "tier1_probes";
+}
+
 class ObservingEngineProxy final : public IKataGoClient {
 public:
     struct CapturedQueryMeta {
@@ -1145,6 +1182,45 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         all_query_exports.push_back(std::move(qm));
     };
 
+    auto record_stage_perf_from_query = [&](const QueryDiagnosticRecord& diag,
+                                            const std::string& budget_stage,
+                                            const std::string& exec_stage,
+                                            const std::optional<uint32_t>& queue_ms,
+                                            const std::string& queue_ms_reason) {
+        if (perf == nullptr) {
+            return;
+        }
+        StagePerfCounters* target = &perf->tier1_probes;
+        if (exec_stage == "stability_deepening") {
+            target = &perf->stability_deepening;
+        } else if (exec_stage == "tier2_verification") {
+            target = &perf->tier2_verification;
+        } else if (exec_stage == "classification_and_ko_sente") {
+            target = &perf->classification_and_ko_sente;
+        } else if (exec_stage == "fallback_sweep") {
+            target = &perf->fallback_sweep;
+        }
+        ++target->queries;
+        target->visits += diag.visits;
+        if (queue_ms.has_value()) {
+            target->queue_ms += *queue_ms;
+        }
+        perf->query_records.push_back(QueryPerfRecord{
+            .query_id = diag.query_id,
+            .budget_stage = budget_stage,
+            .exec_stage = exec_stage,
+            .probe_id = diag.probe_id,
+            .visits = diag.visits,
+            .elapsed_ms = diag.elapsed_ms,
+            .queue_ms = queue_ms,
+            .queue_ms_reason = queue_ms_reason.empty()
+                                   ? (queue_ms.has_value()
+                                          ? std::string("measured_submit_to_dispatch_ms")
+                                          : std::string("not_reported_by_engine_client"))
+                                   : queue_ms_reason,
+        });
+    };
+
     auto reconcile_missing_query_exports = [&]() {
         for (const std::string& qid : engine_proxy.captured_order()) {
             const bool already_present = std::any_of(
@@ -1158,30 +1234,24 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             if (cap == nullptr) {
                 continue;
             }
+            QueryDiagnosticRecord diag_copy = cap->backup_diag;
+            diag_copy.stage = NormalizeDiagnosticStage(std::move(diag_copy.stage));
+            diag_copy.probe_id = ProbeVariantName(cap->probe_variant);
+            const std::string b_stage = diag_copy.stage;
+            const std::string e_stage = InferExecStageFromQueryId(b_stage, diag_copy.query_id);
+            record_stage_perf_from_query(
+                diag_copy,
+                b_stage,
+                e_stage,
+                cap->queue_ms,
+                cap->queue_ms_reason.value_or(
+                    cap->queue_ms.has_value() ? std::string("measured_submit_to_dispatch_ms")
+                                              : std::string("not_reported_by_engine_client")));
             append_captured_diagnostic(
                 cap->backup_diag,
                 cap->probe_variant,
                 cap->history_path,
                 cap->max_visits_requested);
-        }
-    };
-
-    auto record_stage_perf_from_query = [&](const std::string& stage_norm,
-                                            uint32_t visits,
-                                            const std::optional<uint32_t>& queue_ms) {
-        if (perf == nullptr) {
-            return;
-        }
-        StagePerfCounters* target = &perf->tier1_probes;
-        if (stage_norm == "tier2") {
-            target = &perf->tier2_verification;
-        } else if (stage_norm == "fallback") {
-            target = &perf->fallback_sweep;
-        }
-        ++target->queries;
-        target->visits += visits;
-        if (queue_ms.has_value()) {
-            target->queue_ms += *queue_ms;
         }
     };
 
@@ -1191,6 +1261,16 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
     std::vector<std::optional<Tier2CandidateOutcome>> tier2_by_idx(QueryBudgetTracker::kCandidateSlots);
     Tier2TranspositionTable shared_tt;
     bool tier2_stage_emitted = false;
+
+    struct StabilityDeepeningState {
+        bool attempted = false;
+        bool budget_exhausted = false;
+        std::optional<ProbeSampleEvidence> deepened_strict;
+        std::optional<ProbeSampleEvidence> deepened_lenient;
+        std::vector<MoveEvalInfo> deepened_reply_infos;
+        std::vector<MoveOrPass> required_root_replies;
+    };
+    std::vector<StabilityDeepeningState> stability_by_idx(QueryBudgetTracker::kCandidateSlots);
 
     // Heap-allocated per-candidate tables (I5/I8: keep async_solve frame small on 1 MiB stacks).
     std::vector<std::optional<RankerCandidateInput>> rank_inputs(QueryBudgetTracker::kCandidateSlots);
@@ -1260,13 +1340,40 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                 RankedCandidateMetadata rmeta;
                 rmeta.summary = unres;
                 rmeta.missing_metric_reason = fail_reason;
+                // R1-3: Preserve actual adopted/candidate visits (never 0 when samples exist,
+                // never substitute root_visits 400).
+                uint32_t fail_strict_v = strict_visits_arr[idx];
+                uint32_t fail_lenient_v = lenient_visits_arr[idx];
+                std::optional<uint32_t> fail_equal_v = equal_visits_arr[idx];
+                if (fail_strict_v == 0U && fail_lenient_v == 0U && !fail_equal_v.has_value()) {
+                    const StabilityDeepeningState& st_s = stability_by_idx[idx];
+                    if (st_s.deepened_strict.has_value() && st_s.deepened_lenient.has_value()) {
+                        fail_strict_v = st_s.deepened_strict->visits;
+                        fail_lenient_v = st_s.deepened_lenient->visits;
+                        if (bundles_by_idx[idx].has_value() &&
+                            bundles_by_idx[idx]->equal_evidence.has_value()) {
+                            fail_equal_v = bundles_by_idx[idx]->equal_evidence->visits;
+                        }
+                    } else if (bundles_by_idx[idx].has_value()) {
+                        const CandidateProbeBundle& b = *bundles_by_idx[idx];
+                        if (b.strict_evidence.has_value()) {
+                            fail_strict_v = b.strict_evidence->visits;
+                        }
+                        if (b.lenient_evidence.has_value()) {
+                            fail_lenient_v = b.lenient_evidence->visits;
+                        }
+                        if (b.equal_evidence.has_value()) {
+                            fail_equal_v = b.equal_evidence->visits;
+                        }
+                    }
+                }
                 trace_sources.push_back(CandidateTraceSource{
                     .metadata = std::move(rmeta),
                     .proof_or_probe_source =
                         proof_sources[idx].empty() ? fail_reason : proof_sources[idx],
-                    .visits_strict = strict_visits_arr[idx],
-                    .visits_lenient = lenient_visits_arr[idx],
-                    .visits_equal = equal_visits_arr[idx],
+                    .visits_strict = fail_strict_v,
+                    .visits_lenient = fail_lenient_v,
+                    .visits_equal = fail_equal_v,
                 });
             } else {
                 unchecked_moves.push_back(mv);
@@ -1294,35 +1401,38 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         rep.budget_stats = tracker.export_budget_stats(elapsed_ms());
         rep.budget_stats.unchecked_candidates = std::move(unchecked_moves);
 
-        rep.solution_sgf = DistillSolutionSgf(TreeDistillerInput{
-            .problem = &problem,
-            .ctx = &fresh_ctx,
-            .resolved_polarity = resolved_polarity,
-            .best_status = rep.best_status,
-            .evidence_level = rep.evidence_level,
-            .stop_reason = rep.stop_reason,
-            .artificial_probe_moves = artificial_mask,
-            .best_moves = rep.best_moves,
-            .unresolved_moves = rep.unresolved_moves,
-            .tier2_branches = all_tier2_branches,
-        });
+        {
+            ScopedStagePerf rk_fail_perf(perf ? &perf->ranking_and_distill : nullptr);
+            rep.solution_sgf = DistillSolutionSgf(TreeDistillerInput{
+                .problem = &problem,
+                .ctx = &fresh_ctx,
+                .resolved_polarity = resolved_polarity,
+                .best_status = rep.best_status,
+                .evidence_level = rep.evidence_level,
+                .stop_reason = rep.stop_reason,
+                .artificial_probe_moves = artificial_mask,
+                .best_moves = rep.best_moves,
+                .unresolved_moves = rep.unresolved_moves,
+                .tier2_branches = all_tier2_branches,
+            });
 
-        FlywheelRecordInput fw;
-        fw.problem = &problem;
-        fw.problem_id = problem_id;
-        fw.input_sha256 = input_sha;
-        fw.manifest_sha256 = manifest_sha;
-        fw.resolved_polarity = rep.resolved_polarity;
-        fw.stop_reason = rep.stop_reason;
-        fw.history_assumption = rep.history_assumption;
-        fw.framing_error = rep.framing_error;
-        fw.entered_move_selection = true;
-        fw.root_candidates_enumerated = true;
-        fw.legal_root_candidate_count = static_cast<uint32_t>(legal_u.size());
-        fw.candidate_sources = std::move(trace_sources);
-        fw.tier2_branches = all_tier2_branches;
-        fw.query_diagnostics = all_query_diagnostics;
-        rep.flywheel_record = BuildFlywheelTrajectoryRecord(fw);
+            FlywheelRecordInput fw;
+            fw.problem = &problem;
+            fw.problem_id = problem_id;
+            fw.input_sha256 = input_sha;
+            fw.manifest_sha256 = manifest_sha;
+            fw.resolved_polarity = rep.resolved_polarity;
+            fw.stop_reason = rep.stop_reason;
+            fw.history_assumption = rep.history_assumption;
+            fw.framing_error = rep.framing_error;
+            fw.entered_move_selection = true;
+            fw.root_candidates_enumerated = true;
+            fw.legal_root_candidate_count = static_cast<uint32_t>(legal_u.size());
+            fw.candidate_sources = std::move(trace_sources);
+            fw.tier2_branches = all_tier2_branches;
+            fw.query_diagnostics = all_query_diagnostics;
+            rep.flywheel_record = BuildFlywheelTrajectoryRecord(fw);
+        }
 
         SolverTrajectoryExportContext export_ctx;
         export_ctx.input_sha256 = input_sha;
@@ -1412,10 +1522,17 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         append_captured_diagnostic(qt.diagnostic, qt.probe_variant, fb_path, fb_max_v);
         if (perf != nullptr) {
             const auto* cap = engine_proxy.find_captured(qt.diagnostic.query_id);
+            const std::string norm_b = NormalizeDiagnosticStage(qt.diagnostic.stage);
             record_stage_perf_from_query(
-                "root_probe",
-                qt.diagnostic.visits,
-                cap ? cap->queue_ms : std::nullopt);
+                all_query_diagnostics.back(),
+                norm_b,
+                "tier1_probes",
+                cap ? cap->queue_ms : std::nullopt,
+                cap ? cap->queue_ms_reason.value_or(
+                          cap->queue_ms.has_value()
+                              ? std::string("measured_submit_to_dispatch_ms")
+                              : std::string("not_reported_by_engine_client"))
+                    : std::string("not_captured_by_proxy"));
         }
     }
 
@@ -1442,16 +1559,6 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         short_circuit_winner = t1_sc.goal_proving_move;
         push_reason(StopReason::kRuleTerminated);
     }
-
-    struct StabilityDeepeningState {
-        bool attempted = false;
-        bool budget_exhausted = false;
-        std::optional<ProbeSampleEvidence> deepened_strict;
-        std::optional<ProbeSampleEvidence> deepened_lenient;
-        std::vector<MoveEvalInfo> deepened_reply_infos;
-        std::vector<MoveOrPass> required_root_replies;
-    };
-    std::vector<StabilityDeepeningState> stability_by_idx(QueryBudgetTracker::kCandidateSlots);
 
     uint32_t aux_seq = 0U;
 
@@ -1682,6 +1789,10 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                              std::optional<double> s_ms,
                              std::optional<uint32_t> q_ms,
                              std::optional<std::string> q_ms_reason) {
+            const std::string qm_reason_copy =
+                q_ms_reason.value_or(
+                    q_ms.has_value() ? std::string("measured_submit_to_dispatch_ms")
+                                     : std::string("not_reported_by_engine_client"));
             QueryExportMetadata qm;
             qm.diagnostic = diag;
             qm.history_path = q_built->moves;
@@ -1693,7 +1804,12 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             PopulateReferenceStateMetadata(framed, pv, qm);
             all_query_diagnostics.push_back(diag);
             all_query_exports.push_back(std::move(qm));
-            record_stage_perf_from_query(stage_label, diag.visits, q_ms);
+            record_stage_perf_from_query(
+                diag,
+                stage_label,
+                ExecStageFromAuxTag(tag, stage_label),
+                q_ms,
+                qm_reason_copy);
         };
 
         if (!analyzed) {
@@ -1915,31 +2031,50 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                 ev.score_lead_defender = qout.result.root_score_lead_defender;
                 ev.ownership_defender = qout.result.root_ownership_defender;
                 if (ev.ownership_defender.has_value()) {
-                    ev.target_ownership_mean =
-                        ComputeTargetOwnershipMean(fresh_ctx, mv, *ev.ownership_defender);
+                    const auto eval_own =
+                        EvaluateTargetOwnership(fresh_ctx, mv, *ev.ownership_defender);
+                    ev.target_ownership_mean = eval_own.mean;
+                    ev.witness_mask_source = eval_own.source;
                 }
 
-                const MoveEvalInfo* best_info = nullptr;
+                // R1-1 (P0-1 / K3): Pick the highest-priority raw reply across ALL move_infos
+                // WITHOUT filtering artificial/external/illegal points, so downstream Tier-2 /
+                // StatusClassifier cannot drop an artificial ko-threat dependency and revert to
+                // a stale clean root PV.
+                const MoveEvalInfo* best_raw_info = nullptr;
                 for (const MoveEvalInfo& info : qout.result.move_infos) {
-                    if (info.visits < options_.tier2_min_reply_visits ||
-                        !is_eligible_deep_reply(info.move)) {
+                    if (info.visits < options_.tier2_min_reply_visits) {
                         continue;
                     }
-                    if (best_info == nullptr || info.visits > best_info->visits ||
-                        (info.visits == best_info->visits &&
-                         (info.policy_prior > best_info->policy_prior ||
-                          (info.policy_prior == best_info->policy_prior &&
-                           info.move.index < best_info->move.index)))) {
-                        best_info = &info;
+                    if (best_raw_info == nullptr || info.visits > best_raw_info->visits ||
+                        (info.visits == best_raw_info->visits &&
+                         (info.policy_prior > best_raw_info->policy_prior ||
+                          (info.policy_prior == best_raw_info->policy_prior &&
+                           info.move.index < best_raw_info->move.index)))) {
+                        best_raw_info = &info;
                     }
                 }
-                if (best_info != nullptr && after_mv_ok) {
-                    // K3: Preserve raw PV moves (do not strip artificial/external stones) so
-                    // downstream verification honestly rejects artificial dependencies.
+                if (best_raw_info == nullptr) {
+                    for (const MoveEvalInfo& info : qout.result.move_infos) {
+                        if (info.visits == 0U) {
+                            continue;
+                        }
+                        if (best_raw_info == nullptr || info.visits > best_raw_info->visits ||
+                            (info.visits == best_raw_info->visits &&
+                             (info.policy_prior > best_raw_info->policy_prior ||
+                              (info.policy_prior == best_raw_info->policy_prior &&
+                               info.move.index < best_raw_info->move.index)))) {
+                            best_raw_info = &info;
+                        }
+                    }
+                }
+                if (best_raw_info != nullptr) {
                     ev.pv = {mv};
-                    std::vector<MoveOrPass> tail = best_info->pv;
-                    if (tail.empty() || tail.front() != best_info->move) {
-                        tail.insert(tail.begin(), best_info->move);
+                    std::vector<MoveOrPass> tail = best_raw_info->pv;
+                    if (tail.empty() || tail.front() != best_raw_info->move) {
+                        if (best_raw_info->move.is_valid()) {
+                            tail.insert(tail.begin(), best_raw_info->move);
+                        }
                     }
                     ev.pv.insert(ev.pv.end(), tail.begin(), tail.end());
                 } else if (!orig_pv.empty() && orig_pv.front() == mv) {
@@ -2069,9 +2204,15 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             if (perf != nullptr) {
                 const auto* cap = engine_proxy.find_captured(qd.query_id);
                 record_stage_perf_from_query(
+                    all_query_diagnostics.back(),
                     "tier2",
-                    qd.visits,
-                    cap ? cap->queue_ms : std::nullopt);
+                    "tier2_verification",
+                    cap ? cap->queue_ms : std::nullopt,
+                    cap ? cap->queue_ms_reason.value_or(
+                              cap->queue_ms.has_value()
+                                  ? std::string("measured_submit_to_dispatch_ms")
+                                  : std::string("not_reported_by_engine_client"))
+                        : std::string("not_captured_by_proxy"));
             }
         }
         if (t2.short_circuit_triggered && t2.goal_proving_move.has_value()) {
@@ -3388,6 +3529,10 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                                               std::optional<double> s_ms,
                                               std::optional<uint32_t> q_ms,
                                               std::optional<std::string> q_ms_reason) {
+                        const std::string fb_reason_copy =
+                            q_ms_reason.value_or(
+                                q_ms.has_value() ? std::string("measured_submit_to_dispatch_ms")
+                                                 : std::string("not_reported_by_engine_client"));
                         QueryExportMetadata qm;
                         qm.diagnostic = diag;
                         qm.history_path = q_built->moves;
@@ -3399,7 +3544,12 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         PopulateReferenceStateMetadata(framed, pv, qm);
                         all_query_diagnostics.push_back(diag);
                         all_query_exports.push_back(std::move(qm));
-                        record_stage_perf_from_query("fallback", diag.visits, q_ms);
+                        record_stage_perf_from_query(
+                            diag,
+                            "fallback",
+                            "fallback_sweep",
+                            q_ms,
+                            fb_reason_copy);
                     };
 
                     if (!analyzed) {
@@ -3497,8 +3647,7 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         ev.target_ownership_mean = eval_own.mean;
                         ev.witness_mask_source = eval_own.source;
                     }
-                    // K7: Preserve raw best reply PV from fallback single-step response (no stripping).
-                    ev.pv = {mv};
+                    // K7/K3: Preserve raw best reply PV from fallback single-step response (no stripping).
                     if (!kr.move_infos.empty()) {
                         const MoveEvalInfo* best_rep = nullptr;
                         for (const MoveEvalInfo& info : kr.move_infos) {
@@ -3511,12 +3660,27 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                             }
                         }
                         if (best_rep != nullptr) {
-                            if (!best_rep->pv.empty()) {
-                                ev.pv.insert(
-                                    ev.pv.end(), best_rep->pv.begin(), best_rep->pv.end());
-                            } else if (best_rep->move.is_valid()) {
-                                ev.pv.push_back(best_rep->move);
+                            ev.pv = {mv};
+                            std::vector<MoveOrPass> tail = best_rep->pv;
+                            if (tail.empty() || tail.front() != best_rep->move) {
+                                if (best_rep->move.is_valid()) {
+                                    tail.insert(tail.begin(), best_rep->move);
+                                }
                             }
+                            ev.pv.insert(ev.pv.end(), tail.begin(), tail.end());
+                        } else {
+                            ev.pv = {mv};
+                        }
+                    } else {
+                        const std::optional<ProbeSampleEvidence>* prev_ev =
+                            (pv == ProbeVariant::kStrict)    ? &b.strict_evidence
+                            : (pv == ProbeVariant::kLenient) ? &b.lenient_evidence
+                                                             : &b.equal_evidence;
+                        if (prev_ev->has_value() && !(*prev_ev)->pv.empty() &&
+                            (*prev_ev)->pv.front() == mv) {
+                            ev.pv = (*prev_ev)->pv;
+                        } else {
+                            ev.pv = {mv};
                         }
                     }
                     ev.reservation_id = res->id;
@@ -3690,139 +3854,141 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
     r_in.candidates = std::move(ranker_cands);
     r_in.unchecked_candidates = tracker.unchecked_candidates();
 
-    auto ranked_res = [&]() {
-        ScopedStagePerf rk_perf(perf ? &perf->ranking_and_distill : nullptr);
-        if (options_.inject_post_selection_fault == PostSelectionFaultInjection::kRankerError) {
-            return Expected<RankerResult, ErrorDetail>(tl::unexpected(
-                ErrorDetail{"ranker", "injected post-selection ranker failure", std::nullopt, std::nullopt}));
-        }
-        return RankCandidates(r_in);
-    }();
-    if (!ranked_res) {
-        co_return make_post_selection_failure_result(
-            StopReason::kInvalidProblemConfig,
-            ranked_res.error());
-    }
-    RankerResult& ranked = *ranked_res;
-
-    SolveReport report;
-    report.resolved_polarity = resolved_polarity;
-    report.best_status = ranked.best_status;
-    report.evidence_level = ranked.evidence_level;
-    report.goal_proving_move = ranked.goal_proving_move;
-    report.status_goal_achieved = ranked.status_goal_achieved;
-    report.tiebreak_optimization_completed = ranked.tiebreak_optimization_completed;
-    report.all_candidates_evaluated = ranked.all_candidates_evaluated;
-    report.root_optimality_confirmed = ranked.root_optimality_confirmed;
-    report.stop_reason = final_stop_reason;
-    report.history_assumption = fresh_ctx.history.history_assumption;
-    report.error_detail = primary_error_detail;
-    report.is_sente_solver = ranked.is_sente_solver;
-    report.roi_score_lead_solver = ranked.roi_score_lead_solver;
-    report.best_moves = std::move(ranked.best_moves);
-    report.unresolved_moves = std::move(ranked.unresolved_moves);
-    report.budget_stats = tracker.export_budget_stats(elapsed_ms());
-
-    // Independent ledger partition invariant check (F4 / T4.1 contract).
-    if (options_.inject_post_selection_fault == PostSelectionFaultInjection::kPartitionCheckError) {
-        co_return make_post_selection_failure_result(
-            StopReason::kInvalidProblemConfig,
-            ErrorDetail{
-                "candidate_partition",
-                "injected post-selection candidate partition check failure",
-                std::nullopt,
-                std::nullopt});
-    }
-    if (auto inv_ok = VerifyCandidatePartitionInvariant(
-            fresh_ctx.history.history,
-            report.best_moves,
-            report.unresolved_moves,
-            report.budget_stats.unchecked_candidates,
-            artificial_mask,
-            report.all_candidates_evaluated);
-        !inv_ok) {
-        co_return make_post_selection_failure_result(
-            StopReason::kInvalidProblemConfig,
-            ErrorDetail{
-                "candidate_partition",
-                inv_ok.error().message,
-                std::nullopt,
-                std::nullopt});
-    }
-
-    report.solution_sgf = DistillSolutionSgf(TreeDistillerInput{
-        .problem = &problem,
-        .ctx = &fresh_ctx,
-        .resolved_polarity = resolved_polarity,
-        .best_status = report.best_status,
-        .evidence_level = report.evidence_level,
-        .goal_proving_move = report.goal_proving_move,
-        .status_goal_achieved = report.status_goal_achieved,
-        .root_optimality_confirmed = report.root_optimality_confirmed,
-        .stop_reason = report.stop_reason,
-        .artificial_probe_moves = artificial_mask,
-        .best_moves = report.best_moves,
-        .unresolved_moves = report.unresolved_moves,
-        .tier2_branches = all_tier2_branches,
-    });
-
-    FlywheelRecordInput fw;
-    fw.problem = &problem;
-    fw.problem_id = problem_id;
-    fw.input_sha256 = input_sha;
-    fw.manifest_sha256 = manifest_sha;
-    fw.resolved_polarity = report.resolved_polarity;
-    fw.goal_proving_move = report.goal_proving_move;
-    fw.status_goal_achieved = report.status_goal_achieved;
-    fw.tiebreak_optimization_completed = report.tiebreak_optimization_completed;
-    fw.all_candidates_evaluated = report.all_candidates_evaluated;
-    fw.root_optimality_confirmed = report.root_optimality_confirmed;
-    fw.stop_reason = report.stop_reason;
-    fw.history_assumption = report.history_assumption;
-    fw.framing_error = report.framing_error;
-    fw.entered_move_selection = tracker.entered_move_selection();
-    fw.root_candidates_enumerated = true;
-    fw.legal_root_candidate_count = static_cast<uint32_t>(tracker.legal_root_moves().size());
-    fw.tier2_branches = all_tier2_branches;
-    fw.query_diagnostics = all_query_diagnostics;
-
     std::optional<uint16_t> selected_diag_idx;
-    if (!report.best_moves.empty()) {
-        const uint16_t top_idx = report.best_moves[0].move.index;
-        selected_diag_idx = top_idx;
-        if (ko_diags_by_idx[top_idx].involved) {
-            fw.ko_diagnostic = ko_diags_by_idx[top_idx];
-        } else {
-            for (const MoveEvalSummary& bm : report.best_moves) {
-                if (ko_diags_by_idx[bm.move.index].involved) {
-                    fw.ko_diagnostic = ko_diags_by_idx[bm.move.index];
-                    selected_diag_idx = bm.move.index;
+    SolveReport report;
+    {
+        ScopedStagePerf rk_perf(perf ? &perf->ranking_and_distill : nullptr);
+        auto ranked_res = [&]() {
+            if (options_.inject_post_selection_fault == PostSelectionFaultInjection::kRankerError) {
+                return Expected<RankerResult, ErrorDetail>(tl::unexpected(
+                    ErrorDetail{"ranker", "injected post-selection ranker failure", std::nullopt, std::nullopt}));
+            }
+            return RankCandidates(r_in);
+        }();
+        if (!ranked_res) {
+            co_return make_post_selection_failure_result(
+                StopReason::kInvalidProblemConfig,
+                ranked_res.error());
+        }
+        RankerResult& ranked = *ranked_res;
+
+        report.resolved_polarity = resolved_polarity;
+        report.best_status = ranked.best_status;
+        report.evidence_level = ranked.evidence_level;
+        report.goal_proving_move = ranked.goal_proving_move;
+        report.status_goal_achieved = ranked.status_goal_achieved;
+        report.tiebreak_optimization_completed = ranked.tiebreak_optimization_completed;
+        report.all_candidates_evaluated = ranked.all_candidates_evaluated;
+        report.root_optimality_confirmed = ranked.root_optimality_confirmed;
+        report.stop_reason = final_stop_reason;
+        report.history_assumption = fresh_ctx.history.history_assumption;
+        report.error_detail = primary_error_detail;
+        report.is_sente_solver = ranked.is_sente_solver;
+        report.roi_score_lead_solver = ranked.roi_score_lead_solver;
+        report.best_moves = std::move(ranked.best_moves);
+        report.unresolved_moves = std::move(ranked.unresolved_moves);
+        report.budget_stats = tracker.export_budget_stats(elapsed_ms());
+
+        // Independent ledger partition invariant check (F4 / T4.1 contract).
+        if (options_.inject_post_selection_fault == PostSelectionFaultInjection::kPartitionCheckError) {
+            co_return make_post_selection_failure_result(
+                StopReason::kInvalidProblemConfig,
+                ErrorDetail{
+                    "candidate_partition",
+                    "injected post-selection candidate partition check failure",
+                    std::nullopt,
+                    std::nullopt});
+        }
+        if (auto inv_ok = VerifyCandidatePartitionInvariant(
+                fresh_ctx.history.history,
+                report.best_moves,
+                report.unresolved_moves,
+                report.budget_stats.unchecked_candidates,
+                artificial_mask,
+                report.all_candidates_evaluated);
+            !inv_ok) {
+            co_return make_post_selection_failure_result(
+                StopReason::kInvalidProblemConfig,
+                ErrorDetail{
+                    "candidate_partition",
+                    inv_ok.error().message,
+                    std::nullopt,
+                    std::nullopt});
+        }
+
+        report.solution_sgf = DistillSolutionSgf(TreeDistillerInput{
+            .problem = &problem,
+            .ctx = &fresh_ctx,
+            .resolved_polarity = resolved_polarity,
+            .best_status = report.best_status,
+            .evidence_level = report.evidence_level,
+            .goal_proving_move = report.goal_proving_move,
+            .status_goal_achieved = report.status_goal_achieved,
+            .root_optimality_confirmed = report.root_optimality_confirmed,
+            .stop_reason = report.stop_reason,
+            .artificial_probe_moves = artificial_mask,
+            .best_moves = report.best_moves,
+            .unresolved_moves = report.unresolved_moves,
+            .tier2_branches = all_tier2_branches,
+        });
+
+        FlywheelRecordInput fw;
+        fw.problem = &problem;
+        fw.problem_id = problem_id;
+        fw.input_sha256 = input_sha;
+        fw.manifest_sha256 = manifest_sha;
+        fw.resolved_polarity = report.resolved_polarity;
+        fw.goal_proving_move = report.goal_proving_move;
+        fw.status_goal_achieved = report.status_goal_achieved;
+        fw.tiebreak_optimization_completed = report.tiebreak_optimization_completed;
+        fw.all_candidates_evaluated = report.all_candidates_evaluated;
+        fw.root_optimality_confirmed = report.root_optimality_confirmed;
+        fw.stop_reason = report.stop_reason;
+        fw.history_assumption = report.history_assumption;
+        fw.framing_error = report.framing_error;
+        fw.entered_move_selection = tracker.entered_move_selection();
+        fw.root_candidates_enumerated = true;
+        fw.legal_root_candidate_count = static_cast<uint32_t>(tracker.legal_root_moves().size());
+        fw.tier2_branches = all_tier2_branches;
+        fw.query_diagnostics = all_query_diagnostics;
+
+        if (!report.best_moves.empty()) {
+            const uint16_t top_idx = report.best_moves[0].move.index;
+            selected_diag_idx = top_idx;
+            if (ko_diags_by_idx[top_idx].involved) {
+                fw.ko_diagnostic = ko_diags_by_idx[top_idx];
+            } else {
+                for (const MoveEvalSummary& bm : report.best_moves) {
+                    if (ko_diags_by_idx[bm.move.index].involved) {
+                        fw.ko_diagnostic = ko_diags_by_idx[bm.move.index];
+                        selected_diag_idx = bm.move.index;
+                        break;
+                    }
+                }
+            }
+        } else if (!report.unresolved_moves.empty()) {
+            selected_diag_idx = report.unresolved_moves[0].move.index;
+            for (const MoveEvalSummary& um : report.unresolved_moves) {
+                if (ko_diags_by_idx[um.move.index].involved) {
+                    fw.ko_diagnostic = ko_diags_by_idx[um.move.index];
+                    selected_diag_idx = um.move.index;
                     break;
                 }
             }
         }
-    } else if (!report.unresolved_moves.empty()) {
-        selected_diag_idx = report.unresolved_moves[0].move.index;
-        for (const MoveEvalSummary& um : report.unresolved_moves) {
-            if (ko_diags_by_idx[um.move.index].involved) {
-                fw.ko_diagnostic = ko_diags_by_idx[um.move.index];
-                selected_diag_idx = um.move.index;
-                break;
-            }
+        fw.candidate_sources.reserve(ranked.candidate_records.size());
+        for (const RankedCandidateMetadata& cm : ranked.candidate_records) {
+            const uint16_t idx = cm.summary.move.index;
+            fw.candidate_sources.push_back(CandidateTraceSource{
+                .metadata = cm,
+                .proof_or_probe_source = proof_sources[idx],
+                .visits_strict = strict_visits_arr[idx],
+                .visits_lenient = lenient_visits_arr[idx],
+                .visits_equal = equal_visits_arr[idx],
+            });
         }
+        report.flywheel_record = BuildFlywheelTrajectoryRecord(fw);
     }
-    fw.candidate_sources.reserve(ranked.candidate_records.size());
-    for (const RankedCandidateMetadata& cm : ranked.candidate_records) {
-        const uint16_t idx = cm.summary.move.index;
-        fw.candidate_sources.push_back(CandidateTraceSource{
-            .metadata = cm,
-            .proof_or_probe_source = proof_sources[idx],
-            .visits_strict = strict_visits_arr[idx],
-            .visits_lenient = lenient_visits_arr[idx],
-            .visits_equal = equal_visits_arr[idx],
-        });
-    }
-    report.flywheel_record = BuildFlywheelTrajectoryRecord(fw);
 
     SolverTrajectoryExportContext export_ctx;
     export_ctx.input_sha256 = input_sha;

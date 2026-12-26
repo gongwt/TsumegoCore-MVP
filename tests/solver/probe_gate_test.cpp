@@ -1678,4 +1678,79 @@ TEST(ProbeGateTest, T81RefillEngineErrorsEqualRefillAndDisabledProbeCoverage) {
     }
 }
 
+TEST(ProbeGateTest, T81R2SingleStepRefillPreservesArtificialTopReplyOverRootPv) {
+    TsumegoProblem prob;
+    prob.to_play = Color::kBlack;
+    prob.polarity = ProblemPolarity::kLive;
+    prob.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+    prob.target_coord = SgfCoord("ba");
+    prob.initial_board = BoardFromSgfSetup("(;GM[1]FF[4]SZ[19]AB[ba][ab][bb]AW[ca][cb][ac][bc][cc])");
+    prob.budget.total_query_budget = 12U;
+    prob.budget.max_focus_queries = 4U;
+    prob.budget.max_tier2_queries = 2U;
+    prob.budget.max_fallback_queries = 2U;
+    prob.budget.min_candidate_visits = 64U;
+    prob.budget.timeout_ms = 5000U;
+
+    const auto ctx = AnalyzeProblemF1(prob);
+    ASSERT_TRUE(ctx.has_value());
+    const auto framed = FrameTsumegoProblem(prob, *ctx, FramingConfig{});
+    ASSERT_TRUE(framed.has_value());
+    const BitMask361 art_mask = ExtractArtificialProbeMoves(*framed);
+    ASSERT_FALSE(art_mask.empty());
+    const MoveOrPass art_mv{FirstPointIndex(art_mask)};
+    const MoveOrPass cand_da = SgfMove("da");
+
+    auto tracker = *QueryBudgetTracker::create(prob.budget);
+    ASSERT_TRUE(tracker.enumerate_root_candidates(
+        ctx->history.history, framed->roi.roi_mask, art_mask).has_value());
+    ASSERT_TRUE(tracker.bind_framing(*framed).has_value());
+
+    boost::asio::io_context io;
+    MockKataGoClient client([&](const KataGoQuery& q, std::stop_token)
+                                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+        KataGoResult r;
+        if (q.moves.empty()) {
+            // Root probe: low visits (10 < 64) with clean PV={cand_da}.
+            r.root_visits = 200U;
+            r.root_ownership_defender = UniformOwnership(0.85f);
+            MoveEvalInfo mi;
+            mi.move = cand_da;
+            mi.visits = 10U;
+            mi.ownership_defender = UniformOwnership(0.85f);
+            mi.pv = {cand_da};
+            r.move_infos.push_back(mi);
+        } else {
+            // Single-step refill: sufficient visits (100 >= 64) whose top reply is an artificial point!
+            r.root_visits = 100U;
+            r.root_ownership_defender = UniformOwnership(0.85f);
+            MoveEvalInfo art_reply;
+            art_reply.move = art_mv;
+            art_reply.visits = 80U;
+            art_reply.pv = {art_mv};
+            art_reply.ownership_defender = UniformOwnership(0.85f);
+            r.move_infos.push_back(art_reply);
+        }
+        co_return r;
+    });
+
+    ProbeOrchestrationOptions opts;
+    opts.include_focus_candidates = false;
+    opts.explicit_candidates = {cand_da};
+    std::stop_source ss;
+    const auto res = RunCoro(
+        io, RunTier1ProbeOrchestration(prob, *ctx, *framed, tracker, client, opts, ss.get_token()));
+    ASSERT_TRUE(res.has_value());
+    ASSERT_EQ(res->candidates.size(), 1U);
+    ASSERT_TRUE(res->candidates[0].strict_evidence.has_value());
+    ASSERT_TRUE(res->candidates[0].lenient_evidence.has_value());
+    // Refill MUST overwrite stale clean root PV {da} with {da, art_mv}!
+    EXPECT_EQ(res->candidates[0].strict_evidence->pv.size(), 2U);
+    EXPECT_EQ(res->candidates[0].strict_evidence->pv[0], cand_da);
+    EXPECT_EQ(res->candidates[0].strict_evidence->pv[1], art_mv);
+    EXPECT_EQ(res->candidates[0].lenient_evidence->pv.size(), 2U);
+    EXPECT_EQ(res->candidates[0].lenient_evidence->pv[1], art_mv);
+    EXPECT_TRUE(tracker.verify_invariants().has_value());
+}
+
 } // namespace

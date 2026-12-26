@@ -1474,6 +1474,32 @@ StatusClassificationResult ClassifyCandidateStatus(const StatusClassificationInp
                 return FinalizeResult(std::move(out), input);
             }
 
+            if (keep_original && !input.ko_witness.has_value()) {
+                auto check_deep_pv_clean = [&](const ProbeSampleEvidence& ev) -> std::string {
+                    if (ev.pv.empty()) {
+                        return {};
+                    }
+                    if (ev.pv[0] != input.candidate_move) {
+                        return "pv_root_move_mismatch";
+                    }
+                    SurvivalTracker sim = fresh_ctx.survival_tracker;
+                    std::string err;
+                    if (!ReplaySimpleMoveSequence(
+                            sim, ev.pv, artificial_mask, roi_mask, has_valid_roi, &sim, &err)) {
+                        return err;
+                    }
+                    return {};
+                };
+                const std::string ds_pv_err = check_deep_pv_clean(*input.deepened_strict_evidence);
+                const std::string dl_pv_err = check_deep_pv_clean(*input.deepened_lenient_evidence);
+                if (!ds_pv_err.empty() || !dl_pv_err.empty()) {
+                    out.seki_check_reason = "skipped_deepened_pv_artificial_or_illegal_dependency";
+                    out.classification_reason = "deepened_pv_depends_on_artificial_or_external_move:" +
+                                                (!ds_pv_err.empty() ? ds_pv_err : dl_pv_err);
+                    return FinalizeResult(std::move(out), input);
+                }
+            }
+
             if (!keep_original) {
                 BitMask361 deep_strict_w;
                 BitMask361 deep_lenient_w;

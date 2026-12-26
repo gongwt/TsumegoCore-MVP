@@ -44,6 +44,17 @@ struct StagePerfCounters {
     uint64_t queue_ms = 0;
 };
 
+struct QueryPerfRecord {
+    std::string query_id;
+    std::string budget_stage; // root_probe | focus_refill | tier2 | fallback (frozen schema stage)
+    std::string exec_stage;   // tier1_probes | stability_deepening | tier2_verification | classification_and_ko_sente | fallback_sweep
+    std::string probe_id;     // strict | lenient | equal
+    uint32_t visits = 0;
+    uint32_t elapsed_ms = 0;
+    std::optional<uint32_t> queue_ms;
+    std::string queue_ms_reason; // measured_submit_to_dispatch_ms | not_reported_by_engine_client | not_captured_by_proxy
+};
+
 struct SolverStagePerfStats {
     StagePerfCounters root_rule_check;
     StagePerfCounters framing;
@@ -56,6 +67,7 @@ struct SolverStagePerfStats {
     uint64_t tt_hits = 0;
     uint64_t tt_misses = 0;
     uint32_t f1_analyze_calls = 0;
+    std::vector<QueryPerfRecord> query_records;
 };
 
 struct KataGoFramedSolverOptions {

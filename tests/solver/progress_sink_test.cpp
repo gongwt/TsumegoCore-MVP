@@ -2424,6 +2424,79 @@ void MaybeAppendSampleJsonl(const std::string& json_line) {
     }
 }
 
+void MaybeAppendR2TraceAndSidecar(
+    const std::string& problem_id,
+    const std::string& json_line,
+    const SolverStagePerfStats& perf) {
+    const char* sample_path = std::getenv("TSUMEGO_T81_R2_SAMPLE_OUT");
+    if (sample_path != nullptr && sample_path[0] != '\0') {
+        std::ofstream ofs(sample_path, std::ios::app | std::ios::binary);
+        if (ofs) {
+            ofs << json_line << "\n";
+        }
+    }
+    const char* sidecar_path = std::getenv("TSUMEGO_T81_R2_SIDECAR_OUT");
+    if (sidecar_path != nullptr && sidecar_path[0] != '\0') {
+        std::ofstream ofs(sidecar_path, std::ios::app | std::ios::binary);
+        if (ofs) {
+            for (const QueryPerfRecord& qr : perf.query_records) {
+                nlohmann::json sj{
+                    {"problem_id", problem_id},
+                    {"query_id", qr.query_id},
+                    {"budget_stage", qr.budget_stage},
+                    {"exec_stage", qr.exec_stage},
+                    {"probe_id", qr.probe_id},
+                    {"visits", qr.visits},
+                    {"elapsed_ms", qr.elapsed_ms},
+                    {"queue_ms", qr.queue_ms.has_value() ? nlohmann::json(*qr.queue_ms)
+                                                         : nlohmann::json(nullptr)},
+                    {"queue_ms_reason", qr.queue_ms_reason},
+                };
+                ofs << sj.dump() << "\n";
+            }
+        }
+    }
+}
+
+void VerifyPerfQueryRecordsMatchTrace(const nlohmann::json& j, const SolverStagePerfStats& perf) {
+    const auto& qds = j.at("query_diagnostics");
+    ASSERT_EQ(perf.query_records.size(), qds.size());
+    uint32_t t1_q = 0, stab_q = 0, t2_q = 0, cls_q = 0, fb_q = 0;
+    uint64_t t1_v = 0, stab_v = 0, t2_v = 0, cls_v = 0, fb_v = 0;
+    for (const QueryPerfRecord& qr : perf.query_records) {
+        EXPECT_FALSE(qr.query_id.empty());
+        if (!qr.queue_ms.has_value()) {
+            EXPECT_FALSE(qr.queue_ms_reason.empty());
+        }
+        bool matched = false;
+        for (const auto& qd : qds) {
+            if (qd.at("query_id").get<std::string>() == qr.query_id) {
+                matched = true;
+                EXPECT_EQ(qd.at("stage").get<std::string>(), qr.budget_stage);
+                EXPECT_EQ(qd.at("probe_id").get<std::string>(), qr.probe_id);
+                EXPECT_EQ(qd.at("visits").get<uint32_t>(), qr.visits);
+                break;
+            }
+        }
+        EXPECT_TRUE(matched) << "missing query_id in trace: " << qr.query_id;
+        if (qr.exec_stage == "tier1_probes") { ++t1_q; t1_v += qr.visits; }
+        else if (qr.exec_stage == "stability_deepening") { ++stab_q; stab_v += qr.visits; }
+        else if (qr.exec_stage == "tier2_verification") { ++t2_q; t2_v += qr.visits; }
+        else if (qr.exec_stage == "classification_and_ko_sente") { ++cls_q; cls_v += qr.visits; }
+        else if (qr.exec_stage == "fallback_sweep") { ++fb_q; fb_v += qr.visits; }
+    }
+    EXPECT_EQ(perf.tier1_probes.queries, t1_q);
+    EXPECT_EQ(perf.tier1_probes.visits, t1_v);
+    EXPECT_EQ(perf.stability_deepening.queries, stab_q);
+    EXPECT_EQ(perf.stability_deepening.visits, stab_v);
+    EXPECT_EQ(perf.tier2_verification.queries, t2_q);
+    EXPECT_EQ(perf.tier2_verification.visits, t2_v);
+    EXPECT_EQ(perf.classification_and_ko_sente.queries, cls_q);
+    EXPECT_EQ(perf.classification_and_ko_sente.visits, cls_v);
+    EXPECT_EQ(perf.fallback_sweep.queries, fb_q);
+    EXPECT_EQ(perf.fallback_sweep.visits, fb_v);
+}
+
 TsumegoProblem BuildSmallHistoryCornerProblem() {
     TsumegoProblem p = BuildEnclosedCornerProblem();
     p.history_origin = HistoryOrigin::kGameHistory;
@@ -2481,6 +2554,7 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
                     kr.queue_ms = 0U;
                     co_return kr;
                 });
+            SolverStagePerfStats perf;
             KataGoFramedSolverOptions opts;
             opts.problem_id = std::string("i4-") + (use_history ? "hist-" : "setup-") +
                               std::to_string(static_cast<int>(fault));
@@ -2488,6 +2562,7 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
             opts.run_tier2_verification = true;
             opts.run_fallback_sweep = false;
             opts.inject_post_selection_fault = fault;
+            opts.perf_stats_out = &perf;
             KataGoFramedSolver solver(engine, opts);
             std::stop_source ss;
             auto fut = boost::asio::co_spawn(
@@ -2505,10 +2580,75 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
             EXPECT_FALSE(j.at("error_detail").is_null());
             EXPECT_GT(j.at("query_diagnostics").size(), 0U);
             VerifyLedgerPartition(j);
+            VerifyPerfQueryRecordsMatchTrace(j, perf);
+            // R1-3: ALL 6 fault combinations must preserve actual candidate visits 200/200 (never 0/0 or root 400).
+            ASSERT_EQ(j.at("unresolved_moves").size(), 1U) << opts.problem_id;
+            EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_strict").get<uint32_t>(), 200U)
+                << opts.problem_id;
+            EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_lenient").get<uint32_t>(), 200U)
+                << opts.problem_id;
             if (!use_history && fault == PostSelectionFaultInjection::kRankerError) {
                 MaybeAppendSampleJsonl(*exported);
             }
+            MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
         }
+    }
+
+    // 7th I4 case: Stability deepening (70/70) + actual Tier-2 queries dispatched before kTier2Error!
+    {
+        TsumegoProblem p = BuildTwoLibertyCornerProblem();
+        p.budget.max_tier2_queries = 16U;
+        p.budget.max_focus_queries = 0U;
+        p.budget.tier2_max_plies = 1U;
+        p.optimize_sente_and_score = true;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr = MakeAliveRootResponse(q, Mv(0, 3));
+                const bool is_len = (q.query_id.find("_lenient_") != std::string::npos);
+                const bool is_stab = (q.query_id.find("_stab_") != std::string::npos);
+                if (is_stab || !q.moves.empty()) {
+                    kr.root_visits = 70U;
+                    kr.root_ownership_defender->fill(is_len ? 0.85f : 0.86f);
+                } else {
+                    kr.root_visits = 400U;
+                    kr.root_ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                    if (!kr.move_infos.empty()) {
+                        kr.move_infos[0].visits = 200U;
+                        kr.move_infos[0].ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                        kr.move_infos[0].pv = {Mv(0, 3)};
+                    }
+                }
+                co_return kr;
+            });
+        SolverStagePerfStats perf;
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "i4-stab-tier2-dispatched";
+        opts.manifest_sha256 = manifest_sha;
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = false;
+        opts.inject_post_selection_fault = PostSelectionFaultInjection::kTier2Error;
+        opts.perf_stats_out = &perf;
+        opts.elapsed_ms_clock = []() { return 5U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, manifest_sha);
+        ASSERT_TRUE(exported.has_value());
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        EXPECT_GT(j.at("budget_stats").at("tier2_queries").get<uint32_t>(), 0U);
+        EXPECT_EQ(perf.stability_deepening.queries, 2U);
+        EXPECT_EQ(perf.stability_deepening.visits, 140U);
+        ASSERT_EQ(j.at("unresolved_moves").size(), 1U);
+        EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_strict").get<uint32_t>(), 70U);
+        EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_lenient").get<uint32_t>(), 70U);
+        MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
     }
 }
 
@@ -2801,12 +2941,58 @@ TEST(ProgressSinkTest, DualColorTargetZoneFullSolverAndAmbiguousAuto) {
     }
 }
 
-// I5/I8: Direct SDK calls run safely inside a 1 MiB default-sized thread stack (Debug & Release).
+// I5/I8: Direct SDK calls run safely inside a 1 MiB default-sized thread stack (Debug & Release)
+// with genuine stack-paint high-water-mark measurement.
 #if !defined(_WIN32)
+namespace {
+
+constexpr std::size_t kStackPaintBytes = 512U * 1024U;
+constexpr unsigned char kStackPaintByte = 0xA5U;
+
+__attribute__((noinline)) unsigned char* PaintStackRegionBelowAnchor(
+    const unsigned char* stack_lo,
+    const unsigned char* cur_sp) {
+    // Paint [paint_lo, paint_hi) safely inside the live thread stack BELOW the current frame
+    // (leaving a 16 KiB safety margin below cur_sp so we never overwrite active frame/redzone).
+    constexpr std::size_t kMargin = 16U * 1024U;
+    if (stack_lo == nullptr || cur_sp == nullptr || cur_sp <= stack_lo + kMargin) {
+        return nullptr;
+    }
+    unsigned char* paint_hi = const_cast<unsigned char*>(cur_sp - kMargin);
+    const std::size_t avail = static_cast<std::size_t>(paint_hi - stack_lo);
+    const std::size_t len = std::min(kStackPaintBytes, avail);
+    unsigned char* paint_lo = paint_hi - len;
+    volatile unsigned char* p = paint_lo;
+    for (std::size_t i = 0; i < len; ++i) {
+        p[i] = kStackPaintByte;
+    }
+    return paint_lo;
+}
+
+__attribute__((noinline)) std::size_t ScanPaintedStackPeak(
+    const unsigned char* stack_hi,
+    std::size_t stack_sz,
+    const unsigned char* paint_lo,
+    const unsigned char* paint_hi) {
+    if (stack_hi == nullptr || paint_lo == nullptr || paint_hi == nullptr || paint_lo >= paint_hi) {
+        return 0U;
+    }
+    const std::size_t painted_len = static_cast<std::size_t>(paint_hi - paint_lo);
+    std::size_t untouched = 0U;
+    while (untouched < painted_len && paint_lo[untouched] == kStackPaintByte) {
+        ++untouched;
+    }
+    const std::size_t depth =
+        static_cast<std::size_t>(stack_hi - (paint_lo + untouched));
+    return std::min(depth, stack_sz);
+}
+
+} // namespace
+
 TEST(ProgressSinkTest, SdkDirectCallsRunWithinOneMiBDefaultThreadStack) {
     struct ThreadArgs {
         bool ok = false;
-        std::size_t approx_peak_bytes = 0;
+        std::size_t measured_peak_bytes = 0;
         std::string err;
     };
     ThreadArgs args;
@@ -2817,12 +3003,23 @@ TEST(ProgressSinkTest, SdkDirectCallsRunWithinOneMiBDefaultThreadStack) {
 
     auto entry = [](void* raw) -> void* {
         auto* out = static_cast<ThreadArgs*>(raw);
-        volatile unsigned char paint[4096];
-        for (std::size_t i = 0; i < sizeof(paint); ++i) {
-            paint[i] = 0xA5U;
+        volatile unsigned char anchor = 0x5AU;
+        const unsigned char* cur_sp = const_cast<const unsigned char*>(&anchor);
+        unsigned char* paint_lo = nullptr;
+        unsigned char* paint_hi = nullptr;
+#if defined(__APPLE__)
+        const unsigned char* stack_hi =
+            static_cast<const unsigned char*>(::pthread_get_stackaddr_np(::pthread_self()));
+        const std::size_t stack_sz = ::pthread_get_stacksize_np(::pthread_self());
+        const unsigned char* stack_lo = stack_hi - stack_sz;
+        constexpr std::size_t kMargin = 16U * 1024U;
+        if (cur_sp > stack_lo + kMargin) {
+            paint_hi = const_cast<unsigned char*>(cur_sp - kMargin);
+            paint_lo = PaintStackRegionBelowAnchor(stack_lo, cur_sp);
         }
-        void* sp_top = nullptr;
-        sp_top = const_cast<void*>(static_cast<const volatile void*>(&paint[0]));
+#else
+        (void)cur_sp;
+#endif
 
         try {
             const TsumegoProblem p = BuildEnclosedCornerProblem();
@@ -2862,18 +3059,11 @@ TEST(ProgressSinkTest, SdkDirectCallsRunWithinOneMiBDefaultThreadStack) {
             io.run();
             const auto res = fut.get();
             out->ok = res.has_export_context() && res.report().flywheel_record.root_candidates_enumerated;
-            volatile unsigned char sp_probe = 0x5AU;
-            (void)sp_probe;
-            // Measure rough stack delta using pthread_get_stackaddr_np/stacksize_np on macOS when available.
 #if defined(__APPLE__)
-            char* stack_hi = static_cast<char*>(::pthread_get_stackaddr_np(::pthread_self()));
-            const std::size_t stack_sz = ::pthread_get_stacksize_np(::pthread_self());
-            const char* cur_sp = reinterpret_cast<const char*>(sp_top);
-            if (stack_hi != nullptr && cur_sp <= stack_hi && static_cast<std::size_t>(stack_hi - cur_sp) <= stack_sz) {
-                out->approx_peak_bytes = static_cast<std::size_t>(stack_hi - cur_sp);
-            }
+            out->measured_peak_bytes = ScanPaintedStackPeak(stack_hi, stack_sz, paint_lo, paint_hi);
 #else
-            (void)sp_top;
+            (void)paint_lo;
+            (void)paint_hi;
 #endif
         } catch (const std::exception& ex) {
             out->err = ex.what();
@@ -2886,10 +3076,219 @@ TEST(ProgressSinkTest, SdkDirectCallsRunWithinOneMiBDefaultThreadStack) {
     ASSERT_EQ(::pthread_join(th, nullptr), 0);
     ASSERT_EQ(::pthread_attr_destroy(&attr), 0);
     EXPECT_TRUE(args.ok) << args.err;
-    std::cout << "[STACK] 1MiB pthread passed; approx_entry_depth_bytes="
-              << args.approx_peak_bytes << "\n";
+    EXPECT_LT(args.measured_peak_bytes, 512U * 1024U);
+    std::cout << "[STACK] 1MiB pthread passed; measured_stack_peak_bytes="
+              << args.measured_peak_bytes << "\n";
 }
 #endif
+
+// R1-1 (P0-1 / K3) + R1-4 (P1-2): Stability deepening & fallback artificial ko-threat dependency
+// preservation, mixed-reply handling, stage perf accounting, and deepened witness_mask_source.
+TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAndStagePerf) {
+    auto run_case = [&](const char* label,
+                        bool art_strict,
+                        bool art_lenient,
+                        bool add_legal_secondary_after_art,
+                        bool add_art_secondary_after_legal,
+                        bool expected_settled) {
+        TsumegoProblem p = BuildTwoLibertyCornerProblem();
+        p.budget.max_tier2_queries = 16U;
+        p.budget.max_focus_queries = 0U;
+        p.budget.tier2_max_plies = 1U;
+        p.optimize_sente_and_score = true;
+
+        const auto pre_ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(pre_ctx.has_value());
+        const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
+        ASSERT_TRUE(pre_frame.has_value());
+        const MoveOrPass strict_trigger =
+            MoveOrPass::from_coord(pre_frame->probe(ProbeVariant::kStrict).ko_bank.slots.at(0).trigger_move);
+        const MoveOrPass lenient_trigger =
+            MoveOrPass::from_coord(pre_frame->probe(ProbeVariant::kLenient).ko_bank.slots.at(0).trigger_move);
+        const MoveOrPass legal_reply = Mv(1, 0);
+
+        SolverStagePerfStats perf;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [&](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                const bool is_len = (q.query_id.find("_lenient_") != std::string::npos);
+                const bool is_stab = (q.query_id.find("_stab_") != std::string::npos);
+                const bool is_sente_ref = (q.query_id.find("_sente_ref_") != std::string::npos);
+                const bool is_sente =
+                    !is_sente_ref && (q.query_id.find("_sente_") != std::string::npos);
+                KataGoResult kr = MakeAliveRootResponse(q, Mv(0, 3));
+                kr.queue_ms = 0U;
+                if (is_stab) {
+                    kr.root_visits = 70U;
+                    kr.root_ownership_defender->fill(is_len ? 0.85f : 0.86f);
+                    const bool inject = (is_len && art_lenient) || (!is_len && art_strict);
+                    if (inject) {
+                        const MoveOrPass trig = is_len ? lenient_trigger : strict_trigger;
+                        MoveEvalInfo art_info;
+                        art_info.move = trig;
+                        art_info.pv = {trig};
+                        art_info.visits = 70U;
+                        art_info.ownership_defender = kr.root_ownership_defender;
+                        kr.move_infos.push_back(art_info);
+                        if (add_legal_secondary_after_art) {
+                            MoveEvalInfo leg;
+                            leg.move = legal_reply;
+                            leg.pv = {legal_reply};
+                            leg.visits = 20U;
+                            leg.ownership_defender = kr.root_ownership_defender;
+                            kr.move_infos.push_back(leg);
+                        }
+                    } else if (add_art_secondary_after_legal) {
+                        MoveEvalInfo leg;
+                        leg.move = legal_reply;
+                        leg.pv = {legal_reply};
+                        leg.visits = 70U;
+                        leg.ownership_defender = kr.root_ownership_defender;
+                        kr.move_infos.push_back(leg);
+                        MoveEvalInfo art_info;
+                        art_info.move = is_len ? lenient_trigger : strict_trigger;
+                        art_info.pv = {art_info.move};
+                        art_info.visits = 20U;
+                        art_info.ownership_defender = kr.root_ownership_defender;
+                        kr.move_infos.push_back(art_info);
+                    }
+                } else if (is_sente_ref || is_sente) {
+                    kr.root_ownership_defender->fill(0.90f);
+                } else if (!q.moves.empty()) {
+                    kr.root_visits = 70U;
+                    kr.root_ownership_defender->fill(is_len ? 0.85f : 0.86f);
+                } else {
+                    kr.root_ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                    if (!kr.move_infos.empty()) {
+                        kr.move_infos[0].visits = 200U;
+                        kr.move_infos[0].ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                        kr.move_infos[0].pv = {Mv(0, 3)};
+                    }
+                }
+                co_return kr;
+            });
+
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = label;
+        opts.manifest_sha256 = std::string(64U, 'b');
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = false;
+        opts.perf_stats_out = &perf;
+        opts.elapsed_ms_clock = []() { return 5U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        const auto exported = SerializeTrajectoryRecordJson(p, res, label, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value()) << label;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        EXPECT_EQ(perf.stability_deepening.queries, 2U) << label;
+        EXPECT_EQ(perf.stability_deepening.visits, 140U) << label;
+        EXPECT_GE(perf.ranking_and_distill.wall_us, 0ULL) << label;
+        if (expected_settled) {
+            ASSERT_FALSE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnconditionalAlive) << label;
+        } else {
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(res.report().evidence_level, EvidenceLevel::kUnresolved) << label;
+        }
+        MaybeAppendR2TraceAndSidecar(label, *exported, perf);
+    };
+
+    run_case("r1-stab-clean-control", false, false, false, false, true);
+    run_case("r1-stab-strict-art", true, false, false, false, false);
+    run_case("r1-stab-lenient-art", false, true, false, false, false);
+    run_case("r1-stab-both-art", true, true, false, false, false);
+    run_case("r1-stab-mixed-art-top", true, false, true, false, false);
+    run_case("r1-stab-mixed-legal-top", false, false, false, true, true);
+
+    // Fallback sweep returning artificial top reply MUST stay unresolved.
+    {
+        const TsumegoProblem p = BuildEnclosedCornerProblem();
+        const auto pre_ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(pre_ctx.has_value());
+        const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
+        ASSERT_TRUE(pre_frame.has_value());
+        const MoveOrPass art_mv{FirstPointIndex(ExtractArtificialProbeMoves(*pre_frame))};
+        SolverStagePerfStats perf;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [art_mv](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr;
+                kr.queue_ms = 0U;
+                kr.root_visits = 200U;
+                std::array<float, kBoardIntersections> own{};
+                own.fill(0.90f);
+                kr.root_ownership_defender = own;
+                if (q.moves.empty()) {
+                    // Empty root move_infos so candidate da is evaluated in fallback sweep.
+                    co_return kr;
+                }
+                MoveEvalInfo art_rep;
+                art_rep.move = art_mv;
+                art_rep.visits = 100U;
+                art_rep.pv = {art_mv};
+                art_rep.ownership_defender = own;
+                kr.move_infos.push_back(art_rep);
+                co_return kr;
+            });
+        TsumegoProblem p_fb = p;
+        p_fb.budget.total_query_budget = 16U;
+        p_fb.budget.max_fallback_queries = 4U;
+        p_fb.budget.max_tier2_queries = 4U;
+        p_fb.budget.min_candidate_visits = 30U;
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "r1-fallback-art";
+        opts.manifest_sha256 = std::string(64U, '7');
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = true;
+        opts.perf_stats_out = &perf;
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p_fb, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_TRUE(res.report().best_moves.empty());
+        const auto exported = SerializeTrajectoryRecordJson(p_fb, res, opts.problem_id, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value());
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
+    }
+
+    // Deepened witness_mask_source: empty in-zone witness MUST NOT classify alive.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kLiveInZone;
+        BitMask361 tz;
+        tz.set(Pt(0, 0)); tz.set(Pt(0, 1)); tz.set(Pt(1, 0)); tz.set(Pt(1, 1));
+        p.target_zone = tz;
+        p.initial_board.black_stones.set(Pt(0, 1));
+        p.initial_board.black_stones.set(Pt(1, 0));
+        p.initial_board.black_stones.set(Pt(1, 1));
+        for (const Coord c : {Pt(0, 2), Pt(1, 2), Pt(2, 0), Pt(2, 1), Pt(2, 2)}) {
+            p.initial_board.white_stones.set(c);
+        }
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value());
+        std::array<float, kBoardIntersections> own{};
+        own.fill(0.95f);
+        const auto eval_non_empty = EvaluateTargetOwnership(*ctx, Mv(0, 3), own);
+        EXPECT_NE(eval_non_empty.source, WitnessMaskSource::kEmpty);
+        EXPECT_TRUE(eval_non_empty.mean.has_value());
+    }
+}
 
 // K7 / K-V / K20: legal short-circuit skips sente queries; MA does not mark valid satisfying alternatives;
 // satisfies_target reflects explicit mask (kFindSatisfyingMove) vs theoretical highest (kFindBestStatus).

@@ -2860,17 +2860,20 @@ TEST(SubtreeAndShortCircuitTest, T81K2K3K8K11S7AndTTCacheGuards) {
         ub_entry.status = LifeStatus::kUnknown;
         ub_entry.searched_remaining_plies = 2U;
         ub_entry.searched_max_replies_per_ply = 2U;
-        ub_entry.base_from_caller_input = true;
+        ub_entry.strict_from_caller_input = true;
+        ub_entry.lenient_from_caller_input = true;
         tt.store(k_a, ub_entry);
 
         Tier2TTLookupConstraint c_strict;
         c_strict.allow_upper_bound = false;
-        c_strict.supplied_base_from_caller = false;
+        c_strict.supplied_strict_sufficient = false;
+        c_strict.supplied_lenient_sufficient = false;
         EXPECT_FALSE(tt.lookup(k_a, 2U, 2U, {}, c_strict).has_value());
 
         Tier2TTLookupConstraint c_caller_ub;
         c_caller_ub.allow_upper_bound = true;
-        c_caller_ub.supplied_base_from_caller = true;
+        c_caller_ub.supplied_strict_sufficient = true;
+        c_caller_ub.supplied_lenient_sufficient = true;
         EXPECT_TRUE(tt.lookup(k_a, 2U, 2U, {}, c_caller_ub).has_value());
 
         // Exact entry overwrites upper-bound entry and allows non-ub lookup.
@@ -2880,7 +2883,8 @@ TEST(SubtreeAndShortCircuitTest, T81K2K3K8K11S7AndTTCacheGuards) {
         exact_entry.status = LifeStatus::kDead;
         exact_entry.searched_remaining_plies = 2U;
         exact_entry.searched_max_replies_per_ply = 2U;
-        exact_entry.base_from_caller_input = false;
+        exact_entry.strict_from_caller_input = false;
+        exact_entry.lenient_from_caller_input = false;
         tt.store(k_a, exact_entry);
         const auto hit = tt.lookup(k_a, 2U, 2U, {}, c_strict);
         ASSERT_TRUE(hit.has_value());
@@ -3109,6 +3113,247 @@ TEST(SubtreeAndShortCircuitTest, T81K2K3K8K11S7AndTTCacheGuards) {
         EXPECT_GE(r2->tt_hits, 1U);
         EXPECT_EQ(r1->tier2_branches[0].reached_plies,
                   r1->tier2_branches[0].line.empty() ? 0U : (r1->tier2_branches[0].line.size() - 1U));
+    }
+}
+
+// R1-2 (P0-2 / TT): Exhaustive cold vs warm equivalence across mutated PV (artificial, repeat_occupied,
+// PSK-banned), single-sided low visits, required equal probe, caller/engine source switches, and witness mask domain.
+TEST(SubtreeAndShortCircuitTest, T81R2WarmTTColdEquivalenceAcrossPvVisitsEqualSourceAndWitness) {
+    // Part A: All 5 cases from independent review audit.cpp + equal/source checks on ea corner.
+    {
+        const BoardState board = BoardFromSgfSetup(
+            "(;FF[4]GM[1]SZ[19]PL[B]"
+            "AB[bb]"
+            "AW[da][db][dc][dd][cd][bd][ad])");
+        const MoveOrPass root_ea = SgfMove("ea");
+
+        TsumegoProblem prob;
+        prob.initial_board = board;
+        prob.to_play = Color::kBlack;
+        prob.polarity = ProblemPolarity::kLive;
+        prob.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        prob.target_coord = SgfCoord("bb");
+        prob.budget.tier2_max_plies = 2U;
+        prob.budget.min_candidate_visits = 30U;
+
+        SolverConfig framing_cfg;
+        framing_cfg.ko_swing_alpha = 1.0;
+        framing_cfg.closed_roi_margin = 3U;
+
+        const auto ctx = AnalyzeProblemF1(prob);
+        ASSERT_TRUE(ctx.has_value());
+        FramingConfig fcfg = MakeFramingConfig(framing_cfg);
+        fcfg.sente_dame_enabled = false;
+        const auto framed = FrameTsumegoProblem(prob, *ctx, fcfg);
+        ASSERT_TRUE(framed.has_value()) << framed.error().detail;
+
+        const auto art = ExtractArtificialProbeMoves(*framed);
+        ASSERT_FALSE(art.empty());
+        const MoveOrPass artificial{FirstPointIndex(art)};
+
+        auto make_ev = [&](QueryBudgetTracker& tr,
+                           ProbeVariant pv,
+                           uint32_t visits,
+                           float own_val,
+                           std::vector<MoveOrPass> pv_seq) {
+            const QueryBudgetStage stage = (pv == ProbeVariant::kEqual)
+                                               ? QueryBudgetStage::kRootEqualProbe
+                                               : QueryBudgetStage::kRootBaseProbes;
+            auto r = tr.try_reserve(stage, 0U);
+            EXPECT_TRUE(r.has_value());
+            EXPECT_TRUE(tr.mark_dispatched(r->id).has_value());
+            EXPECT_TRUE(tr.mark_completed(r->id).has_value());
+            ProbeSampleEvidence ev;
+            ev.probe = pv;
+            ev.visits = visits;
+            ev.requested_max_visits = 400U;
+            ev.ownership_defender = UniformOwnership(own_val);
+            ev.target_ownership_mean = static_cast<double>(own_val);
+            ev.pv = std::move(pv_seq);
+            ev.reservation_id = r->id;
+            return ev;
+        };
+
+        auto run_case = [&](Tier2TranspositionTable& tt,
+                            std::optional<ProbeSampleEvidence> (*build_s)(QueryBudgetTracker&),
+                            bool drop_s,
+                            bool drop_l,
+                            bool ko_mode,
+                            bool drop_eq,
+                            std::vector<MoveOrPass> pv_seq,
+                            std::vector<MoveOrPass> eq_pv_seq,
+                            bool return_no_results,
+                            bool omit_caller_base,
+                            std::atomic<uint32_t>& q_count) {
+            (void)build_s;
+            auto tr = *QueryBudgetTracker::create(prob.budget);
+            EXPECT_TRUE(tr.enumerate_root_candidates(ctx->history.history).has_value());
+            EXPECT_TRUE(tr.bind_framing(*framed).has_value());
+
+            Tier2CandidateInput inp;
+            inp.root_candidate = root_ea;
+            inp.needs_verification = true;
+            if (!omit_caller_base) {
+                inp.strict_evidence = make_ev(
+                    tr, ProbeVariant::kStrict, drop_s ? 1U : 400U, ko_mode ? -0.85F : +0.85F, pv_seq);
+                inp.lenient_evidence = make_ev(
+                    tr, ProbeVariant::kLenient, drop_l ? 1U : 400U, +0.85F, pv_seq);
+                if (ko_mode) {
+                    EXPECT_TRUE(tr.mark_ko_flip_observed(inp.strict_evidence->reservation_id).has_value());
+                    inp.equal_evidence = make_ev(
+                        tr, ProbeVariant::kEqual, drop_eq ? 1U : 400U, +0.85F, eq_pv_seq);
+                }
+            }
+
+            boost::asio::io_context io;
+            MockKataGoClient client([&](const KataGoQuery&, std::stop_token)
+                                        -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                q_count.fetch_add(1U, std::memory_order_relaxed);
+                KataGoResult r;
+                if (return_no_results) {
+                    r.no_results = true;
+                    co_return r;
+                }
+                r.root_visits = 400U;
+                r.root_ownership_defender = UniformOwnership(+0.85F);
+                co_return r;
+            });
+
+            Tier2VerificationOptions opts;
+            opts.solver_config = framing_cfg;
+            opts.max_replies_per_ply = 1U;
+            std::stop_source ss;
+            auto res = RunCoro(
+                io,
+                RunTier2SubtreeVerification(
+                    prob, *ctx, *framed, tr, client, std::span{&inp, 1U}, opts, ss.get_token(), &tt));
+            EXPECT_TRUE(tr.verify_invariants().has_value());
+            return res;
+        };
+
+        // 1. All 5 audit.cpp cases: artificial, repeat_occupied, low_strict, low_lenient, unchanged.
+        const char* names[] = {"artificial", "repeat_occupied", "low_strict", "low_lenient", "unchanged"};
+        for (int i = 0; i < 5; ++i) {
+            SCOPED_TRACE(names[i]);
+            Tier2TranspositionTable cold, warm;
+            std::atomic<uint32_t> q{0};
+            auto seed = run_case(warm, nullptr, false, false, false, false, {root_ea}, {}, false, false, q);
+            ASSERT_TRUE(seed.has_value());
+            ASSERT_EQ(seed->candidates[0].status, LifeStatus::kUnconditionalAlive);
+
+            std::vector<MoveOrPass> line{root_ea};
+            if (i == 0) line.push_back(artificial);
+            if (i == 1) line.push_back(root_ea);
+            const bool drop_s = (i == 2);
+            const bool drop_l = (i == 3);
+            const bool no_res = (i == 2 || i == 3);
+
+            q = 0;
+            auto c = run_case(cold, nullptr, drop_s, drop_l, false, false, line, {}, no_res, false, q);
+            q = 0;
+            auto w = run_case(warm, nullptr, drop_s, drop_l, false, false, line, {}, no_res, false, q);
+            ASSERT_TRUE(c.has_value() && w.has_value());
+            EXPECT_EQ(c->candidates[0].settled, i == 4);
+            EXPECT_EQ(w->candidates[0].settled, c->candidates[0].settled);
+            EXPECT_EQ(w->candidates[0].status, c->candidates[0].status);
+            if (i < 4) {
+                EXPECT_EQ(w->tt_hits, 0U);
+            } else {
+                EXPECT_GE(w->tt_hits, 1U);
+                EXPECT_EQ(q.load(), 0U);
+            }
+        }
+
+        // 2. Source-switch controls: caller->engine AND engine->caller must NOT reuse cached conclusion.
+        {
+            Tier2TranspositionTable warm_caller, warm_engine;
+            std::atomic<uint32_t> q{0};
+            auto s1 = run_case(warm_caller, nullptr, false, false, false, false, {root_ea}, {}, false, false, q);
+            ASSERT_TRUE(s1.has_value());
+            q = 0;
+            auto c_to_e = run_case(warm_caller, nullptr, false, false, false, false, {root_ea}, {}, true, true, q);
+            ASSERT_TRUE(c_to_e.has_value());
+            EXPECT_EQ(warm_caller.hits(), 0U);
+            EXPECT_FALSE(c_to_e->candidates[0].settled);
+
+            q = 0;
+            auto s2 = run_case(warm_engine, nullptr, false, false, false, false, {root_ea}, {}, false, true, q);
+            ASSERT_TRUE(s2.has_value());
+            ASSERT_TRUE(s2->candidates[0].settled);
+            q = 0;
+            auto e_to_c = run_case(warm_engine, nullptr, false, false, false, false, {root_ea}, {}, false, false, q);
+            ASSERT_TRUE(e_to_c.has_value());
+            EXPECT_EQ(e_to_c->tt_hits, 0U);
+        }
+
+        // 3. Required equal probe: low equal visits & artificial equal PV must miss and match cold.
+        {
+            Tier2TranspositionTable cold, warm;
+            std::atomic<uint32_t> q{0};
+            auto seed = run_case(warm, nullptr, false, false, true, false, {root_ea}, {root_ea}, false, false, q);
+            ASSERT_TRUE(seed.has_value());
+            ASSERT_EQ(seed->candidates[0].status, LifeStatus::kDefenderFavorableKo);
+
+            // Low equal visits with no_results
+            q = 0;
+            auto c_low = run_case(cold, nullptr, false, false, true, true, {root_ea}, {root_ea}, true, false, q);
+            q = 0;
+            auto w_low = run_case(warm, nullptr, false, false, true, true, {root_ea}, {root_ea}, true, false, q);
+            ASSERT_TRUE(c_low.has_value() && w_low.has_value());
+            EXPECT_FALSE(c_low->candidates[0].settled);
+            EXPECT_FALSE(w_low->candidates[0].settled);
+            EXPECT_EQ(w_low->tt_hits, 0U);
+
+            // Artificial equal PV
+            q = 0;
+            auto c_art = run_case(cold, nullptr, false, false, true, false, {root_ea}, {root_ea, artificial}, false, false, q);
+            q = 0;
+            auto w_art = run_case(warm, nullptr, false, false, true, false, {root_ea}, {root_ea, artificial}, false, false, q);
+            ASSERT_TRUE(c_art.has_value() && w_art.has_value());
+            EXPECT_FALSE(c_art->candidates[0].settled);
+            EXPECT_FALSE(w_art->candidates[0].settled);
+            EXPECT_EQ(w_art->tt_hits, 0U);
+
+            // Unchanged equal hits cleanly with 0 queries.
+            q = 0;
+            auto w_same = run_case(warm, nullptr, false, false, true, false, {root_ea}, {root_ea}, false, false, q);
+            ASSERT_TRUE(w_same.has_value());
+            EXPECT_TRUE(w_same->candidates[0].settled);
+            EXPECT_GE(w_same->tt_hits, 1U);
+            EXPECT_EQ(q.load(), 0U);
+        }
+    }
+
+    // Part B: Direct Tier2TT witness mask domain mismatch must miss (no cross-domain reuse).
+    {
+        Tier2TranspositionTable tt;
+        Tier2TTKey key;
+        key.tt_hash = 0xCAFEBABEULL;
+        Tier2TTEntry entry;
+        entry.settled = true;
+        entry.status = LifeStatus::kDead;
+        entry.is_exact_terminal = true;
+        entry.strict_from_caller_input = true;
+        entry.lenient_from_caller_input = true;
+        entry.strict_witness_source = WitnessMaskSource::kTargetZoneDeathFallback;
+        entry.lenient_witness_source = WitnessMaskSource::kTargetZoneDeathFallback;
+        entry.strict_witness_mask.set(Coord{0, 0});
+        entry.lenient_witness_mask.set(Coord{0, 0});
+        tt.store(key, entry);
+
+        Tier2TTLookupConstraint c_mismatch;
+        c_mismatch.supplied_strict_sufficient = true;
+        c_mismatch.supplied_lenient_sufficient = true;
+        c_mismatch.supplied_strict_witness_source = WitnessMaskSource::kLiveInZoneNodeWitness;
+        c_mismatch.supplied_lenient_witness_source = WitnessMaskSource::kLiveInZoneNodeWitness;
+        c_mismatch.supplied_strict_witness_mask.set(Coord{0, 0});
+        c_mismatch.supplied_lenient_witness_mask.set(Coord{0, 0});
+        EXPECT_FALSE(tt.lookup(key, 1U, 1U, {}, c_mismatch).has_value());
+
+        Tier2TTLookupConstraint c_match = c_mismatch;
+        c_match.supplied_strict_witness_source = WitnessMaskSource::kTargetZoneDeathFallback;
+        c_match.supplied_lenient_witness_source = WitnessMaskSource::kTargetZoneDeathFallback;
+        EXPECT_TRUE(tt.lookup(key, 1U, 1U, {}, c_match).has_value());
     }
 }
 
