@@ -3127,17 +3127,10 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                                     chooser_is_solver ? std::max(ans_d, ign_d)
                                                       : std::min(ans_d, ign_d);
 
-                                // K10: Do NOT equate prefix length with approach ko plies. Only emit 0
-                                // when single-step ko resolution is deterministically proven settled;
-                                // otherwise leave std::nullopt (unmeasured).
-                                SurvivalTracker direct_resolve = ks.ko_tracker;
-                                const bool direct_resolved =
-                                    direct_resolve.play(MoveOrPass::pass()).has_value() &&
-                                    direct_resolve.play(ks.ko_resolve_move).has_value() &&
-                                    EvaluateOriginalBoardProof(direct_resolve).has_value() &&
-                                    EvaluateOriginalBoardProof(direct_resolve)->proven;
-                                const std::optional<int32_t> measured_approach_plies =
-                                    direct_resolved ? std::optional<int32_t>{0} : std::nullopt;
+                                // K10: Real approach-ko extra plies are NOT measured by a hypothetical
+                                // pass + ko_resolve_move check. Keep std::nullopt (null) unless
+                                // actual approach extra plies are deterministically measured/proven.
+                                const std::optional<int32_t> measured_approach_plies = std::nullopt;
 
                                 KoExchangeWitnessInput kw;
                                 kw.has_single_ko_witness = true;

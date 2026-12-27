@@ -972,6 +972,29 @@ TEST(SekiAndMatrixTest, SingleKoWitnessValidationAndFavorableUnfavorableKo) {
         EXPECT_TRUE(res.ko_diagnostic.involved);
         EXPECT_TRUE(res.ko_diagnostic.first_capture_side.has_value());
         EXPECT_TRUE(res.ko_diagnostic.exchange_delta_solver.has_value());
+        EXPECT_EQ(res.ko_diagnostic.approach_extra_plies, std::optional<int32_t>{0});
+    }
+
+    // 1b) K10: approach_extra_plies supports nullopt (unmeasured), 0, and >0; rejects negative.
+    {
+        auto in = base;
+        in.equal_evidence = MakeProbeEvidence(ProbeVariant::kEqual, 64U, make_own(-0.78f));
+
+        in.ko_witness = valid_witness;
+        in.ko_witness->approach_extra_plies = std::nullopt;
+        const auto res_null = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_null.status, LifeStatus::kDefenderUnfavorableKo);
+        EXPECT_FALSE(res_null.ko_diagnostic.approach_extra_plies.has_value());
+
+        in.ko_witness->approach_extra_plies = 2;
+        const auto res_pos = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_pos.status, LifeStatus::kDefenderUnfavorableKo);
+        EXPECT_EQ(res_pos.ko_diagnostic.approach_extra_plies, std::optional<int32_t>{2});
+
+        in.ko_witness->approach_extra_plies = -1;
+        const auto res_neg = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_neg.status, LifeStatus::kUnknown);
+        EXPECT_EQ(res_neg.ko_diagnostic_reason, "ko_exchange_witness_incomplete_or_invalid");
     }
 
     // 2) Equal probe >= +0.60 with coherent favorable-to-defender witness & minimax deltas -> kDefenderFavorableKo

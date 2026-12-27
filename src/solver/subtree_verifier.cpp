@@ -663,11 +663,6 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
             ++misses_;
             return std::nullopt;
         }
-        if (entry.ko_flip_observed &&
-            entry.equal_from_caller_input != constraint.supplied_equal_sufficient) {
-            ++misses_;
-            return std::nullopt;
-        }
         for (const MoveOrPass req : required_replies) {
             if (!req.is_valid()) {
                 continue;
@@ -691,8 +686,7 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
             return NormalizeZero(*cached_m) == NormalizeZero(*req_m);
         };
         if (!means_match(entry.strict_ownership_mean, constraint.supplied_strict_mean) ||
-            !means_match(entry.lenient_ownership_mean, constraint.supplied_lenient_mean) ||
-            !means_match(entry.equal_ownership_mean, constraint.supplied_equal_mean)) {
+            !means_match(entry.lenient_ownership_mean, constraint.supplied_lenient_mean)) {
             ++misses_;
             return std::nullopt;
         }
@@ -708,28 +702,76 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
             ++misses_;
             return std::nullopt;
         }
-        if (constraint.supplied_equal_sufficient &&
-            (entry.equal_witness_source != constraint.supplied_equal_witness_source ||
-             entry.equal_witness_mask != constraint.supplied_equal_witness_mask)) {
-            ++misses_;
-            return std::nullopt;
-        }
-        if (constraint.supplied_observes_ko_flip) {
+        // R2-P0-1: Enforce equal provenance, mean, witness domain, and PV dependency/coverage
+        // whenever either the cached entry OR the caller's sufficient base pair observes a ko flip.
+        // When neither observes a ko flip, irrelevant caller equal evidence does not pollute hits.
+        const bool ko_flip_relevant =
+            entry.ko_flip_observed || constraint.supplied_observes_ko_flip;
+        if (ko_flip_relevant) {
             if (!entry.ko_flip_observed || !entry.equal_ownership_mean.has_value()) {
                 ++misses_;
                 return std::nullopt;
             }
-        }
-        if ((entry.ko_flip_observed || constraint.supplied_observes_ko_flip) &&
-            constraint.supplied_equal_pv_reply.has_value() &&
-            constraint.supplied_equal_pv_reply->is_valid()) {
-            const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
-            const bool covered = eq_req.is_pass()
-                                     ? entry.verified_pass_reply
-                                     : entry.verified_replies_mask.test(eq_req.to_coord());
-            if (!covered) {
+            if (entry.equal_from_caller_input != constraint.supplied_equal_sufficient) {
                 ++misses_;
                 return std::nullopt;
+            }
+            if (!means_match(entry.equal_ownership_mean, constraint.supplied_equal_mean)) {
+                ++misses_;
+                return std::nullopt;
+            }
+            if (constraint.supplied_equal_sufficient &&
+                (entry.equal_witness_source != constraint.supplied_equal_witness_source ||
+                 entry.equal_witness_mask != constraint.supplied_equal_witness_mask)) {
+                ++misses_;
+                return std::nullopt;
+            }
+            switch (constraint.supplied_equal_pv_kind) {
+                case Tier2CallerPvKind::kIllegalOrPsk:
+                    ++misses_;
+                    return std::nullopt;
+                case Tier2CallerPvKind::kExternalOrArtificial:
+                    if (!constraint.node_has_simple_ko_point) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    break;
+                case Tier2CallerPvKind::kLegalInRoi: {
+                    if (!constraint.supplied_equal_pv_reply.has_value() ||
+                        !constraint.supplied_equal_pv_reply->is_valid()) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
+                    const bool covered = eq_req.is_pass()
+                                             ? entry.verified_pass_reply
+                                             : entry.verified_replies_mask.test(eq_req.to_coord());
+                    if (!covered) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    break;
+                }
+                case Tier2CallerPvKind::kNone:
+                    if (constraint.supplied_equal_pv_reply.has_value()) {
+                        if (!constraint.supplied_equal_pv_reply->is_valid()) {
+                            ++misses_;
+                            return std::nullopt;
+                        }
+                        const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
+                        const bool covered =
+                            eq_req.is_pass()
+                                ? entry.verified_pass_reply
+                                : entry.verified_replies_mask.test(eq_req.to_coord());
+                        if (!covered) {
+                            ++misses_;
+                            return std::nullopt;
+                        }
+                    }
+                    break;
+                default:
+                    ++misses_;
+                    return std::nullopt;
             }
         }
     }
@@ -1794,17 +1836,14 @@ RunTier2SubtreeVerification(
                 artificial_mask)) {
             tt_constraint.supplied_observes_ko_flip = true;
         }
+        tt_constraint.node_has_simple_ko_point = node_tracker.board().simple_ko_point.has_value();
         tt_constraint.allow_upper_bound = false;
 
         std::vector<MoveOrPass> required_replies;
-        auto inspect_and_register_caller_pv = [&](const std::optional<ProbeSampleEvidence>& ev,
-                                                  bool is_equal_probe) {
+        auto inspect_and_register_caller_pv = [&](const std::optional<ProbeSampleEvidence>& ev) {
             const PvReplyInspection insp = InspectNextPvReply(
                 node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, ev);
             if (insp.kind == PvReplyInspectionKind::kLegalInRoi && insp.move.has_value()) {
-                if (is_equal_probe) {
-                    tt_constraint.supplied_equal_pv_reply = insp.move;
-                }
                 if (std::find(required_replies.begin(), required_replies.end(), *insp.move) ==
                     required_replies.end()) {
                     required_replies.push_back(*insp.move);
@@ -1813,19 +1852,39 @@ RunTier2SubtreeVerification(
                 tt_constraint.caller_pv_blocks_tt_hit = true;
             } else if (insp.kind == PvReplyInspectionKind::kExternalOrArtificial) {
                 if (!(tt_constraint.supplied_observes_ko_flip &&
-                      node_tracker.board().simple_ko_point.has_value())) {
+                      tt_constraint.node_has_simple_ko_point)) {
                     tt_constraint.caller_pv_blocks_tt_hit = true;
                 }
             }
         };
         if (pre_strict_sufficient) {
-            inspect_and_register_caller_pv(pre_strict, false);
+            inspect_and_register_caller_pv(pre_strict);
         }
         if (pre_lenient_sufficient) {
-            inspect_and_register_caller_pv(pre_lenient, false);
+            inspect_and_register_caller_pv(pre_lenient);
         }
-        if (tt_constraint.supplied_observes_ko_flip && pre_equal_sufficient) {
-            inspect_and_register_caller_pv(pre_equal, true);
+        // R2-P0-1: Independently classify sufficient caller equal PV regardless of whether
+        // both base probes are already sufficient. Lookup enforces it iff entry or caller
+        // observes a ko flip, avoiding non-ko pollution while closing partial-base gaps.
+        if (pre_equal_sufficient) {
+            const PvReplyInspection eq_insp = InspectNextPvReply(
+                node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, pre_equal);
+            switch (eq_insp.kind) {
+                case PvReplyInspectionKind::kNone:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kNone;
+                    break;
+                case PvReplyInspectionKind::kLegalInRoi:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kLegalInRoi;
+                    tt_constraint.supplied_equal_pv_reply = eq_insp.move;
+                    break;
+                case PvReplyInspectionKind::kIllegalOrPsk:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kIllegalOrPsk;
+                    break;
+                case PvReplyInspectionKind::kExternalOrArtificial:
+                    tt_constraint.supplied_equal_pv_kind =
+                        Tier2CallerPvKind::kExternalOrArtificial;
+                    break;
+            }
         }
         auto push_extra_req = [&](MoveOrPass req_mv) {
             if (!req_mv.is_valid() || !node_tracker.is_legal(req_mv)) {

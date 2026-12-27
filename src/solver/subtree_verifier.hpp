@@ -142,12 +142,21 @@ struct Tier2TTEntry {
     BitMask361 equal_witness_mask;
 };
 
+enum class Tier2CallerPvKind : uint8_t {
+    kNone                 = 0,
+    kLegalInRoi           = 1,
+    kIllegalOrPsk         = 2,
+    kExternalOrArtificial = 3,
+};
+
 struct Tier2TTLookupConstraint {
     std::optional<double> supplied_strict_mean;
     std::optional<double> supplied_lenient_mean;
     std::optional<double> supplied_equal_mean;
+    Tier2CallerPvKind supplied_equal_pv_kind = Tier2CallerPvKind::kNone;
     std::optional<MoveOrPass> supplied_equal_pv_reply;
     bool supplied_observes_ko_flip = false;
+    bool node_has_simple_ko_point = false;
     bool supplied_strict_sufficient = false;
     bool supplied_lenient_sufficient = false;
     bool supplied_equal_sufficient = false;

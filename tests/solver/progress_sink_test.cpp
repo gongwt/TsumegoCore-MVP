@@ -878,6 +878,204 @@ TEST(ProgressSinkTest, RefillEmitsProgressStageAndExportPreservesRealEvidence) {
     EXPECT_TRUE(found_outside_roi);
 }
 
+namespace {
+
+struct CapturedRawExchange {
+    std::string query_id;
+    std::string probe_id;
+    std::vector<std::string> moves;
+    uint32_t root_visits = 0;
+    std::optional<uint32_t> queue_ms;
+    nlohmann::json move_infos = nlohmann::json::array();
+};
+
+std::string FormatMoveLabel(MoveOrPass mv) {
+    if (mv.is_pass()) {
+        return "pass";
+    }
+    const auto formatted = FormatSgfCoord(mv.to_coord());
+    return formatted.has_value() ? *formatted : "invalid";
+}
+
+std::string InferProbeIdFromQueryId(const std::string& qid) {
+    if (qid.find("_lenient_") != std::string::npos) return "lenient";
+    if (qid.find("_equal_") != std::string::npos) return "equal";
+    return "strict";
+}
+
+void RecordRawExchange(
+    std::vector<CapturedRawExchange>* out,
+    const KataGoQuery& q,
+    const KataGoResult& kr,
+    const BitMask361* artificial_mask = nullptr) {
+    if (out == nullptr) {
+        return;
+    }
+    CapturedRawExchange ex;
+    ex.query_id = q.query_id;
+    ex.probe_id = InferProbeIdFromQueryId(q.query_id);
+    for (const ColoredMove& cm : q.moves) {
+        ex.moves.push_back(std::string(cm.color == Color::kBlack ? "B:" : "W:") +
+                           FormatMoveLabel(cm.move));
+    }
+    ex.root_visits = kr.root_visits;
+    ex.queue_ms = kr.queue_ms;
+    for (const MoveEvalInfo& mi : kr.move_infos) {
+        std::vector<std::string> pv_strs;
+        for (const MoveOrPass& pm : mi.pv) {
+            pv_strs.push_back(FormatMoveLabel(pm));
+        }
+        std::optional<std::string> raw_first_reply;
+        bool is_art_reply = false;
+        if (!mi.pv.empty()) {
+            const std::size_t idx =
+                (q.moves.empty() && mi.pv.front() == mi.move) ? 1U : 0U;
+            if (idx < mi.pv.size()) {
+                const MoveOrPass rep = mi.pv[idx];
+                raw_first_reply = FormatMoveLabel(rep);
+                if (artificial_mask != nullptr && !rep.is_pass() && rep.is_valid()) {
+                    is_art_reply = artificial_mask->test(rep.to_coord());
+                }
+            }
+        }
+        ex.move_infos.push_back(nlohmann::json{
+            {"move", FormatMoveLabel(mi.move)},
+            {"visits", mi.visits},
+            {"pv", pv_strs},
+            {"raw_first_reply", raw_first_reply.has_value() ? nlohmann::json(*raw_first_reply)
+                                                            : nlohmann::json(nullptr)},
+            {"is_artificial_reply", is_art_reply},
+        });
+    }
+    out->push_back(std::move(ex));
+}
+
+// I2: "" when the variable is not set (std::getenv itself is a C4996 deprecation error under MSVC /WX).
+std::string ReadOptionalEnvVar(const char* name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t size = 0;
+    if (_dupenv_s(&value, &size, name) != 0 || value == nullptr) {
+        return {};
+    }
+    std::string text(value);
+    std::free(value);
+    return text;
+#else
+    const char* env = std::getenv(name);
+    return env != nullptr ? env : "";
+#endif
+}
+
+std::string QueueMsStateLabel(const std::optional<uint32_t>& qms) {
+    if (!qms.has_value()) {
+        return "not_recorded";
+    }
+    return (*qms == 0U) ? "zero_queued" : "positive_queued";
+}
+
+void MaybeAppendR3HandoffRecord(
+    const TsumegoProblem& p,
+    const nlohmann::json& trace_json,
+    const KataGoFramedSolverOptions& opts,
+    const SolverStagePerfStats& perf,
+    const std::vector<CapturedRawExchange>& raw_exchanges,
+    const std::string& artificial_disposition = "none") {
+    const std::string handoff_path = ReadOptionalEnvVar("TSUMEGO_T81_R3_HANDOFF_OUT");
+    if (handoff_path.empty()) {
+        return;
+    }
+    std::string run_id = ReadOptionalEnvVar("TSUMEGO_T81_RUN_ID");
+    if (run_id.empty()) {
+        run_id = "t81-r3-local";
+    }
+    nlohmann::json exchanges = nlohmann::json::array();
+    for (const CapturedRawExchange& ex : raw_exchanges) {
+        std::string budget_stage;
+        std::string exec_stage;
+        std::string qms_reason = ex.queue_ms.has_value()
+                                     ? "measured_submit_to_dispatch_ms"
+                                     : "not_reported_by_engine_client";
+        for (const QueryPerfRecord& qr : perf.query_records) {
+            if (qr.query_id == ex.query_id) {
+                budget_stage = qr.budget_stage;
+                exec_stage = qr.exec_stage;
+                qms_reason = qr.queue_ms_reason;
+                break;
+            }
+        }
+        exchanges.push_back(nlohmann::json{
+            {"query_id", ex.query_id},
+            {"probe_id", ex.probe_id},
+            {"budget_stage", budget_stage},
+            {"exec_stage", exec_stage},
+            {"moves", ex.moves},
+            {"root_visits", ex.root_visits},
+            {"queue_ms", ex.queue_ms.has_value() ? nlohmann::json(*ex.queue_ms)
+                                                 : nlohmann::json(nullptr)},
+            {"queue_ms_state", QueueMsStateLabel(ex.queue_ms)},
+            {"queue_ms_reason", qms_reason},
+            {"move_infos", ex.move_infos},
+        });
+    }
+    nlohmann::json candidates = nlohmann::json::array();
+    const auto ko_plies = trace_json.at("ko_diagnostic").at("approach_extra_plies");
+    for (const char* section : {"best_moves", "unresolved_moves", "unchecked_candidates"}) {
+        for (const auto& entry : trace_json.at(section)) {
+            const std::string mv = entry.at("move").get<std::string>();
+            candidates.push_back(nlohmann::json{
+                {"move", mv},
+                {"section", section},
+                {"status", entry.contains("status") ? entry.at("status") : nlohmann::json(nullptr)},
+                {"evidence_level",
+                 entry.contains("evidence_level") ? entry.at("evidence_level") : nlohmann::json(nullptr)},
+                {"visits_strict",
+                 entry.contains("visits_strict") ? entry.at("visits_strict") : nlohmann::json(nullptr)},
+                {"visits_lenient",
+                 entry.contains("visits_lenient") ? entry.at("visits_lenient") : nlohmann::json(nullptr)},
+                {"visits_equal",
+                 entry.contains("visits_equal") ? entry.at("visits_equal") : nlohmann::json(nullptr)},
+                {"artificial_dependency_disposition", artificial_disposition},
+                {"approach_extra_plies", ko_plies},
+            });
+        }
+    }
+    nlohmann::json rec{
+        {"run_id", run_id},
+        {"problem_id", opts.problem_id},
+        {"input_sha256", trace_json.at("input_sha256")},
+        {"manifest_sha256", opts.manifest_sha256},
+        {"history_origin", static_cast<int>(p.history_origin)},
+        {"to_play", p.to_play == Color::kBlack ? "B" : "W"},
+        {"config",
+         {
+             {"total_query_budget", p.budget.total_query_budget},
+             {"max_focus_queries", p.budget.max_focus_queries},
+             {"max_tier2_queries", p.budget.max_tier2_queries},
+             {"max_fallback_queries", p.budget.max_fallback_queries},
+             {"min_candidate_visits", p.budget.min_candidate_visits},
+             {"tier2_max_plies", p.budget.tier2_max_plies},
+             {"timeout_ms", p.budget.timeout_ms},
+             {"run_tier2_verification", opts.run_tier2_verification},
+             {"run_fallback_sweep", opts.run_fallback_sweep},
+             {"ko_swing_alpha", opts.framing_config.ko_swing_alpha},
+             {"sente_dame_enabled", opts.framing_config.sente_dame_enabled},
+         }},
+        {"stop_reason", trace_json.at("stop_reason")},
+        {"best_status", trace_json.at("best_status")},
+        {"evidence_level", trace_json.at("evidence_level")},
+        {"approach_extra_plies", ko_plies},
+        {"raw_exchanges", exchanges},
+        {"candidates", candidates},
+    };
+    std::ofstream ofs(handoff_path, std::ios::app | std::ios::binary);
+    if (ofs) {
+        ofs << rec.dump() << "\n";
+    }
+}
+
+} // namespace
+
 TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
     auto BuildSafeTenukiCornerProblem = []() {
         // Fast (~0.37s framing) enclosed 3x3 kill corner: B(0,0),(0,1) surrounded by W wall
@@ -1219,10 +1417,13 @@ TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
                             float ans_bg_val,
                             float base_non_target_val,
                             std::string problem_id,
-                            std::vector<KataGoQuery>* captured_ko_queries = nullptr) {
+                            std::vector<KataGoQuery>* captured_ko_queries = nullptr,
+                            std::vector<CapturedRawExchange>* raw_out = nullptr,
+                            SolverStagePerfStats* perf_out = nullptr,
+                            KataGoFramedSolverOptions* opts_out = nullptr) {
         boost::asio::io_context io;
         DeterministicScriptedEngine engine(
-            [&, ko_p, ans_bg_val, base_non_target_val](
+            [&, ko_p, ans_bg_val, base_non_target_val, raw_out](
                 const KataGoQuery& q, std::stop_token)
                 -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
                 if (captured_ko_queries != nullptr &&
@@ -1244,6 +1445,7 @@ TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
                     *kr.move_infos[0].ownership_defender = *kr.root_ownership_defender;
                     kr.move_infos[0].pv = {Mv(0, 2)};
                 }
+                RecordRawExchange(raw_out, q, kr);
                 co_return kr;
             });
         KataGoFramedSolverOptions opts;
@@ -1254,6 +1456,10 @@ TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
         opts.framing_config.ko_swing_alpha = 1.0;
         opts.framing_config.sente_dame_enabled = false;
         opts.elapsed_ms_clock = []() { return 5U; };
+        opts.perf_stats_out = perf_out;
+        if (opts_out != nullptr) {
+            *opts_out = opts;
+        }
         KataGoFramedSolver solver(engine, opts);
 
         auto fut = boost::asio::co_spawn(
@@ -1268,13 +1474,17 @@ TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
     // R_ref midpoint subtraction cancels fixed surrounding territory (~5.46 instead of ~23+).
     const TsumegoProblem p_ko_ok = build_single_ko_problem(16U);
     std::vector<KataGoQuery> ko_wire_queries;
-    const SolveWithExportResult ko_ok_res =
-        run_ko_solve(p_ko_ok, -0.78f, -0.90f, "f5-ko-ok-007", &ko_wire_queries);
+    std::vector<CapturedRawExchange> ko_raw_exchanges;
+    SolverStagePerfStats ko_perf;
+    KataGoFramedSolverOptions ko_opts;
+    const SolveWithExportResult ko_ok_res = run_ko_solve(
+        p_ko_ok, -0.78f, -0.90f, "f5-ko-ok-007", &ko_wire_queries, &ko_raw_exchanges, &ko_perf, &ko_opts);
     const SolveReport& ko_ok = ko_ok_res.report();
     ASSERT_EQ(ko_ok.best_moves.size(), 1U);
     EXPECT_EQ(ko_ok.best_status, LifeStatus::kDefenderUnfavorableKo);
     EXPECT_EQ(ko_ok.evidence_level, EvidenceLevel::kEngineEstimated);
     EXPECT_TRUE(ko_ok.flywheel_record.ko_diagnostic.involved);
+    EXPECT_FALSE(ko_ok.flywheel_record.ko_diagnostic.approach_extra_plies.has_value());
     ASSERT_TRUE(ko_ok.flywheel_record.ko_diagnostic.exchange_delta_solver.has_value());
     EXPECT_LT(*ko_ok.flywheel_record.ko_diagnostic.exchange_delta_solver, 10.0);
 
@@ -1402,7 +1612,9 @@ TEST(ProgressSinkTest, F5StabilityDeepeningKoWitnessAndSenteEndToEnd) {
     ASSERT_TRUE(ko_json_res.has_value()) << ko_json_res.error().reason;
     const nlohmann::json ko_json = nlohmann::json::parse(*ko_json_res);
     EXPECT_EQ(ko_json.at("ko_diagnostic").at("involved"), true);
+    EXPECT_TRUE(ko_json.at("ko_diagnostic").at("approach_extra_plies").is_null());
     EXPECT_TRUE(ko_json.at("ko_diagnostic").at("exchange_delta_solver").is_number());
+    MaybeAppendR3HandoffRecord(p_ko_ok, ko_json, ko_opts, ko_perf, ko_raw_exchanges);
     ASSERT_FALSE(ko_json.at("ko_diagnostic").at("answered_branch").is_null());
     ASSERT_FALSE(ko_json.at("ko_diagnostic").at("ignored_branch").is_null());
     const std::string ans_tpl =
@@ -1831,6 +2043,7 @@ TEST(ProgressSinkTest, ReferenceStateExportsExactD4OrientationsAndReconstructsSl
     p.budget.max_tier2_queries = 8U;
     p.budget.max_focus_queries = 0U;
     p.budget.tier2_max_plies = 1U;
+    p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
     p.optimize_sente_and_score = false;
     const auto ctx = AnalyzeProblemF1(p);
     ASSERT_TRUE(ctx.has_value());
@@ -2414,8 +2627,8 @@ void VerifyLedgerPartition(const nlohmann::json& j) {
 }
 
 void MaybeAppendSampleJsonl(const std::string& json_line) {
-    const char* out_path = std::getenv("TSUMEGO_T81_SAMPLE_OUT");
-    if (out_path == nullptr || out_path[0] == '\0') {
+    const std::string out_path = ReadOptionalEnvVar("TSUMEGO_T81_SAMPLE_OUT");
+    if (out_path.empty()) {
         return;
     }
     std::ofstream ofs(out_path, std::ios::app | std::ios::binary);
@@ -2428,15 +2641,15 @@ void MaybeAppendR2TraceAndSidecar(
     const std::string& problem_id,
     const std::string& json_line,
     const SolverStagePerfStats& perf) {
-    const char* sample_path = std::getenv("TSUMEGO_T81_R2_SAMPLE_OUT");
-    if (sample_path != nullptr && sample_path[0] != '\0') {
+    const std::string sample_path = ReadOptionalEnvVar("TSUMEGO_T81_R2_SAMPLE_OUT");
+    if (!sample_path.empty()) {
         std::ofstream ofs(sample_path, std::ios::app | std::ios::binary);
         if (ofs) {
             ofs << json_line << "\n";
         }
     }
-    const char* sidecar_path = std::getenv("TSUMEGO_T81_R2_SIDECAR_OUT");
-    if (sidecar_path != nullptr && sidecar_path[0] != '\0') {
+    const std::string sidecar_path = ReadOptionalEnvVar("TSUMEGO_T81_R2_SIDECAR_OUT");
+    if (!sidecar_path.empty()) {
         std::ofstream ofs(sidecar_path, std::ios::app | std::ios::binary);
         if (ofs) {
             for (const QueryPerfRecord& qr : perf.query_records) {
@@ -2528,16 +2741,18 @@ TsumegoProblem BuildSmallHistoryCornerProblem() {
 TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartitionAndExport) {
     const std::string manifest_sha(64U, 'a');
     for (const bool use_history : {false, true}) {
-        const TsumegoProblem p =
+        TsumegoProblem p =
             use_history ? BuildSmallHistoryCornerProblem() : BuildEnclosedCornerProblem();
+        p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
         for (const PostSelectionFaultInjection fault : {
                  PostSelectionFaultInjection::kTier2Error,
                  PostSelectionFaultInjection::kRankerError,
                  PostSelectionFaultInjection::kPartitionCheckError,
              }) {
             boost::asio::io_context io;
+            std::vector<CapturedRawExchange> raw_exchanges;
             DeterministicScriptedEngine engine(
-                [use_history](const KataGoQuery& q, std::stop_token)
+                [use_history, &raw_exchanges](const KataGoQuery& q, std::stop_token)
                     -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
                     KataGoResult kr = MakeAliveRootResponse(q);
                     if (use_history && q.moves.size() == 2U && kr.move_infos.empty()) {
@@ -2552,6 +2767,7 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
                         kr.move_infos.push_back(std::move(info));
                     }
                     kr.queue_ms = 0U;
+                    RecordRawExchange(&raw_exchanges, q, kr);
                     co_return kr;
                 });
             SolverStagePerfStats perf;
@@ -2591,6 +2807,7 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
                 MaybeAppendSampleJsonl(*exported);
             }
             MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
+            MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
         }
     }
 
@@ -2600,10 +2817,12 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
         p.budget.max_tier2_queries = 16U;
         p.budget.max_focus_queries = 0U;
         p.budget.tier2_max_plies = 1U;
+        p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
         p.optimize_sente_and_score = true;
+        std::vector<CapturedRawExchange> raw_exchanges;
         boost::asio::io_context io;
         DeterministicScriptedEngine engine(
-            [](const KataGoQuery& q, std::stop_token)
+            [&raw_exchanges](const KataGoQuery& q, std::stop_token)
                 -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
                 KataGoResult kr = MakeAliveRootResponse(q, Mv(0, 3));
                 const bool is_len = (q.query_id.find("_lenient_") != std::string::npos);
@@ -2620,6 +2839,7 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
                         kr.move_infos[0].pv = {Mv(0, 3)};
                     }
                 }
+                RecordRawExchange(&raw_exchanges, q, kr);
                 co_return kr;
             });
         SolverStagePerfStats perf;
@@ -2649,31 +2869,37 @@ TEST(ProgressSinkTest, PostSelectionInternalFailuresPreserveBudgetQueriesPartiti
         EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_strict").get<uint32_t>(), 70U);
         EXPECT_EQ(j.at("unresolved_moves")[0].at("visits_lenient").get<uint32_t>(), 70U);
         MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
     }
 }
 
 // I6: End-to-end queue_ms propagation (measured 0 / >0 vs null when omitted by engine client).
 TEST(ProgressSinkTest, QueueMsEndToEndPropagationAndNullWhenOmitted) {
-    const TsumegoProblem p = BuildEnclosedCornerProblem();
+    TsumegoProblem p = BuildEnclosedCornerProblem();
+    p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
     const std::string manifest_sha(64U, 'c');
     for (const bool report_queue : {true, false}) {
         boost::asio::io_context io;
         std::atomic<uint32_t> q_idx{0};
+        std::vector<CapturedRawExchange> raw_exchanges;
         DeterministicScriptedEngine engine(
-            [report_queue, &q_idx](const KataGoQuery& q, std::stop_token)
+            [report_queue, &q_idx, &raw_exchanges](const KataGoQuery& q, std::stop_token)
                 -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
                 KataGoResult kr = MakeAliveRootResponse(q);
                 const uint32_t k = q_idx.fetch_add(1U);
                 if (report_queue) {
                     kr.queue_ms = (k == 0U) ? 0U : 42U;
                 }
+                RecordRawExchange(&raw_exchanges, q, kr);
                 co_return kr;
             });
+        SolverStagePerfStats perf;
         KataGoFramedSolverOptions opts;
         opts.problem_id = report_queue ? "i6-measured" : "i6-null";
         opts.manifest_sha256 = manifest_sha;
         opts.run_tier2_verification = true;
         opts.run_fallback_sweep = false;
+        opts.perf_stats_out = &perf;
         KataGoFramedSolver solver(engine, opts);
         std::stop_source ss;
         auto fut = boost::asio::co_spawn(
@@ -2701,6 +2927,7 @@ TEST(ProgressSinkTest, QueueMsEndToEndPropagationAndNullWhenOmitted) {
             EXPECT_TRUE(saw_pos);
         }
         MaybeAppendSampleJsonl(*exported);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
     }
 }
 
@@ -2715,22 +2942,26 @@ TEST(ProgressSinkTest, StageQuotaExhaustedAndProductionTimeoutDefault) {
     p.budget.max_focus_queries = 0U;
     p.budget.max_tier2_queries = 0U;
     p.budget.max_fallback_queries = 0U;
-    p.budget.timeout_ms = 5000U;
+    p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
     const std::string manifest_sha(64U, 'd');
 
     boost::asio::io_context io;
+    std::vector<CapturedRawExchange> raw_exchanges;
     DeterministicScriptedEngine engine(
-        [](const KataGoQuery& q, std::stop_token)
+        [&raw_exchanges](const KataGoQuery& q, std::stop_token)
             -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
             KataGoResult kr = MakeAliveRootResponse(q);
             kr.queue_ms = 0U;
+            RecordRawExchange(&raw_exchanges, q, kr);
             co_return kr;
         });
+    SolverStagePerfStats perf;
     KataGoFramedSolverOptions opts;
     opts.problem_id = "k7-stage-quota";
     opts.manifest_sha256 = manifest_sha;
     opts.run_tier2_verification = false;
     opts.run_fallback_sweep = true;
+    opts.perf_stats_out = &perf;
     KataGoFramedSolver solver(engine, opts);
     std::stop_source ss;
     auto fut = boost::asio::co_spawn(
@@ -2750,6 +2981,7 @@ TEST(ProgressSinkTest, StageQuotaExhaustedAndProductionTimeoutDefault) {
     }
     EXPECT_TRUE(saw_stage_quota);
     MaybeAppendSampleJsonl(*exported);
+    MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
 }
 
 // G4: Pre-selection cancel/timeout and deterministic late response discard across probes.
@@ -3101,6 +3333,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
         ASSERT_TRUE(pre_ctx.has_value());
         const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
         ASSERT_TRUE(pre_frame.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*pre_frame);
         const MoveOrPass strict_trigger =
             MoveOrPass::from_coord(pre_frame->probe(ProbeVariant::kStrict).ko_bank.slots.at(0).trigger_move);
         const MoveOrPass lenient_trigger =
@@ -3108,6 +3341,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
         const MoveOrPass legal_reply = Mv(1, 0);
 
         SolverStagePerfStats perf;
+        std::vector<CapturedRawExchange> raw_exchanges;
         boost::asio::io_context io;
         DeterministicScriptedEngine engine(
             [&](const KataGoQuery& q, std::stop_token)
@@ -3166,6 +3400,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
                         kr.move_infos[0].pv = {Mv(0, 3)};
                     }
                 }
+                RecordRawExchange(&raw_exchanges, q, kr, &art_mask);
                 co_return kr;
             });
 
@@ -3198,7 +3433,12 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
             EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
             EXPECT_EQ(res.report().evidence_level, EvidenceLevel::kUnresolved) << label;
         }
+        const std::string art_disp =
+            (art_strict || art_lenient) ? "blocked_unresolved"
+                                        : (add_art_secondary_after_legal ? "secondary_ignored_legal_top"
+                                                                         : "none");
         MaybeAppendR2TraceAndSidecar(label, *exported, perf);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges, art_disp);
     };
 
     run_case("r1-stab-clean-control", false, false, false, false, true);
@@ -3215,11 +3455,13 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
         ASSERT_TRUE(pre_ctx.has_value());
         const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
         ASSERT_TRUE(pre_frame.has_value());
-        const MoveOrPass art_mv{FirstPointIndex(ExtractArtificialProbeMoves(*pre_frame))};
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*pre_frame);
+        const MoveOrPass art_mv{FirstPointIndex(art_mask)};
         SolverStagePerfStats perf;
+        std::vector<CapturedRawExchange> raw_exchanges;
         boost::asio::io_context io;
         DeterministicScriptedEngine engine(
-            [art_mv](const KataGoQuery& q, std::stop_token)
+            [art_mv, &art_mask, &raw_exchanges](const KataGoQuery& q, std::stop_token)
                 -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
                 KataGoResult kr;
                 kr.queue_ms = 0U;
@@ -3229,6 +3471,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
                 kr.root_ownership_defender = own;
                 if (q.moves.empty()) {
                     // Empty root move_infos so candidate da is evaluated in fallback sweep.
+                    RecordRawExchange(&raw_exchanges, q, kr, &art_mask);
                     co_return kr;
                 }
                 MoveEvalInfo art_rep;
@@ -3237,6 +3480,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
                 art_rep.pv = {art_mv};
                 art_rep.ownership_defender = own;
                 kr.move_infos.push_back(art_rep);
+                RecordRawExchange(&raw_exchanges, q, kr, &art_mask);
                 co_return kr;
             });
         TsumegoProblem p_fb = p;
@@ -3244,6 +3488,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
         p_fb.budget.max_fallback_queries = 4U;
         p_fb.budget.max_tier2_queries = 4U;
         p_fb.budget.min_candidate_visits = 30U;
+        p_fb.budget.timeout_ms = 60000U; // I9: test fixture budget only; production QueryBudgetConfig::timeout_ms default stays 5000 ms
         KataGoFramedSolverOptions opts;
         opts.problem_id = "r1-fallback-art";
         opts.manifest_sha256 = std::string(64U, '7');
@@ -3263,6 +3508,7 @@ TEST(ProgressSinkTest, T81R2StabilityDeepeningAndFallbackArtificialDependencyAnd
         VerifyLedgerPartition(j);
         VerifyPerfQueryRecordsMatchTrace(j, perf);
         MaybeAppendR2TraceAndSidecar(opts.problem_id, *exported, perf);
+        MaybeAppendR3HandoffRecord(p_fb, j, opts, perf, raw_exchanges, "blocked_unresolved");
     }
 
     // Deepened witness_mask_source: empty in-zone witness MUST NOT classify alive.
