@@ -405,6 +405,33 @@ class VerifyEvalOutputTest(unittest.TestCase):
         self.assertIn("1 traces; 1 read back with their problem", text)
         code, text = self.run_with(strict=True, **{"--traces": str(self.tmp / "no-such-traces.jsonl")})
         self.assertEqual(code, 1, text)
+    def test_r4_equal_probe_raw_handoff_binding(self):
+        bundle = SCRIPTS.parents[1] / "评审记录" / "v1.16-T8.1-角色A-R4"
+        if not (bundle / "inputs_t8_1_r4.jsonl").is_file():
+            self.skipTest("role A T8.1 R4 handoff bundle not present in this checkout")
+        def load_jsonl(name):
+            return [json.loads(line) for line in (bundle / name).read_text(encoding="utf-8").splitlines() if line.strip()]
+        problem = next(r for r in load_jsonl("inputs_t8_1_r4.jsonl") if r["problem_id"] == "f5-ko-ok-007")
+        trace = next(r for r in load_jsonl("traces_t8_1_r4_supplemental.jsonl") if r["problem_id"] == "f5-ko-ok-007")
+        handoff = next(r for r in load_jsonl("handoff_evidence_r4.jsonl") if r["problem_id"] == "f5-ko-ok-007")
+        summary = {key: trace[key] for key in vo.MIRRORED}
+        summary["best_moves"] = [c["move"] for c in trace["best_moves"]]
+        self.problems = self.write("problems.jsonl", bc.dump_json_line(problem))
+        self.summary = self.write("summary.jsonl", bc.dump_json_line(summary))
+        raw_path = self.write("handoff.jsonl", bc.dump_json_line(handoff))
+        self.manifest = None
+
+        def run_with_raw(record):
+            self.traces = self.write("traces.jsonl", bc.dump_json_line(record))
+            return self.run_with(strict=True, **{"--manifest": None, "--handoff-evidence": str(raw_path)})
+
+        code, text = run_with_raw(trace)
+        self.assertEqual(code, 0, text)
+        for value in (400, None):
+            forged = copy.deepcopy(trace)
+            forged["best_moves"][0]["visits_equal"] = value
+            code, text = run_with_raw(forged)
+            self.assertEqual(code, 1, text)
 
 
 if __name__ == "__main__":

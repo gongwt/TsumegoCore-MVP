@@ -2,7 +2,8 @@
 """Read back what tsumego-eval wrote: the summaries on its stdout and the traces it was asked for (T5.1).
 
     python -B bench/scripts/verify_eval_output.py --problems problems.jsonl --summary summary.jsonl \\
-        --traces traces.jsonl --manifest engine_manifest.<os>.json [--require-problem-readback]
+        --traces traces.jsonl --manifest engine_manifest.<os>.json [--require-problem-readback] \\
+        [--handoff-evidence original-handoff.jsonl]
 
 Exit 0 when every line passes, 1 otherwise; every violation is printed. ``--problems`` is the very input
 the CLI was given (LF or CRLF, the form bench_common.iter_jsonl reads), so that each trace is read back
@@ -76,8 +77,8 @@ def parse_line(line: str, where: str, number: int) -> dict[str, Any]:
 
 
 def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str], traces: list[str] | None,
-           manifest: dict[str, Any] | None, require_problem_readback: bool = False
-           ) -> tuple[list[str], dict[str, Any]]:
+           manifest: dict[str, Any] | None, require_problem_readback: bool = False,
+           raw_evidence: dict[str, dict[str, Any]] | None = None) -> tuple[list[str], dict[str, Any]]:
     """Returns (violations, counts). ``traces`` is None when the CLI was asked for none.
 
     A line that fails its schema is reported and is not read back: the semantic read-back goes by fields the
@@ -163,12 +164,14 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
         except bc.DataError as exc:
             # No problem to read back against: the read-back without one, and with the manifest as before.
             counts["unreadable"].append(pid)
-            errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(trace, None, defaults, checked)]
+            errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(
+                trace, None, defaults, checked, raw_evidence=(raw_evidence or {}).get(pid))]
             if require_problem_readback:
                 errors.append(f"trace {at}: the bench reader cannot read the problem ({exc})")
             continue
         errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(
-            trace, problem, defaults, checked, require_complete_root_u=True, check_solution_sgf=True)]
+            trace, problem, defaults, checked, require_complete_root_u=True, check_solution_sgf=True,
+            raw_evidence=(raw_evidence or {}).get(pid))]
         counts["read_back_with_problem"] += 1
     return errors, counts
 
@@ -220,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary", required=True, help="what the CLI wrote to stdout")
     parser.add_argument("--traces", help="the CLI's --out-traces file (checked when given)")
     parser.add_argument("--manifest", help="the CLI's --manifest file (its identity is checked when given)")
+    parser.add_argument("--handoff-evidence", help="optional original handoff JSONL keyed by problem_id for raw evidence binding")
     parser.add_argument("--require-problem-readback", action="store_true",
                         help="a problem the bench reader cannot read is a violation, not a note")
     args = parser.parse_args(argv)
@@ -240,7 +244,14 @@ def main(argv: list[str] | None = None) -> int:
             raise bc.DataError("--require-problem-readback needs --traces: without traces nothing is read back")
         traces = read_output(args.traces) if args.traces is not None else None
         manifest = load_manifest(args.manifest)
-        errors, counts = verify(problems, summaries, traces, manifest, args.require_problem_readback)
+        raw_evidence = {}
+        if args.handoff_evidence:
+            for line_no, _raw, record in bc.iter_jsonl(args.handoff_evidence):
+                pid = record.get("problem_id")
+                if not isinstance(pid, str) or not pid or pid in raw_evidence:
+                    raise bc.DataError(f"handoff evidence line {line_no}: missing or duplicate problem_id {pid!r}")
+                raw_evidence[pid] = record
+        errors, counts = verify(problems, summaries, traces, manifest, args.require_problem_readback, raw_evidence)
     except (bc.DataError, OSError, ValueError) as exc:
         print(f"verify_eval_output: {exc}")
         return 1

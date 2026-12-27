@@ -425,6 +425,110 @@ class RoleAIndependentTraceReviewTest(unittest.TestCase):
                     require_complete_root_u=True, check_solution_sgf=True)
                 self.assertTrue(errors, f"mutation escaped strict read-back: {label}")
 
+    def test_a_r4_raw_evidence_and_deepening_path_binding(self):
+        bundle = SCRIPTS.parents[1] / "评审记录" / "v1.16-T8.1-角色A-R4"
+        required = ["inputs_t8_1_r4.jsonl", "handoff_evidence_r4.jsonl", "traces_t8_1_r4_samples.jsonl",
+                    "traces_t8_1_r4_legacy_samples.jsonl", "traces_t8_1_r4_supplemental.jsonl"]
+        if any(not (bundle / name).is_file() for name in required):
+            self.skipTest("role A T8.1 R4 handoff bundle not present in this checkout")
+        listed = {}
+        for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest, _, relative = line.partition(" ")
+            relative = relative.lstrip(" *")
+            listed[relative] = digest
+            self.assertEqual(bc.sha256_file(bundle / relative), digest, relative)
+        self.assertEqual(len(listed), 17)
+        inputs = {r["problem_id"]: r for r in (json.loads(line) for line in (bundle / "inputs_t8_1_r4.jsonl").read_text(
+            encoding="utf-8").splitlines() if line.strip())}
+        handoff = {r["problem_id"]: r for r in (json.loads(line) for line in (bundle / "handoff_evidence_r4.jsonl").read_text(
+            encoding="utf-8").splitlines() if line.strip())}
+        self.assertEqual(len(inputs), 20)
+        self.assertEqual(len(handoff), 20)
+        traces = {}
+        for filename in required[2:]:
+            for line in (bundle / filename).read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    trace = json.loads(line)
+                    traces.setdefault(filename, []).append(trace)
+        self.assertEqual(sum(len(records) for records in traces.values()), 26)
+        schema = jl.Validator.from_file(bc.SCHEMA_DIR / "trajectory_record.schema.json")
+
+        def read_back(trace, raw=None):
+            problem = inputs.get(trace["problem_id"]) or recover_input_for_trace(trace)
+            self.assertIsNotNone(problem, trace["problem_id"])
+            return list(schema.validate(trace)) + bc.verify_trajectory_record(
+                trace, problem, dict(trace["effective_budget"]), None,
+                require_complete_root_u=True, check_solution_sgf=True, raw_evidence=raw)
+
+        for filename, records in traces.items():
+            for trace in records:
+                with self.subTest(file=filename, problem_id=trace["problem_id"]):
+                    problem = inputs.get(trace["problem_id"]) or recover_input_for_trace(trace)
+                    self.assertIsNotNone(problem, trace["problem_id"])
+                    expected_input = bc.input_sha256(problem, dict(trace["effective_budget"]))
+                    self.assertEqual(trace["input_sha256"], expected_input)
+                    self.assertEqual(read_back(trace, handoff.get(trace["problem_id"])), [])
+
+        def check_sidecar(sidecar_name, trace_name, expected):
+            sidecar_path = bundle / sidecar_name
+            sidecar = [json.loads(line) for line in sidecar_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            flat = [(t["problem_id"], q) for t in traces[trace_name] for q in t["query_diagnostics"]]
+            self.assertEqual(len(flat), expected)
+            self.assertEqual(len(sidecar), expected)
+            by_key = {(s["problem_id"], s["query_id"]): s for s in sidecar}
+            self.assertEqual(len(by_key), expected)
+            self.assertEqual({(pid, q["query_id"]) for pid, q in flat}, set(by_key))
+            for pid, query in flat:
+                other = by_key[(pid, query["query_id"])]
+                for trace_key, sidecar_key in (("stage", "budget_stage"), ("probe_id", "probe_id"),
+                                               ("visits", "visits"), ("elapsed_ms", "elapsed_ms"),
+                                               ("queue_ms", "queue_ms")):
+                    self.assertEqual(query[trace_key], other[sidecar_key], (pid, query["query_id"], trace_key))
+
+        check_sidecar("query_perf_and_queue_r4.jsonl", "traces_t8_1_r4_samples.jsonl", 58)
+        check_sidecar("query_perf_and_queue_r4_supplemental.jsonl", "traces_t8_1_r4_supplemental.jsonl", 31)
+
+        f5 = next(t for t in traces["traces_t8_1_r4_supplemental.jsonl"] if t["problem_id"] == "f5-ko-ok-007")
+        for value in (400, None):
+            forged = copy.deepcopy(f5)
+            forged["best_moves"][0]["visits_equal"] = value
+            with self.subTest(problem_id=f5["problem_id"], visits_equal=value):
+                self.assertTrue(read_back(forged, handoff[f5["problem_id"]]))
+
+        art = next(t for t in traces["traces_t8_1_r4_samples.jsonl"] if t["problem_id"] == "r1-stab-strict-art")
+        forged = copy.deepcopy(art)
+        forged["query_diagnostics"][2]["history_path"] = [["B", "db"]]
+        self.assertTrue(read_back(forged, handoff[art["problem_id"]]))
+
+        raw_bad = copy.deepcopy(handoff["f5-ko-ok-007"])
+        raw_bad["candidates"][1]["evaluated"] = True
+        self.assertTrue(read_back(f5, raw_bad))
+
+        for pid in ("i4-hist-1", "i4-hist-2", "i4-hist-3"):
+            raw = handoff[pid]
+            self.assertEqual(len(raw["raw_exchanges"]), 2)
+            for exchange in raw["raw_exchanges"]:
+                self.assertEqual(exchange["continuation_depth"], 0)
+                for info in exchange["move_infos"]:
+                    self.assertIsNone(info["raw_first_reply"])
+        for pid, best_disposition in (("r4-multi-cand-partial-art", "none"),
+                                      ("r4-multi-cand-partial-art-mixed", "secondary_ignored_legal_top")):
+            candidates = handoff[pid]["candidates"]
+            da = next(c for c in candidates if c["move"] == "da")
+            db = next(c for c in candidates if c["move"] == "db")
+            self.assertEqual(da["artificial_dependency_disposition"], "blocked_unresolved")
+            self.assertEqual(db["artificial_dependency_disposition"], best_disposition)
+            self.assertEqual(sum(c["section"] == "unchecked_candidates" for c in candidates), 353)
+            for unchecked in candidates:
+                if unchecked["section"] == "unchecked_candidates":
+                    self.assertIs(unchecked["evaluated"], False)
+                    self.assertEqual(unchecked["adopted_probes"], {})
+                    self.assertEqual(unchecked["artificial_dependency_disposition"], "none")
+        states = [q["queue_ms_state"] for record in handoff.values() for q in record["raw_exchanges"]]
+        self.assertEqual(len(states), 89)
+        self.assertEqual({state: states.count(state) for state in set(states)},
+                         {"not_recorded": 15, "zero_queued": 73, "positive_queued": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
