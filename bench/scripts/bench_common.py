@@ -1668,8 +1668,10 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
             has_rule_proof = any(c["move"] == root_candidate and c["evidence_level"] == "kRuleProven"
                                  for c in t["best_moves"])
             if view is not None and not has_rule_proof:
-                matching = [q for q in t["query_diagnostics"] if q["stage"] in ("tier2", "fallback")
-                            and q["history_path"][len(history_prefix):] == line]
+                matching = [q for q in t["query_diagnostics"]
+                            if q["stage"] in ("root_probe", "focus_refill", "tier2", "fallback")
+                            and (q["history_path"][len(history_prefix):] == line
+                                 or (q["stage"] == "root_probe" and not q["history_path"][len(history_prefix):]))]
                 if not matching:
                     errors.append(f"kInsufficientEvidence branch {root_candidate}: no matching deepening query path")
         if view is not None:
@@ -1693,6 +1695,51 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
             _check_original_line(view, line, f"candidate {candidate['move']} pv", errors)
 
 
+def _expected_first_reply(info: dict[str, Any], continuation_depth: int) -> str | None:
+    pv = info.get("pv") or []
+    if continuation_depth == 0:
+        if pv and pv[0] == info.get("move"):
+            return pv[1] if len(pv) > 1 else None
+        return pv[0] if pv else None
+    return info.get("move") or (pv[0] if pv else None)
+
+
+def _check_adopted_reply(adopted: dict[str, Any], raw_query: dict[str, Any], move: str,
+                         continuation_depth: int, inherited: bool, location: str | None,
+                         errors: list[str]) -> None:
+    if adopted.get("raw_first_reply") is None and adopted.get("effective_first_reply") is None \
+            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial"):
+        return
+    if inherited or location != "root_visits":
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
+    else:
+        reply = adopted.get("raw_first_reply")
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == reply), None)
+    if info is None:
+        errors.append(f"raw candidate {move}: cannot verify first reply without the candidate move_info")
+        return
+    expected = _expected_first_reply(info, continuation_depth)
+    if not inherited and adopted.get("raw_first_reply") != expected:
+        errors.append(f"raw candidate {move}: raw_first_reply {adopted.get('raw_first_reply')!r} differs from "
+                      f"the response continuation {expected!r}")
+    if "effective_first_reply" in adopted and adopted["effective_first_reply"] != expected:
+        errors.append(f"raw candidate {move}: effective_first_reply differs from the response continuation")
+    if "effective_top_reply_is_artificial" in adopted \
+            and adopted["effective_top_reply_is_artificial"] != info.get("is_artificial_reply"):
+        errors.append(f"raw candidate {move}: effective_top_reply_is_artificial differs from the response")
+    if adopted.get("first_reply_source", "raw_response") == "raw_response" \
+            and adopted.get("top_reply_is_artificial") != info.get("is_artificial_reply"):
+        errors.append(f"raw candidate {move}: top_reply_is_artificial differs from the response")
+    effective_pv = adopted.get("effective_pv")
+    if effective_pv is not None:
+        if not isinstance(effective_pv, list) or any(not isinstance(m, str) for m in effective_pv):
+            errors.append(f"raw candidate {move}: effective_pv must be a string array")
+        elif effective_pv and adopted.get("effective_first_reply") not in effective_pv:
+            errors.append(f"raw candidate {move}: effective_first_reply is absent from effective_pv")
+        elif not effective_pv and adopted.get("effective_first_reply") is not None:
+            errors.append(f"raw candidate {move}: effective_first_reply must be null for an empty effective_pv")
+
+
 def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
     pid = t["problem_id"]
     history_prefix = [list(item) for item in view.pre_moves] if view is not None else []
@@ -1710,6 +1757,7 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
     if len(raw_query_ids) != len(set(raw_query_ids)):
         errors.append("raw evidence contains duplicate query_id records")
     raw_query_by_id = {q["query_id"]: q for q in raw_exchanges}
+    raw_query_order = {q["query_id"]: index for index, q in enumerate(raw_exchanges)}
     raw_candidates = raw.get("candidates", [])
     if not isinstance(raw_candidates, list):
         errors.append("raw evidence candidates must be an array")
@@ -1792,15 +1840,42 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
                     errors.append(f"raw candidate {move}: root_visits does not match {probe}")
             else:
                 errors.append(f"raw candidate {move}: unknown response_location {location!r}")
-            reply = adopted.get("raw_first_reply")
-            if reply is not None and not any(m.get("move") == reply for m in raw_query.get("move_infos", [])):
-                errors.append(f"raw candidate {move}: raw_first_reply {reply} is absent from the exchange")
+            first_source = adopted.get("first_reply_source", "raw_response")
+            if adopted.get("pv_inherited"):
+                if first_source != "inherited_from_prior_probe" or adopted.get("raw_first_reply") is not None:
+                    errors.append(f"raw candidate {move}: inherited PV requires inherited source and raw_first_reply=null")
+                source_id = adopted.get("inherited_from_query_id")
+                source_query = raw_query_by_id.get(source_id)
+                if source_query is None:
+                    errors.append(f"raw candidate {move}: inherited source query {source_id} is missing")
+                    continue
+                if raw_query_order[source_id] >= raw_query_order[query["query_id"]]:
+                    errors.append(f"raw candidate {move}: inherited source query is not a prior response")
+                if source_query.get("probe_id") != probe:
+                    errors.append(f"raw candidate {move}: inherited source query probe mismatch")
+                inherited_location = adopted.get("inherited_from_response_location")
+                if inherited_location not in ("root_visits", f"move_infos[move={move}]"):
+                    errors.append(f"raw candidate {move}: invalid inherited response location {inherited_location!r}")
+                    continue
+                if inherited_location == "root_visits" and source_query.get("root_visits") is None:
+                    errors.append(f"raw candidate {move}: inherited source has no root_visits")
+                adopted_raw_queries.append(source_query)
+                _check_adopted_reply(adopted, source_query, move,
+                                     source_query.get("continuation_depth", 0), True, inherited_location, errors)
+            else:
+                if first_source == "none":
+                    if adopted.get("raw_first_reply") is not None:
+                        errors.append(f"raw candidate {move}: first_reply_source=none requires raw_first_reply=null")
+                elif first_source == "raw_response":
+                    _check_adopted_reply(adopted, raw_query, move, len(continuation), False,
+                                         adopted.get("response_location"), errors)
+                elif first_source == "inherited_from_prior_probe":
+                    errors.append(f"raw candidate {move}: inherited_from_prior_probe requires pv_inherited=true")
+                else:
+                    errors.append(f"raw candidate {move}: unknown first_reply_source {first_source!r}")
             if adopted.get("top_reply_is_artificial"):
                 if disposition != "blocked_unresolved":
                     errors.append(f"raw candidate {move}: artificial top reply requires blocked_unresolved disposition")
-                if reply is None or not any(m.get("move") == reply and m.get("is_artificial_reply") is True
-                                            for m in raw_query.get("move_infos", [])):
-                    errors.append(f"raw candidate {move}: artificial top reply evidence is missing")
             if adopted.get("secondary_artificial_ignored"):
                 if disposition != "secondary_ignored_legal_top" or not any(
                         m.get("is_artificial_reply") is True for m in raw_query.get("move_infos", [])):

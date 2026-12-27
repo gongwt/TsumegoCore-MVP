@@ -588,6 +588,101 @@ class RoleAIndependentTraceReviewTest(unittest.TestCase):
         self.assertEqual(len(states), 89)
         self.assertEqual({state: states.count(state) for state in set(states)},
                          {"not_recorded": 15, "zero_queued": 73, "positive_queued": 1})
+    def test_a_r5_inherited_pv_and_raw_first_reply_binding(self):
+        bundle = SCRIPTS.parents[1] / "评审记录" / "v1.16-T8.1-角色A-R5"
+        required = ["inputs_t8_1_r5.jsonl", "handoff_evidence_r5.jsonl", "traces_t8_1_r5_samples.jsonl",
+                    "traces_t8_1_r5_legacy_samples.jsonl", "traces_t8_1_r5_supplemental.jsonl"]
+        if any(not (bundle / name).is_file() for name in required):
+            self.skipTest("role A T8.1 R5 handoff bundle not present in this checkout")
+        for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest, _, relative = line.partition(" ")
+            self.assertEqual(bc.sha256_file(bundle / relative.lstrip(" *")), digest, relative)
+        inputs = {r["problem_id"]: r for r in (json.loads(line) for line in (bundle / "inputs_t8_1_r5.jsonl").read_text(
+            encoding="utf-8").splitlines() if line.strip())}
+        handoff = {r["problem_id"]: r for r in (json.loads(line) for line in (bundle / "handoff_evidence_r5.jsonl").read_text(
+            encoding="utf-8").splitlines() if line.strip())}
+        self.assertEqual(len(inputs), len(handoff), 31)
+        traces = {}
+        for filename in required[2:]:
+            traces[filename] = [json.loads(line) for line in (bundle / filename).read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(sum(len(records) for records in traces.values()), 37)
+        schema = jl.Validator.from_file(bc.SCHEMA_DIR / "trajectory_record.schema.json")
+
+        def read_back(trace, raw=None):
+            problem = inputs.get(trace["problem_id"]) or recover_input_for_trace(trace)
+            self.assertIsNotNone(problem, trace["problem_id"])
+            self.assertEqual(trace["input_sha256"], bc.input_sha256(problem, dict(trace["effective_budget"])))
+            return list(schema.validate(trace)) + bc.verify_trajectory_record(
+                trace, problem, dict(trace["effective_budget"]), None,
+                require_complete_root_u=True, check_solution_sgf=True, raw_evidence=raw)
+
+        for filename, records in traces.items():
+            for trace in records:
+                with self.subTest(file=filename, problem_id=trace["problem_id"]):
+                    self.assertEqual(read_back(trace, handoff.get(trace["problem_id"])), [])
+
+        for sidecar_name, trace_name, expected in (("query_perf_and_queue_r5.jsonl", "traces_t8_1_r5_samples.jsonl", 58),
+                                                   ("query_perf_and_queue_r5_supplemental.jsonl", "traces_t8_1_r5_supplemental.jsonl", 81)):
+            sidecar = [json.loads(line) for line in (bundle / sidecar_name).read_text(encoding="utf-8").splitlines() if line.strip()]
+            flat = [(t["problem_id"], q) for t in traces[trace_name] for q in t["query_diagnostics"]]
+            self.assertEqual(len(flat), expected)
+            self.assertEqual(len(sidecar), expected)
+            by_key = {(s["problem_id"], s["query_id"]): s for s in sidecar}
+            self.assertEqual(len(by_key), expected)
+            self.assertEqual({(pid, q["query_id"]) for pid, q in flat}, set(by_key))
+            for pid, query in flat:
+                other = by_key[(pid, query["query_id"])]
+                for trace_key, sidecar_key in (("stage", "budget_stage"), ("probe_id", "probe_id"),
+                                               ("visits", "visits"), ("elapsed_ms", "elapsed_ms"), ("queue_ms", "queue_ms")):
+                    self.assertEqual(query[trace_key], other[sidecar_key], (pid, query["query_id"], trace_key))
+
+        inherited = handoff["r5-stab-inherited-pv"]
+        for adopted in inherited["candidates"][0]["adopted_probes"].values():
+            self.assertIsNone(adopted["raw_first_reply"])
+            self.assertEqual(adopted["effective_first_reply"], "ab")
+            self.assertEqual(adopted["first_reply_source"], "inherited_from_prior_probe")
+            self.assertTrue(adopted["pv_inherited"])
+        inherited_art = handoff["r5-focus-refill-inherited-art-pv"]
+        self.assertEqual(inherited_art["candidates"][0]["artificial_dependency_disposition"], "blocked_unresolved")
+        for adopted in inherited_art["candidates"][0]["adopted_probes"].values():
+            self.assertIsNone(adopted["raw_first_reply"])
+            self.assertEqual(adopted["effective_first_reply"], "ea")
+            self.assertTrue(adopted["effective_top_reply_is_artificial"])
+        for pid, reply in (("r5-root-art-pv-blocked", "mb"), ("r5-root-pass-pv", "pass"),
+                           ("r5-root-missing-head-pv", "pass"), ("r5-focus-refill-child-empty-pv", "ea"),
+                           ("r5-hist-root-and-child-empty-pv", "ea")):
+            adopted = next(iter(handoff[pid]["candidates"][0]["adopted_probes"].values()))
+            self.assertEqual(adopted["raw_first_reply"], reply)
+        unchecked = [candidate for record in handoff.values() for candidate in record["candidates"]
+                     if candidate["section"] == "unchecked_candidates"]
+        self.assertEqual(len(unchecked), 10922)
+        for candidate in unchecked:
+            self.assertIs(candidate["evaluated"], False)
+            self.assertEqual(candidate["adopted_probes"], {})
+            self.assertEqual(candidate["artificial_dependency_disposition"], "none")
+        states = [q["queue_ms_state"] for record in handoff.values() for q in record["raw_exchanges"]]
+        self.assertEqual({state: states.count(state) for state in set(states)},
+                         {"not_recorded": 15, "zero_queued": 123, "positive_queued": 1})
+        self.assertEqual(len(states), 139)
+
+        for label, mutate in (
+            ("unknown inherited source", lambda r: r["candidates"][0]["adopted_probes"]["strict"].update(
+                inherited_from_query_id="missing-query")),
+            ("inherited raw reply not null", lambda r: r["candidates"][0]["adopted_probes"]["strict"].update(
+                raw_first_reply="ea")),
+            ("effective artificial mismatch", lambda r: r["candidates"][0]["adopted_probes"]["strict"].update(
+                effective_top_reply_is_artificial=False)),
+        ):
+            raw = copy.deepcopy(inherited_art)
+            mutate(raw)
+            trace = next(t for t in traces["traces_t8_1_r5_supplemental.jsonl"]
+                         if t["problem_id"] == "r5-focus-refill-inherited-art-pv")
+            with self.subTest(r5_mutation=label):
+                self.assertTrue(read_back(trace, raw))
+        root = next(t for t in traces["traces_t8_1_r5_supplemental.jsonl"] if t["problem_id"] == "r5-root-art-pv-blocked")
+        raw = copy.deepcopy(handoff["r5-root-art-pv-blocked"])
+        raw["candidates"][0]["adopted_probes"]["strict"]["raw_first_reply"] = "not-reply"
+        self.assertTrue(read_back(root, raw))
 
 
 if __name__ == "__main__":
