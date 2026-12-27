@@ -14,11 +14,43 @@
 #include <boost/asio/this_coro.hpp>
 
 #include "common/board_state.hpp"
+#include "common/sgf_codec.hpp"
 #include "common/zobrist.hpp"
 #include "solver/tree_distiller.hpp"
 
 namespace tsumego::v1 {
 namespace {
+
+std::string FormatMoveLabelForProvenance(MoveOrPass mv) {
+    if (mv.is_pass()) {
+        return "pass";
+    }
+    const auto formatted = FormatSgfCoord(mv.to_coord());
+    return formatted.has_value() ? *formatted : "invalid";
+}
+
+std::optional<MoveOrPass> ExtractFirstReplyFromPv(
+    std::span<const MoveOrPass> pv,
+    MoveOrPass cand) noexcept {
+    if (pv.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t idx = (pv.front() == cand) ? 1U : 0U;
+    if (idx >= pv.size() || !pv[idx].is_valid()) {
+        return std::nullopt;
+    }
+    return pv[idx];
+}
+
+std::optional<MoveOrPass> ExtractChildMoveInfoFirstReply(const MoveEvalInfo& info) noexcept {
+    if (info.move.is_valid()) {
+        return info.move;
+    }
+    if (!info.pv.empty() && info.pv.front().is_valid()) {
+        return info.pv.front();
+    }
+    return std::nullopt;
+}
 
 const char* ProbeIdString(ProbeVariant variant) noexcept {
     switch (variant) {
@@ -878,6 +910,12 @@ RunTier1ProbeOrchestration(
                 ev.witness_mask_source = eval_own.source;
             }
             ev.pv = info.pv;
+            ev.raw_first_reply_known = true;
+            ev.raw_first_reply = ExtractFirstReplyFromPv(info.pv, info.move);
+            ev.pv_inherited = false;
+            ev.inherited_from_query_id = std::nullopt;
+            ev.inherited_from_response_location = std::nullopt;
+            ev.saw_secondary_artificial = false;
             ev.reservation_id = outcome.reservation.id;
             ev.query_id = outcome.query.query_id;
 
@@ -1348,6 +1386,11 @@ RunTier1ProbeOrchestration(
             ev.witness_mask_source = eval_own.source;
         }
         // Preserve raw best reply PV (without stripping artificial points) when refill returned move_infos.
+        ev.raw_first_reply_known = true;
+        ev.pv_inherited = false;
+        ev.inherited_from_query_id = std::nullopt;
+        ev.inherited_from_response_location = std::nullopt;
+        ev.saw_secondary_artificial = false;
         std::vector<MoveOrPass> refill_pv;
         if (!kr.move_infos.empty()) {
             const MoveEvalInfo* best_reply = nullptr;
@@ -1361,6 +1404,23 @@ RunTier1ProbeOrchestration(
                 }
             }
             if (best_reply != nullptr) {
+                ev.raw_first_reply = ExtractChildMoveInfoFirstReply(*best_reply);
+                const bool top_is_art =
+                    ev.raw_first_reply.has_value() && !ev.raw_first_reply->is_pass() &&
+                    artificial_mask.test(ev.raw_first_reply->to_coord());
+                if (!top_is_art) {
+                    for (const MoveEvalInfo& info : kr.move_infos) {
+                        if (&info == best_reply || info.visits == 0U) {
+                            continue;
+                        }
+                        const auto rep = ExtractChildMoveInfoFirstReply(info);
+                        if (rep.has_value() && !rep->is_pass() &&
+                            artificial_mask.test(rep->to_coord())) {
+                            ev.saw_secondary_artificial = true;
+                            break;
+                        }
+                    }
+                }
                 refill_pv.push_back(bundle.move);
                 std::vector<MoveOrPass> tail = best_reply->pv;
                 if (tail.empty() || tail.front() != best_reply->move) {
@@ -1374,30 +1434,42 @@ RunTier1ProbeOrchestration(
         ev.reservation_id = res->id;
         ev.query_id = query->query_id;
 
+        auto assign_refill_evidence = [&](std::optional<ProbeSampleEvidence>& slot) {
+            if (!refill_pv.empty()) {
+                if (slot.has_value()) {
+                    ev.policy_prior = slot->policy_prior;
+                }
+                ev.pv = std::move(refill_pv);
+            } else if (slot.has_value()) {
+                ev.policy_prior = slot->policy_prior;
+                ev.pv = slot->pv;
+                if (ExtractFirstReplyFromPv(ev.pv, bundle.move).has_value()) {
+                    ev.pv_inherited = true;
+                    ev.inherited_from_query_id =
+                        (slot->pv_inherited && slot->inherited_from_query_id.has_value())
+                            ? slot->inherited_from_query_id
+                            : std::optional<std::string>(slot->query_id);
+                    ev.inherited_from_response_location =
+                        (slot->pv_inherited && slot->inherited_from_response_location.has_value())
+                            ? slot->inherited_from_response_location
+                            : std::optional<std::string>(
+                                  slot->from_single_step_refill
+                                      ? std::string("root_visits")
+                                      : ("move_infos[move=" +
+                                         FormatMoveLabelForProvenance(bundle.move) + "]"));
+                }
+            } else {
+                ev.pv.clear();
+            }
+            slot = std::move(ev);
+        };
+
         if (pv == ProbeVariant::kStrict) {
-            if (bundle.strict_evidence.has_value()) {
-                ev.policy_prior = bundle.strict_evidence->policy_prior;
-                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.strict_evidence->pv;
-            } else {
-                ev.pv = std::move(refill_pv);
-            }
-            bundle.strict_evidence = std::move(ev);
+            assign_refill_evidence(bundle.strict_evidence);
         } else if (pv == ProbeVariant::kLenient) {
-            if (bundle.lenient_evidence.has_value()) {
-                ev.policy_prior = bundle.lenient_evidence->policy_prior;
-                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.lenient_evidence->pv;
-            } else {
-                ev.pv = std::move(refill_pv);
-            }
-            bundle.lenient_evidence = std::move(ev);
+            assign_refill_evidence(bundle.lenient_evidence);
         } else {
-            if (bundle.equal_evidence.has_value()) {
-                ev.policy_prior = bundle.equal_evidence->policy_prior;
-                ev.pv = !refill_pv.empty() ? std::move(refill_pv) : bundle.equal_evidence->pv;
-            } else {
-                ev.pv = std::move(refill_pv);
-            }
-            bundle.equal_evidence = std::move(ev);
+            assign_refill_evidence(bundle.equal_evidence);
         }
         co_return IsProbeSampleSufficient(
             (pv == ProbeVariant::kStrict) ? *bundle.strict_evidence

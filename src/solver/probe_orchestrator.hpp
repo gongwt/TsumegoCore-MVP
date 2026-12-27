@@ -59,6 +59,13 @@ struct ProbeSampleEvidence {
     std::vector<MoveOrPass> pv;
     uint64_t reservation_id = 0;
     std::string query_id;
+    // R5 (R4-P1-1 / R4-P1-2): Separate THIS query's own raw first reply from any inherited effective PV.
+    std::optional<MoveOrPass> raw_first_reply;
+    bool raw_first_reply_known = false;
+    bool pv_inherited = false;
+    std::optional<std::string> inherited_from_query_id;
+    std::optional<std::string> inherited_from_response_location;
+    bool saw_secondary_artificial = false;
 };
 
 struct CandidateProbeBundle {

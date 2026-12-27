@@ -63,6 +63,14 @@ struct CandidateProbeAdoptionRecord {
     std::optional<std::string> raw_first_reply; // nullopt when PV has no reply beyond candidate
     bool top_reply_is_artificial = false;
     bool secondary_artificial_ignored = false;
+    // R5 (R4-P1-1): Effective PV adopted by solver & inheritance provenance when raw reply is absent.
+    std::string first_reply_source = "none"; // raw_response | inherited_from_prior_probe | none
+    std::vector<std::string> effective_pv;
+    std::optional<std::string> effective_first_reply;
+    bool effective_top_reply_is_artificial = false;
+    bool pv_inherited = false;
+    std::optional<std::string> inherited_from_query_id;
+    std::optional<std::string> inherited_from_response_location;
 };
 
 struct CandidateEvidenceRecord {

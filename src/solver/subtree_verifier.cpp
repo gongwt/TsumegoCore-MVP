@@ -1606,6 +1606,11 @@ RunTier2SubtreeVerification(
             ev.target_ownership_mean = node_eval.mean;
             ev.witness_mask_source = node_eval.source;
         }
+        ev.raw_first_reply_known = true;
+        ev.pv_inherited = false;
+        ev.inherited_from_query_id = std::nullopt;
+        ev.inherited_from_response_location = std::nullopt;
+        ev.saw_secondary_artificial = false;
         if (!kr.move_infos.empty()) {
             const MoveEvalInfo* best_reply = nullptr;
             for (const MoveEvalInfo& info : kr.move_infos) {
@@ -1618,6 +1623,11 @@ RunTier2SubtreeVerification(
                 }
             }
             if (best_reply != nullptr) {
+                if (best_reply->move.is_valid()) {
+                    ev.raw_first_reply = best_reply->move;
+                } else if (!best_reply->pv.empty() && best_reply->pv.front().is_valid()) {
+                    ev.raw_first_reply = best_reply->pv.front();
+                }
                 std::vector<MoveOrPass> tail = best_reply->pv;
                 if (tail.empty() || tail.front() != best_reply->move) {
                     if (best_reply->move.is_valid()) {

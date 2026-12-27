@@ -1266,8 +1266,6 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
     struct StabilityDeepeningState {
         bool attempted = false;
         bool budget_exhausted = false;
-        bool strict_saw_secondary_artificial = false;
-        bool lenient_saw_secondary_artificial = false;
         std::optional<ProbeSampleEvidence> deepened_strict;
         std::optional<ProbeSampleEvidence> deepened_lenient;
         std::vector<MoveEvalInfo> deepened_reply_infos;
@@ -1283,9 +1281,6 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
     std::vector<std::optional<uint32_t>> equal_visits_arr(QueryBudgetTracker::kCandidateSlots);
     std::vector<std::optional<CandidateEvidenceRecord>> cand_evidence_by_idx(
         QueryBudgetTracker::kCandidateSlots);
-    std::vector<bool> fallback_strict_sec_art(QueryBudgetTracker::kCandidateSlots, false);
-    std::vector<bool> fallback_lenient_sec_art(QueryBudgetTracker::kCandidateSlots, false);
-    std::vector<bool> fallback_equal_sec_art(QueryBudgetTracker::kCandidateSlots, false);
 
     auto format_move_str = [](MoveOrPass mv) -> std::string {
         if (mv.is_pass()) {
@@ -1295,9 +1290,31 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
         return s.has_value() ? *s : "invalid";
     };
 
+    auto extract_first_reply_from_pv =
+        [](std::span<const MoveOrPass> pv, MoveOrPass cand) noexcept -> std::optional<MoveOrPass> {
+        if (pv.empty()) {
+            return std::nullopt;
+        }
+        const std::size_t idx = (pv.front() == cand) ? 1U : 0U;
+        if (idx >= pv.size() || !pv[idx].is_valid()) {
+            return std::nullopt;
+        }
+        return pv[idx];
+    };
+
+    auto extract_child_info_first_reply =
+        [](const MoveEvalInfo& info) noexcept -> std::optional<MoveOrPass> {
+        if (info.move.is_valid()) {
+            return info.move;
+        }
+        if (!info.pv.empty() && info.pv.front().is_valid()) {
+            return info.pv.front();
+        }
+        return std::nullopt;
+    };
+
     auto build_probe_adoption = [&](const ProbeSampleEvidence& ev,
-                                    MoveOrPass cand,
-                                    bool saw_secondary_art) -> CandidateProbeAdoptionRecord {
+                                    MoveOrPass cand) -> CandidateProbeAdoptionRecord {
         CandidateProbeAdoptionRecord rec;
         rec.query_id = ev.query_id;
         rec.visits = ev.visits;
@@ -1314,16 +1331,42 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             rec.visits_source = "focus_refill_single_step";
             rec.response_location = "root_visits";
         }
-        if (!ev.pv.empty()) {
-            const std::size_t rep_idx = (ev.pv.front() == cand) ? 1U : 0U;
-            if (rep_idx < ev.pv.size()) {
-                const MoveOrPass rep = ev.pv[rep_idx];
-                rec.raw_first_reply = format_move_str(rep);
-                rec.top_reply_is_artificial =
-                    (!rep.is_pass() && rep.is_valid() && artificial_mask.test(rep.to_coord()));
-            }
+        rec.effective_pv.reserve(ev.pv.size());
+        for (const MoveOrPass pm : ev.pv) {
+            rec.effective_pv.push_back(format_move_str(pm));
         }
-        rec.secondary_artificial_ignored = (!rec.top_reply_is_artificial && saw_secondary_art);
+        const std::optional<MoveOrPass> eff_rep = extract_first_reply_from_pv(ev.pv, cand);
+        if (eff_rep.has_value()) {
+            rec.effective_first_reply = format_move_str(*eff_rep);
+            rec.effective_top_reply_is_artificial =
+                (!eff_rep->is_pass() && eff_rep->is_valid() &&
+                 artificial_mask.test(eff_rep->to_coord()));
+        }
+        const std::optional<MoveOrPass> raw_rep =
+            ev.raw_first_reply_known ? ev.raw_first_reply : eff_rep;
+        if (raw_rep.has_value() && raw_rep->is_valid()) {
+            rec.raw_first_reply = format_move_str(*raw_rep);
+            rec.top_reply_is_artificial =
+                (!raw_rep->is_pass() && artificial_mask.test(raw_rep->to_coord()));
+        }
+        rec.secondary_artificial_ignored =
+            (!rec.top_reply_is_artificial && ev.saw_secondary_artificial);
+        if (rec.raw_first_reply.has_value()) {
+            rec.first_reply_source = "raw_response";
+            rec.pv_inherited = false;
+            rec.inherited_from_query_id = std::nullopt;
+            rec.inherited_from_response_location = std::nullopt;
+        } else if (ev.pv_inherited && rec.effective_first_reply.has_value()) {
+            rec.first_reply_source = "inherited_from_prior_probe";
+            rec.pv_inherited = true;
+            rec.inherited_from_query_id = ev.inherited_from_query_id;
+            rec.inherited_from_response_location = ev.inherited_from_response_location;
+        } else {
+            rec.first_reply_source = "none";
+            rec.pv_inherited = false;
+            rec.inherited_from_query_id = std::nullopt;
+            rec.inherited_from_response_location = std::nullopt;
+        }
         return rec;
     };
 
@@ -1337,28 +1380,6 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                 perf->candidate_evidence.push_back(*opt);
             }
         }
-    };
-
-    auto sec_art_for_sample = [&](const ProbeSampleEvidence& ev,
-                                  MoveOrPass cand,
-                                  ProbeVariant pv) -> bool {
-        if (!ev.from_single_step_refill) {
-            return false;
-        }
-        if (ev.query_id.find("_stab_") != std::string::npos) {
-            const StabilityDeepeningState& st_s = stability_by_idx[cand.index];
-            return (pv == ProbeVariant::kStrict)
-                       ? st_s.strict_saw_secondary_artificial
-                       : ((pv == ProbeVariant::kLenient) ? st_s.lenient_saw_secondary_artificial
-                                                         : false);
-        }
-        if (ev.query_id.find("_fb_") != std::string::npos) {
-            return (pv == ProbeVariant::kStrict)
-                       ? fallback_strict_sec_art[cand.index]
-                       : ((pv == ProbeVariant::kLenient) ? fallback_lenient_sec_art[cand.index]
-                                                         : fallback_equal_sec_art[cand.index]);
-        }
-        return false;
     };
     std::vector<KoDiagnosticRecord> ko_diags_by_idx(QueryBudgetTracker::kCandidateSlots);
     std::vector<std::optional<std::string>> ko_ans_branch_ids(QueryBudgetTracker::kCandidateSlots);
@@ -1479,25 +1500,29 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         if (b.equal_evidence.has_value()) e_ptr = &(*b.equal_evidence);
                     }
                     if (s_ptr != nullptr) {
-                        crec.strict_probe = build_probe_adoption(
-                            *s_ptr, mv, sec_art_for_sample(*s_ptr, mv, ProbeVariant::kStrict));
+                        crec.strict_probe = build_probe_adoption(*s_ptr, mv);
                     }
                     if (l_ptr != nullptr) {
-                        crec.lenient_probe = build_probe_adoption(
-                            *l_ptr, mv, sec_art_for_sample(*l_ptr, mv, ProbeVariant::kLenient));
+                        crec.lenient_probe = build_probe_adoption(*l_ptr, mv);
                     }
                     if (e_ptr != nullptr) {
-                        crec.equal_probe = build_probe_adoption(
-                            *e_ptr, mv, sec_art_for_sample(*e_ptr, mv, ProbeVariant::kEqual));
+                        crec.equal_probe = build_probe_adoption(*e_ptr, mv);
                     }
                     const bool blocked_art =
-                        (crec.strict_probe.has_value() && crec.strict_probe->top_reply_is_artificial) ||
-                        (crec.lenient_probe.has_value() && crec.lenient_probe->top_reply_is_artificial) ||
-                        (crec.equal_probe.has_value() && crec.equal_probe->top_reply_is_artificial);
+                        (crec.strict_probe.has_value() &&
+                         (crec.strict_probe->top_reply_is_artificial ||
+                          crec.strict_probe->effective_top_reply_is_artificial)) ||
+                        (crec.lenient_probe.has_value() &&
+                         (crec.lenient_probe->top_reply_is_artificial ||
+                          crec.lenient_probe->effective_top_reply_is_artificial)) ||
+                        (crec.equal_probe.has_value() &&
+                         (crec.equal_probe->top_reply_is_artificial ||
+                          crec.equal_probe->effective_top_reply_is_artificial));
                     const bool sec_art =
                         !blocked_art &&
                         ((crec.strict_probe.has_value() && crec.strict_probe->secondary_artificial_ignored) ||
-                         (crec.lenient_probe.has_value() && crec.lenient_probe->secondary_artificial_ignored));
+                         (crec.lenient_probe.has_value() && crec.lenient_probe->secondary_artificial_ignored) ||
+                         (crec.equal_probe.has_value() && crec.equal_probe->secondary_artificial_ignored));
                     crec.artificial_dependency_disposition =
                         blocked_art ? "blocked_unresolved"
                                     : (sec_art ? "secondary_ignored_legal_top" : "none");
@@ -2150,11 +2175,15 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
 
             auto make_deep_sample = [&](ProbeVariant pv,
                                         const AuxQueryOutput& qout,
-                                        std::span<const MoveOrPass> orig_pv,
-                                        bool* out_saw_secondary_art) {
+                                        const ProbeSampleEvidence& orig_ev) {
                 ProbeSampleEvidence ev;
                 ev.probe = pv;
                 ev.from_single_step_refill = true;
+                ev.raw_first_reply_known = true;
+                ev.pv_inherited = false;
+                ev.inherited_from_query_id = std::nullopt;
+                ev.inherited_from_response_location = std::nullopt;
+                ev.saw_secondary_artificial = false;
                 ev.visits = qout.result.root_visits;
                 ev.requested_max_visits = qout.query.max_visits;
                 ev.winrate_defender = qout.result.root_winrate_defender;
@@ -2198,33 +2227,24 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         }
                     }
                 }
-                if (out_saw_secondary_art != nullptr) {
-                    *out_saw_secondary_art = false;
+                if (best_raw_info != nullptr) {
+                    ev.raw_first_reply = extract_child_info_first_reply(*best_raw_info);
                     const bool top_is_art =
-                        (best_raw_info != nullptr) &&
-                        ((!best_raw_info->move.is_pass() && best_raw_info->move.is_valid() &&
-                          artificial_mask.test(best_raw_info->move.to_coord())) ||
-                         (!best_raw_info->pv.empty() && !best_raw_info->pv.front().is_pass() &&
-                          best_raw_info->pv.front().is_valid() &&
-                          artificial_mask.test(best_raw_info->pv.front().to_coord())));
+                        ev.raw_first_reply.has_value() && !ev.raw_first_reply->is_pass() &&
+                        artificial_mask.test(ev.raw_first_reply->to_coord());
                     if (!top_is_art) {
                         for (const MoveEvalInfo& info : qout.result.move_infos) {
                             if (&info == best_raw_info || info.visits == 0U) {
                                 continue;
                             }
-                            const bool move_art = !info.move.is_pass() && info.move.is_valid() &&
-                                                  artificial_mask.test(info.move.to_coord());
-                            const bool pv_art = !info.pv.empty() && !info.pv.front().is_pass() &&
-                                                info.pv.front().is_valid() &&
-                                                artificial_mask.test(info.pv.front().to_coord());
-                            if (move_art || pv_art) {
-                                *out_saw_secondary_art = true;
+                            const auto rep = extract_child_info_first_reply(info);
+                            if (rep.has_value() && !rep->is_pass() &&
+                                artificial_mask.test(rep->to_coord())) {
+                                ev.saw_secondary_artificial = true;
                                 break;
                             }
                         }
                     }
-                }
-                if (best_raw_info != nullptr) {
                     ev.pv = {mv};
                     std::vector<MoveOrPass> tail = best_raw_info->pv;
                     if (tail.empty() || tail.front() != best_raw_info->move) {
@@ -2233,25 +2253,37 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         }
                     }
                     ev.pv.insert(ev.pv.end(), tail.begin(), tail.end());
-                } else if (!orig_pv.empty() && orig_pv.front() == mv) {
-                    ev.pv.assign(orig_pv.begin(), orig_pv.end());
                 } else {
-                    ev.pv = {mv};
+                    ev.raw_first_reply = std::nullopt;
+                    if (!orig_ev.pv.empty() && orig_ev.pv.front() == mv) {
+                        ev.pv = orig_ev.pv;
+                        if (extract_first_reply_from_pv(ev.pv, mv).has_value()) {
+                            ev.pv_inherited = true;
+                            ev.inherited_from_query_id =
+                                (orig_ev.pv_inherited && orig_ev.inherited_from_query_id.has_value())
+                                    ? orig_ev.inherited_from_query_id
+                                    : std::optional<std::string>(orig_ev.query_id);
+                            ev.inherited_from_response_location =
+                                (orig_ev.pv_inherited &&
+                                 orig_ev.inherited_from_response_location.has_value())
+                                    ? orig_ev.inherited_from_response_location
+                                    : std::optional<std::string>(
+                                          orig_ev.from_single_step_refill
+                                              ? std::string("root_visits")
+                                              : ("move_infos[move=" + format_move_str(mv) + "]"));
+                        }
+                    } else {
+                        ev.pv = {mv};
+                    }
                 }
                 ev.reservation_id = qout.reservation_id;
                 ev.query_id = qout.query.query_id;
                 return ev;
             };
             st_state.deepened_strict = make_deep_sample(
-                ProbeVariant::kStrict,
-                ds_out,
-                b_opt->strict_evidence->pv,
-                &st_state.strict_saw_secondary_artificial);
+                ProbeVariant::kStrict, ds_out, *b_opt->strict_evidence);
             st_state.deepened_lenient = make_deep_sample(
-                ProbeVariant::kLenient,
-                dl_out,
-                b_opt->lenient_evidence->pv,
-                &st_state.lenient_saw_secondary_artificial);
+                ProbeVariant::kLenient, dl_out, *b_opt->lenient_evidence);
         } else {
             st_state.budget_exhausted =
                 (tracker.remaining_total() == 0U ||
@@ -2828,16 +2860,13 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                 crec.move = mv;
                 crec.evaluated = true;
                 if (b.strict_evidence.has_value()) {
-                    crec.strict_probe = build_probe_adoption(
-                        *b.strict_evidence, mv, sec_art_for_sample(*b.strict_evidence, mv, ProbeVariant::kStrict));
+                    crec.strict_probe = build_probe_adoption(*b.strict_evidence, mv);
                 }
                 if (b.lenient_evidence.has_value()) {
-                    crec.lenient_probe = build_probe_adoption(
-                        *b.lenient_evidence, mv, sec_art_for_sample(*b.lenient_evidence, mv, ProbeVariant::kLenient));
+                    crec.lenient_probe = build_probe_adoption(*b.lenient_evidence, mv);
                 }
                 if (b.equal_evidence.has_value()) {
-                    crec.equal_probe = build_probe_adoption(
-                        *b.equal_evidence, mv, sec_art_for_sample(*b.equal_evidence, mv, ProbeVariant::kEqual));
+                    crec.equal_probe = build_probe_adoption(*b.equal_evidence, mv);
                 }
                 crec.artificial_dependency_disposition = "none";
                 cand_evidence_by_idx[idx] = std::move(crec);
@@ -2869,22 +2898,25 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                 crec.move = mv;
                 crec.evaluated = true;
                 if (b.strict_evidence.has_value()) {
-                    crec.strict_probe = build_probe_adoption(
-                        *b.strict_evidence, mv, sec_art_for_sample(*b.strict_evidence, mv, ProbeVariant::kStrict));
+                    crec.strict_probe = build_probe_adoption(*b.strict_evidence, mv);
                 }
                 if (b.lenient_evidence.has_value()) {
-                    crec.lenient_probe = build_probe_adoption(
-                        *b.lenient_evidence, mv, sec_art_for_sample(*b.lenient_evidence, mv, ProbeVariant::kLenient));
+                    crec.lenient_probe = build_probe_adoption(*b.lenient_evidence, mv);
                 }
                 if (b.equal_evidence.has_value()) {
-                    crec.equal_probe = build_probe_adoption(
-                        *b.equal_evidence, mv, sec_art_for_sample(*b.equal_evidence, mv, ProbeVariant::kEqual));
+                    crec.equal_probe = build_probe_adoption(*b.equal_evidence, mv);
                 }
                 const bool blocked_art =
                     (b.unresolved_reason.find("artificial") != std::string::npos) ||
-                    (crec.strict_probe.has_value() && crec.strict_probe->top_reply_is_artificial) ||
-                    (crec.lenient_probe.has_value() && crec.lenient_probe->top_reply_is_artificial) ||
-                    (crec.equal_probe.has_value() && crec.equal_probe->top_reply_is_artificial);
+                    (crec.strict_probe.has_value() &&
+                     (crec.strict_probe->top_reply_is_artificial ||
+                      crec.strict_probe->effective_top_reply_is_artificial)) ||
+                    (crec.lenient_probe.has_value() &&
+                     (crec.lenient_probe->top_reply_is_artificial ||
+                      crec.lenient_probe->effective_top_reply_is_artificial)) ||
+                    (crec.equal_probe.has_value() &&
+                     (crec.equal_probe->top_reply_is_artificial ||
+                      crec.equal_probe->effective_top_reply_is_artificial));
                 crec.artificial_dependency_disposition =
                     blocked_art ? "blocked_unresolved" : "none";
                 cand_evidence_by_idx[idx] = std::move(crec);
@@ -3482,13 +3514,10 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
             CandidateEvidenceRecord crec;
             crec.move = mv;
             crec.evaluated = true;
-            crec.strict_probe = build_probe_adoption(
-                *adopted_strict, mv, sec_art_for_sample(*adopted_strict, mv, ProbeVariant::kStrict));
-            crec.lenient_probe = build_probe_adoption(
-                *adopted_lenient, mv, sec_art_for_sample(*adopted_lenient, mv, ProbeVariant::kLenient));
+            crec.strict_probe = build_probe_adoption(*adopted_strict, mv);
+            crec.lenient_probe = build_probe_adoption(*adopted_lenient, mv);
             if (b.equal_evidence.has_value()) {
-                crec.equal_probe = build_probe_adoption(
-                    *b.equal_evidence, mv, sec_art_for_sample(*b.equal_evidence, mv, ProbeVariant::kEqual));
+                crec.equal_probe = build_probe_adoption(*b.equal_evidence, mv);
             }
             const bool blocked_by_art =
                 (summary.status == LifeStatus::kUnknown) &&
@@ -3497,12 +3526,17 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                  (sc_res.classification_reason.find("artificial") != std::string::npos) ||
                  (sc_res.seki_check_reason.find("artificial") != std::string::npos) ||
                  crec.strict_probe->top_reply_is_artificial ||
+                 crec.strict_probe->effective_top_reply_is_artificial ||
                  crec.lenient_probe->top_reply_is_artificial ||
-                 (crec.equal_probe.has_value() && crec.equal_probe->top_reply_is_artificial));
+                 crec.lenient_probe->effective_top_reply_is_artificial ||
+                 (crec.equal_probe.has_value() &&
+                  (crec.equal_probe->top_reply_is_artificial ||
+                   crec.equal_probe->effective_top_reply_is_artificial)));
             const bool sec_ignored =
                 !blocked_by_art &&
                 (crec.strict_probe->secondary_artificial_ignored ||
-                 crec.lenient_probe->secondary_artificial_ignored);
+                 crec.lenient_probe->secondary_artificial_ignored ||
+                 (crec.equal_probe.has_value() && crec.equal_probe->secondary_artificial_ignored));
             crec.artificial_dependency_disposition =
                 blocked_by_art ? "blocked_unresolved"
                                : (sec_ignored ? "secondary_ignored_legal_top" : "none");
@@ -3877,7 +3911,11 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         ev.witness_mask_source = eval_own.source;
                     }
                     // K7/K3: Preserve raw best reply PV from fallback single-step response (no stripping).
-                    bool saw_fb_sec_art = false;
+                    ev.raw_first_reply_known = true;
+                    ev.pv_inherited = false;
+                    ev.inherited_from_query_id = std::nullopt;
+                    ev.inherited_from_response_location = std::nullopt;
+                    ev.saw_secondary_artificial = false;
                     if (!kr.move_infos.empty()) {
                         const MoveEvalInfo* best_rep = nullptr;
                         for (const MoveEvalInfo& info : kr.move_infos) {
@@ -3889,30 +3927,24 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                                 best_rep = &info;
                             }
                         }
-                        const bool top_is_art =
-                            (best_rep != nullptr) &&
-                            ((!best_rep->move.is_pass() && best_rep->move.is_valid() &&
-                              artificial_mask.test(best_rep->move.to_coord())) ||
-                             (!best_rep->pv.empty() && !best_rep->pv.front().is_pass() &&
-                              best_rep->pv.front().is_valid() &&
-                              artificial_mask.test(best_rep->pv.front().to_coord())));
-                        if (!top_is_art) {
-                            for (const MoveEvalInfo& info : kr.move_infos) {
-                                if (&info == best_rep || info.visits == 0U) {
-                                    continue;
-                                }
-                                const bool move_art = !info.move.is_pass() && info.move.is_valid() &&
-                                                      artificial_mask.test(info.move.to_coord());
-                                const bool pv_art = !info.pv.empty() && !info.pv.front().is_pass() &&
-                                                    info.pv.front().is_valid() &&
-                                                    artificial_mask.test(info.pv.front().to_coord());
-                                if (move_art || pv_art) {
-                                    saw_fb_sec_art = true;
-                                    break;
+                        if (best_rep != nullptr) {
+                            ev.raw_first_reply = extract_child_info_first_reply(*best_rep);
+                            const bool top_is_art =
+                                ev.raw_first_reply.has_value() && !ev.raw_first_reply->is_pass() &&
+                                artificial_mask.test(ev.raw_first_reply->to_coord());
+                            if (!top_is_art) {
+                                for (const MoveEvalInfo& info : kr.move_infos) {
+                                    if (&info == best_rep || info.visits == 0U) {
+                                        continue;
+                                    }
+                                    const auto rep = extract_child_info_first_reply(info);
+                                    if (rep.has_value() && !rep->is_pass() &&
+                                        artificial_mask.test(rep->to_coord())) {
+                                        ev.saw_secondary_artificial = true;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if (best_rep != nullptr) {
                             ev.pv = {mv};
                             std::vector<MoveOrPass> tail = best_rep->pv;
                             if (tail.empty() || tail.front() != best_rep->move) {
@@ -3922,9 +3954,11 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                             }
                             ev.pv.insert(ev.pv.end(), tail.begin(), tail.end());
                         } else {
+                            ev.raw_first_reply = std::nullopt;
                             ev.pv = {mv};
                         }
                     } else {
+                        ev.raw_first_reply = std::nullopt;
                         const std::optional<ProbeSampleEvidence>* prev_ev =
                             (pv == ProbeVariant::kStrict)    ? &b.strict_evidence
                             : (pv == ProbeVariant::kLenient) ? &b.lenient_evidence
@@ -3932,6 +3966,23 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                         if (prev_ev->has_value() && !(*prev_ev)->pv.empty() &&
                             (*prev_ev)->pv.front() == mv) {
                             ev.pv = (*prev_ev)->pv;
+                            if (extract_first_reply_from_pv(ev.pv, mv).has_value()) {
+                                ev.pv_inherited = true;
+                                ev.inherited_from_query_id =
+                                    ((*prev_ev)->pv_inherited &&
+                                     (*prev_ev)->inherited_from_query_id.has_value())
+                                        ? (*prev_ev)->inherited_from_query_id
+                                        : std::optional<std::string>((*prev_ev)->query_id);
+                                ev.inherited_from_response_location =
+                                    ((*prev_ev)->pv_inherited &&
+                                     (*prev_ev)->inherited_from_response_location.has_value())
+                                        ? (*prev_ev)->inherited_from_response_location
+                                        : std::optional<std::string>(
+                                              (*prev_ev)->from_single_step_refill
+                                                  ? std::string("root_visits")
+                                                  : ("move_infos[move=" + format_move_str(mv) +
+                                                     "]"));
+                            }
                         } else {
                             ev.pv = {mv};
                         }
@@ -3939,13 +3990,10 @@ boost::asio::awaitable<SolveWithExportResult> KataGoFramedSolver::async_solve_wi
                     ev.reservation_id = res->id;
                     ev.query_id = qid;
                     if (pv == ProbeVariant::kStrict) {
-                        fallback_strict_sec_art[mv.index] = saw_fb_sec_art;
                         b.strict_evidence = std::move(ev);
                     } else if (pv == ProbeVariant::kLenient) {
-                        fallback_lenient_sec_art[mv.index] = saw_fb_sec_art;
                         b.lenient_evidence = std::move(ev);
                     } else {
-                        fallback_equal_sec_art[mv.index] = saw_fb_sec_art;
                         b.equal_evidence = std::move(ev);
                     }
                     co_return true;

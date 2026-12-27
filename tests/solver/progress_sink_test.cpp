@@ -905,8 +905,10 @@ std::string InferProbeIdFromQueryId(const std::string& qid) {
     return "strict";
 }
 
-// A-P1-1: Determine raw first reply relative to the actual root pre-moves length
+// A-P1-1 / R4-P1-2: Determine raw first reply relative to the actual root pre-moves length
 // (never assume q.moves.empty() for kGameHistory problems).
+// For child queries (!is_root_query), mi.move IS the child reply move even when mi.pv is empty
+// or omits mi.move at front.
 std::optional<std::string> ExtractRawFirstReply(
     bool is_root_query,
     const MoveEvalInfo& mi,
@@ -915,18 +917,31 @@ std::optional<std::string> ExtractRawFirstReply(
     if (out_is_artificial != nullptr) {
         *out_is_artificial = false;
     }
-    if (mi.pv.empty()) {
+    std::optional<MoveOrPass> rep;
+    if (!is_root_query) {
+        if (mi.move.is_valid()) {
+            rep = mi.move;
+        } else if (!mi.pv.empty() && mi.pv.front().is_valid()) {
+            rep = mi.pv.front();
+        }
+    } else {
+        if (mi.pv.empty()) {
+            return std::nullopt;
+        }
+        const std::size_t idx = (mi.pv.front() == mi.move) ? 1U : 0U;
+        if (idx >= mi.pv.size() || !mi.pv[idx].is_valid()) {
+            return std::nullopt;
+        }
+        rep = mi.pv[idx];
+    }
+    if (!rep.has_value()) {
         return std::nullopt;
     }
-    const std::size_t idx = (is_root_query && mi.pv.front() == mi.move) ? 1U : 0U;
-    if (idx >= mi.pv.size()) {
-        return std::nullopt;
+    if (out_is_artificial != nullptr && artificial_mask != nullptr && !rep->is_pass() &&
+        rep->is_valid()) {
+        *out_is_artificial = artificial_mask->test(rep->to_coord());
     }
-    const MoveOrPass rep = mi.pv[idx];
-    if (out_is_artificial != nullptr && artificial_mask != nullptr && !rep.is_pass() && rep.is_valid()) {
-        *out_is_artificial = artificial_mask->test(rep.to_coord());
-    }
-    return FormatMoveLabel(rep);
+    return FormatMoveLabel(*rep);
 }
 
 std::size_t RootPreMovesLen(const TsumegoProblem& p) noexcept {
@@ -1077,6 +1092,20 @@ nlohmann::json ProbeAdoptionToJson(const CandidateProbeAdoptionRecord& pa) {
                                                            : nlohmann::json(nullptr)},
         {"top_reply_is_artificial", pa.top_reply_is_artificial},
         {"secondary_artificial_ignored", pa.secondary_artificial_ignored},
+        {"first_reply_source", pa.first_reply_source},
+        {"effective_pv", pa.effective_pv},
+        {"effective_first_reply", pa.effective_first_reply.has_value()
+                                      ? nlohmann::json(*pa.effective_first_reply)
+                                      : nlohmann::json(nullptr)},
+        {"effective_top_reply_is_artificial", pa.effective_top_reply_is_artificial},
+        {"pv_inherited", pa.pv_inherited},
+        {"inherited_from_query_id", pa.inherited_from_query_id.has_value()
+                                        ? nlohmann::json(*pa.inherited_from_query_id)
+                                        : nlohmann::json(nullptr)},
+        {"inherited_from_response_location",
+         pa.inherited_from_response_location.has_value()
+             ? nlohmann::json(*pa.inherited_from_response_location)
+             : nlohmann::json(nullptr)},
     };
 }
 
@@ -4066,6 +4095,580 @@ TEST(ProgressSinkTest, T81R4RawFirstReplyControlsAndMultiCandidatePartialArtific
 
     run_multi("r4-multi-cand-partial-art", false);
     run_multi("r4-multi-cand-partial-art-mixed", true);
+}
+
+// R5 (R4-P1-1 & R4-P1-2): Separate raw response first reply from inherited effective PV across
+// stability deepening, focus refill, and fallback single-step; capture child move even when PV is
+// empty or omits head; cover missing-head root PV, pass, and kGameHistory prefix controls.
+TEST(ProgressSinkTest, T81R5RawFirstReplyInheritanceAndChildEmptyPvControls) {
+    // Part A: Unit matrix for ExtractRawFirstReply & RecordRawExchange.
+    {
+        BitMask361 art_mask;
+        art_mask.set(Pt(5, 5)); // "ff"
+        bool is_art = false;
+
+        MoveEvalInfo mi;
+
+        // 1. Root empty PV -> nullopt
+        mi = MoveEvalInfo{};
+        mi.move = Mv(0, 3); // "da"
+        EXPECT_FALSE(ExtractRawFirstReply(true, mi, &art_mask, &is_art).has_value());
+        EXPECT_FALSE(is_art);
+
+        // 2. Root single-move PV [da] -> nullopt
+        mi.pv = {Mv(0, 3)};
+        EXPECT_FALSE(ExtractRawFirstReply(true, mi, &art_mask, &is_art).has_value());
+        EXPECT_FALSE(is_art);
+
+        // 3. Root normal PV [da, ce] -> "ce"
+        mi.pv = {Mv(0, 3), Mv(4, 2)};
+        EXPECT_EQ(ExtractRawFirstReply(true, mi, &art_mask, &is_art), std::optional<std::string>{"ce"});
+        EXPECT_FALSE(is_art);
+
+        // 4. Root missing-candidate-head PV: [ce], [pass], [ff(art)]
+        mi.pv = {Mv(4, 2)};
+        EXPECT_EQ(ExtractRawFirstReply(true, mi, &art_mask, &is_art), std::optional<std::string>{"ce"});
+        EXPECT_FALSE(is_art);
+        mi.pv = {MoveOrPass::pass()};
+        EXPECT_EQ(ExtractRawFirstReply(true, mi, &art_mask, &is_art), std::optional<std::string>{"pass"});
+        EXPECT_FALSE(is_art);
+        mi.pv = {Mv(5, 5)};
+        EXPECT_EQ(ExtractRawFirstReply(true, mi, &art_mask, &is_art), std::optional<std::string>{"ff"});
+        EXPECT_TRUE(is_art);
+
+        // 5. Root normal PV with pass reply [da, pass] -> "pass"
+        mi.pv = {Mv(0, 3), MoveOrPass::pass()};
+        EXPECT_EQ(ExtractRawFirstReply(true, mi, &art_mask, &is_art), std::optional<std::string>{"pass"});
+        EXPECT_FALSE(is_art);
+
+        // 6. Child empty PV: move=ff(art), pv=[] -> "ff", is_art=true
+        mi = MoveEvalInfo{};
+        mi.move = Mv(5, 5);
+        EXPECT_EQ(ExtractRawFirstReply(false, mi, &art_mask, &is_art), std::optional<std::string>{"ff"});
+        EXPECT_TRUE(is_art);
+
+        // 7. Child tail PV missing head: move=ff(art), pv=[ce] -> "ff", is_art=true
+        mi.pv = {Mv(4, 2)};
+        EXPECT_EQ(ExtractRawFirstReply(false, mi, &art_mask, &is_art), std::optional<std::string>{"ff"});
+        EXPECT_TRUE(is_art);
+
+        // 8. Child tail PV missing head: move=ce, pv=[dd] -> "ce", is_art=false
+        mi.move = Mv(4, 2);
+        mi.pv = {Mv(3, 3)};
+        EXPECT_EQ(ExtractRawFirstReply(false, mi, &art_mask, &is_art), std::optional<std::string>{"ce"});
+        EXPECT_FALSE(is_art);
+
+        // 9. Child pass with empty PV and tail PV
+        mi.move = MoveOrPass::pass();
+        mi.pv.clear();
+        EXPECT_EQ(ExtractRawFirstReply(false, mi, &art_mask, &is_art), std::optional<std::string>{"pass"});
+        EXPECT_FALSE(is_art);
+        mi.pv = {Mv(3, 3)};
+        EXPECT_EQ(ExtractRawFirstReply(false, mi, &art_mask, &is_art), std::optional<std::string>{"pass"});
+        EXPECT_FALSE(is_art);
+
+        // 10. kGameHistory RecordRawExchange with root_pre_moves_len=2 (depth 0 vs depth 1)
+        KataGoQuery q_root;
+        q_root.query_id = "r5_hist_root";
+        q_root.moves = {
+            ColoredMove{.color = Color::kBlack, .move = Mv(9, 9)},
+            ColoredMove{.color = Color::kWhite, .move = Mv(10, 10)},
+        };
+        KataGoResult kr_root;
+        kr_root.root_visits = 200U;
+        MoveEvalInfo root_mi;
+        root_mi.move = Mv(0, 3);
+        root_mi.visits = 200U;
+        root_mi.pv = {Mv(0, 3)};
+        kr_root.move_infos.push_back(root_mi);
+
+        KataGoQuery q_child = q_root;
+        q_child.query_id = "r5_hist_child";
+        q_child.moves.push_back(ColoredMove{.color = Color::kBlack, .move = Mv(0, 3)});
+        KataGoResult kr_child;
+        kr_child.root_visits = 70U;
+        MoveEvalInfo child_mi;
+        child_mi.move = Mv(5, 5);
+        child_mi.visits = 70U;
+        // empty pv intentionally
+        kr_child.move_infos.push_back(child_mi);
+
+        std::vector<CapturedRawExchange> exs;
+        RecordRawExchange(&exs, q_root, kr_root, 2U, &art_mask);
+        RecordRawExchange(&exs, q_child, kr_child, 2U, &art_mask);
+        ASSERT_EQ(exs.size(), 2U);
+        EXPECT_EQ(exs[0].continuation_depth, 0U);
+        EXPECT_TRUE(exs[0].move_infos[0].at("raw_first_reply").is_null());
+        EXPECT_FALSE(exs[0].move_infos[0].at("is_artificial_reply").get<bool>());
+        EXPECT_EQ(exs[1].continuation_depth, 1U);
+        EXPECT_EQ(exs[1].move_infos[0].at("raw_first_reply"), "ff");
+        EXPECT_TRUE(exs[1].move_infos[0].at("is_artificial_reply").get<bool>());
+    }
+
+    // Helper for Part B cases 1..4 on BuildTwoLibertyCornerProblem() (stability deepening).
+    auto run_stab_case = [&](const char* label,
+                             int mode) {
+        // mode 0: r5-stab-inherited-pv (root [da, ab], stab move_infos=[])
+        // mode 1: r5-stab-inherited-art-pv (root [da, trigger(art)], stab move_infos=[])
+        // mode 2: r5-stab-child-empty-pv (root [da], stab move=trigger(art), pv=[])
+        // mode 3: r5-stab-child-tail-pv (root [da], stab move=trigger(art), pv=[ab])
+        TsumegoProblem p = BuildTwoLibertyCornerProblem();
+        p.budget.max_tier2_queries = 16U;
+        p.budget.max_focus_queries = 0U;
+        p.budget.tier2_max_plies = 1U;
+        p.optimize_sente_and_score = true;
+
+        const auto pre_ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(pre_ctx.has_value());
+        const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
+        ASSERT_TRUE(pre_frame.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*pre_frame);
+        const MoveOrPass strict_trigger =
+            MoveOrPass::from_coord(pre_frame->probe(ProbeVariant::kStrict).ko_bank.slots.at(0).trigger_move);
+        const MoveOrPass lenient_trigger =
+            MoveOrPass::from_coord(pre_frame->probe(ProbeVariant::kLenient).ko_bank.slots.at(0).trigger_move);
+        const MoveOrPass legal_reply = Mv(1, 0); // "ab"
+        const MoveOrPass cand_da = Mv(0, 3);     // "da"
+
+        SolverStagePerfStats perf;
+        std::vector<CapturedRawExchange> raw_exchanges;
+        std::string root_strict_qid;
+        std::string root_lenient_qid;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [&](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                const bool is_len = (q.query_id.find("_lenient_") != std::string::npos);
+                const bool is_stab = (q.query_id.find("_stab_") != std::string::npos);
+                const bool is_sente_ref = (q.query_id.find("_sente_ref_") != std::string::npos);
+                const bool is_sente =
+                    !is_sente_ref && (q.query_id.find("_sente_") != std::string::npos);
+                const MoveOrPass trig = is_len ? lenient_trigger : strict_trigger;
+                KataGoResult kr = MakeAliveRootResponse(q, cand_da);
+                kr.queue_ms = 0U;
+                if (is_stab) {
+                    kr.root_visits = 70U;
+                    kr.root_ownership_defender->fill(is_len ? 0.85f : 0.86f);
+                    if (mode == 2 || mode == 3) {
+                        MoveEvalInfo art_info;
+                        art_info.move = trig;
+                        art_info.visits = 70U;
+                        art_info.ownership_defender = kr.root_ownership_defender;
+                        if (mode == 3) {
+                            art_info.pv = {legal_reply};
+                        }
+                        kr.move_infos.push_back(art_info);
+                    }
+                } else if (is_sente_ref || is_sente) {
+                    kr.root_ownership_defender->fill(0.90f);
+                } else if (!q.moves.empty()) {
+                    kr.root_visits = 70U;
+                    kr.root_ownership_defender->fill(is_len ? 0.85f : 0.86f);
+                } else {
+                    if (is_len) root_lenient_qid = q.query_id;
+                    else root_strict_qid = q.query_id;
+                    kr.root_ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                    kr.move_infos[0].visits = 200U;
+                    kr.move_infos[0].ownership_defender->fill(is_len ? 0.82f : 0.69f);
+                    if (mode == 0) {
+                        kr.move_infos[0].pv = {cand_da, legal_reply};
+                    } else if (mode == 1) {
+                        kr.move_infos[0].pv = {cand_da, trig};
+                    } else {
+                        kr.move_infos[0].pv = {cand_da};
+                    }
+                }
+                RecordRawExchange(&raw_exchanges, q, kr, RootPreMovesLen(p), &art_mask);
+                co_return kr;
+            });
+
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = label;
+        opts.manifest_sha256 = std::string(64U, 'b');
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = false;
+        opts.perf_stats_out = &perf;
+        opts.elapsed_ms_clock = []() { return 5U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        const auto exported = SerializeTrajectoryRecordJson(p, res, label, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value()) << label;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        ASSERT_EQ(perf.candidate_evidence.size(), 1U) << label;
+        const auto& ce = perf.candidate_evidence[0];
+        ASSERT_TRUE(ce.strict_probe.has_value() && ce.lenient_probe.has_value()) << label;
+        const auto& sp = *ce.strict_probe;
+        const auto& lp = *ce.lenient_probe;
+
+        if (mode == 0) {
+            EXPECT_EQ(sp.visits_source, "stability_deepening") << label;
+            EXPECT_EQ(lp.visits_source, "stability_deepening") << label;
+            ASSERT_FALSE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnconditionalAlive) << label;
+            EXPECT_EQ(ce.artificial_dependency_disposition, "none") << label;
+            EXPECT_FALSE(sp.raw_first_reply.has_value()) << label;
+            EXPECT_EQ(sp.first_reply_source, "inherited_from_prior_probe") << label;
+            EXPECT_TRUE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.inherited_from_query_id, std::optional<std::string>(root_strict_qid)) << label;
+            EXPECT_EQ(sp.inherited_from_response_location, std::optional<std::string>("move_infos[move=da]")) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>("ab")) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", "ab"})) << label;
+            EXPECT_FALSE(sp.effective_top_reply_is_artificial) << label;
+            EXPECT_EQ(lp.inherited_from_query_id, std::optional<std::string>(root_lenient_qid)) << label;
+        } else if (mode == 1) {
+            // Root already exposes artificial reply in PV -> StatusClassifier blocks fail-closed at root
+            // without dispatching unnecessary stability deepening queries.
+            EXPECT_EQ(sp.visits_source, "root_move_info") << label;
+            EXPECT_EQ(lp.visits_source, "root_move_info") << label;
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(ce.artificial_dependency_disposition, "blocked_unresolved") << label;
+            EXPECT_EQ(sp.raw_first_reply, std::optional<std::string>(FormatMoveLabel(strict_trigger))) << label;
+            EXPECT_TRUE(sp.top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.first_reply_source, "raw_response") << label;
+            EXPECT_FALSE(sp.pv_inherited) << label;
+            EXPECT_TRUE(sp.effective_top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>(FormatMoveLabel(strict_trigger))) << label;
+        } else {
+            EXPECT_EQ(sp.visits_source, "stability_deepening") << label;
+            EXPECT_EQ(lp.visits_source, "stability_deepening") << label;
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(ce.artificial_dependency_disposition, "blocked_unresolved") << label;
+            const std::string s_trig = FormatMoveLabel(strict_trigger);
+            const std::string l_trig = FormatMoveLabel(lenient_trigger);
+            EXPECT_EQ(sp.raw_first_reply, std::optional<std::string>(s_trig)) << label;
+            EXPECT_TRUE(sp.top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.first_reply_source, "raw_response") << label;
+            EXPECT_FALSE(sp.pv_inherited) << label;
+            EXPECT_EQ(lp.raw_first_reply, std::optional<std::string>(l_trig)) << label;
+            EXPECT_TRUE(lp.top_reply_is_artificial) << label;
+            if (mode == 3) {
+                EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", s_trig, "ab"})) << label;
+            }
+            for (const auto& ex : raw_exchanges) {
+                if (ex.query_id == sp.query_id) {
+                    ASSERT_EQ(ex.move_infos.size(), 1U) << label;
+                    EXPECT_EQ(ex.move_infos[0].at("raw_first_reply"), s_trig) << label;
+                    EXPECT_TRUE(ex.move_infos[0].at("is_artificial_reply").get<bool>()) << label;
+                }
+            }
+        }
+
+        MaybeAppendR4ExtraTraceAndSidecar(label, *exported, perf);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
+    };
+
+    run_stab_case("r5-stab-inherited-pv", 0);
+    run_stab_case("r5-root-art-pv-blocked", 1);
+    run_stab_case("r5-stab-child-empty-pv", 2);
+    run_stab_case("r5-stab-child-tail-pv", 3);
+
+    // Helper for Part B cases 5..9 on BuildEnclosedCornerProblem().
+    auto run_enclosed_case = [&](const char* label, int mode) {
+        // mode 0: r5-focus-refill-inherited-pv
+        // mode 1: r5-focus-refill-child-empty-pv
+        // mode 2: r5-fallback-inherited-pv
+        // mode 3: r5-root-pass-pv
+        // mode 4: r5-root-missing-head-pv
+        // mode 5: r5-focus-refill-inherited-art-pv
+        TsumegoProblem p = BuildEnclosedCornerProblem();
+        p.budget.total_query_budget = 16U;
+        p.budget.max_tier2_queries = 6U;
+        p.budget.min_candidate_visits = 30U;
+        p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production timeout_ms default stays 5000 ms
+        bool run_fb = false;
+        if (mode == 0 || mode == 1 || mode == 5) {
+            p.budget.max_focus_queries = 2U;
+            p.budget.max_fallback_queries = 0U;
+        } else if (mode == 2) {
+            p.budget.max_focus_queries = 0U;
+            p.budget.max_fallback_queries = 2U;
+            run_fb = true;
+        } else {
+            p.budget.max_focus_queries = 0U;
+            p.budget.max_fallback_queries = 0U;
+        }
+
+        const auto pre_ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(pre_ctx.has_value());
+        const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
+        ASSERT_TRUE(pre_frame.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*pre_frame);
+        const MoveOrPass art_mv{FirstPointIndex(art_mask)};
+        const MoveOrPass cand_da = Mv(0, 3); // "da"
+
+        SolverStagePerfStats perf;
+        std::vector<CapturedRawExchange> raw_exchanges;
+        std::string root_strict_qid;
+        std::string root_lenient_qid;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [&](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                const bool is_len = (q.query_id.find("_lenient_") != std::string::npos);
+                KataGoResult kr;
+                kr.queue_ms = 0U;
+                std::array<float, kBoardIntersections> own{};
+                own.fill(0.90f);
+                kr.root_ownership_defender = own;
+                if (q.moves.empty()) {
+                    if (is_len) root_lenient_qid = q.query_id;
+                    else root_strict_qid = q.query_id;
+                    kr.root_visits = 200U;
+                    MoveEvalInfo mi;
+                    mi.move = cand_da;
+                    mi.winrate_defender = 0.98;
+                    mi.score_lead_defender = 12.0;
+                    mi.policy_prior = 0.90;
+                    mi.ownership_defender = own;
+                    if (mode == 0 || mode == 1 || mode == 2 || mode == 5) {
+                        mi.visits = 10U;
+                        mi.pv = (mode == 1)   ? std::vector<MoveOrPass>{cand_da}
+                                : (mode == 5) ? std::vector<MoveOrPass>{cand_da, art_mv}
+                                              : std::vector<MoveOrPass>{cand_da, MoveOrPass::pass()};
+                    } else if (mode == 3) {
+                        mi.visits = 200U;
+                        mi.pv = {cand_da, MoveOrPass::pass()};
+                    } else {
+                        mi.visits = 200U;
+                        mi.pv = {MoveOrPass::pass()}; // missing candidate head
+                    }
+                    kr.move_infos.push_back(std::move(mi));
+                } else {
+                    kr.root_visits = 200U;
+                    if (mode == 1) {
+                        MoveEvalInfo art_rep;
+                        art_rep.move = art_mv;
+                        art_rep.visits = 100U;
+                        art_rep.ownership_defender = own;
+                        // empty pv intentionally
+                        kr.move_infos.push_back(std::move(art_rep));
+                    }
+                }
+                RecordRawExchange(&raw_exchanges, q, kr, RootPreMovesLen(p), &art_mask);
+                co_return kr;
+            });
+
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = label;
+        opts.manifest_sha256 = std::string(64U, 'e');
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = run_fb;
+        opts.perf_stats_out = &perf;
+        opts.elapsed_ms_clock = []() { return 5U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        const auto exported = SerializeTrajectoryRecordJson(p, res, label, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value()) << label;
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        ASSERT_EQ(perf.candidate_evidence.size(), 1U) << label;
+        const auto& ce = perf.candidate_evidence[0];
+        ASSERT_TRUE(ce.strict_probe.has_value() && ce.lenient_probe.has_value()) << label;
+        const auto& sp = *ce.strict_probe;
+        const auto& lp = *ce.lenient_probe;
+
+        if (mode == 0) {
+            EXPECT_EQ(res.report().best_status, LifeStatus::kDead) << label;
+            EXPECT_EQ(sp.visits_source, "focus_refill_single_step") << label;
+            EXPECT_FALSE(sp.raw_first_reply.has_value()) << label;
+            EXPECT_EQ(sp.first_reply_source, "inherited_from_prior_probe") << label;
+            EXPECT_TRUE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.inherited_from_query_id, std::optional<std::string>(root_strict_qid)) << label;
+            EXPECT_EQ(lp.inherited_from_query_id, std::optional<std::string>(root_lenient_qid)) << label;
+            EXPECT_EQ(sp.inherited_from_response_location, std::optional<std::string>("move_infos[move=da]")) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>("pass")) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", "pass"})) << label;
+        } else if (mode == 1) {
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(ce.artificial_dependency_disposition, "blocked_unresolved") << label;
+            EXPECT_EQ(sp.visits_source, "focus_refill_single_step") << label;
+            const std::string art_str = FormatMoveLabel(art_mv);
+            EXPECT_EQ(sp.raw_first_reply, std::optional<std::string>(art_str)) << label;
+            EXPECT_TRUE(sp.top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.first_reply_source, "raw_response") << label;
+            EXPECT_FALSE(sp.pv_inherited) << label;
+            for (const auto& ex : raw_exchanges) {
+                if (ex.query_id == sp.query_id) {
+                    ASSERT_EQ(ex.move_infos.size(), 1U) << label;
+                    EXPECT_EQ(ex.move_infos[0].at("raw_first_reply"), art_str) << label;
+                    EXPECT_TRUE(ex.move_infos[0].at("is_artificial_reply").get<bool>()) << label;
+                }
+            }
+        } else if (mode == 2) {
+            EXPECT_EQ(res.report().best_status, LifeStatus::kDead) << label;
+            EXPECT_EQ(sp.visits_source, "fallback_single_step") << label;
+            EXPECT_FALSE(sp.raw_first_reply.has_value()) << label;
+            EXPECT_EQ(sp.first_reply_source, "inherited_from_prior_probe") << label;
+            EXPECT_TRUE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.inherited_from_query_id, std::optional<std::string>(root_strict_qid)) << label;
+            EXPECT_EQ(lp.inherited_from_query_id, std::optional<std::string>(root_lenient_qid)) << label;
+            EXPECT_EQ(sp.inherited_from_response_location, std::optional<std::string>("move_infos[move=da]")) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>("pass")) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", "pass"})) << label;
+        } else if (mode == 3) {
+            EXPECT_EQ(res.report().best_status, LifeStatus::kDead) << label;
+            EXPECT_EQ(sp.visits_source, "root_move_info") << label;
+            EXPECT_EQ(sp.raw_first_reply, std::optional<std::string>("pass")) << label;
+            EXPECT_EQ(sp.first_reply_source, "raw_response") << label;
+            EXPECT_FALSE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", "pass"})) << label;
+        } else if (mode == 4) {
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(sp.visits_source, "root_move_info") << label;
+            EXPECT_EQ(sp.raw_first_reply, std::optional<std::string>("pass")) << label;
+            EXPECT_EQ(sp.first_reply_source, "raw_response") << label;
+            EXPECT_FALSE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"pass"})) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>("pass")) << label;
+        } else {
+            // mode 5: focus refill returns empty move_infos while inheriting artificial reply from root PV
+            // -> raw_first_reply=null, effective_top_reply_is_artificial=true, blocked_unresolved!
+            const std::string art_str = FormatMoveLabel(art_mv);
+            EXPECT_TRUE(res.report().best_moves.empty()) << label;
+            EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown) << label;
+            EXPECT_EQ(ce.artificial_dependency_disposition, "blocked_unresolved") << label;
+            EXPECT_EQ(sp.visits_source, "focus_refill_single_step") << label;
+            EXPECT_FALSE(sp.raw_first_reply.has_value()) << label;
+            EXPECT_FALSE(sp.top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.first_reply_source, "inherited_from_prior_probe") << label;
+            EXPECT_TRUE(sp.pv_inherited) << label;
+            EXPECT_EQ(sp.inherited_from_query_id, std::optional<std::string>(root_strict_qid)) << label;
+            EXPECT_EQ(lp.inherited_from_query_id, std::optional<std::string>(root_lenient_qid)) << label;
+            EXPECT_EQ(sp.inherited_from_response_location, std::optional<std::string>("move_infos[move=da]")) << label;
+            EXPECT_EQ(sp.effective_first_reply, std::optional<std::string>(art_str)) << label;
+            EXPECT_TRUE(sp.effective_top_reply_is_artificial) << label;
+            EXPECT_EQ(sp.effective_pv, (std::vector<std::string>{"da", art_str})) << label;
+        }
+
+        MaybeAppendR4ExtraTraceAndSidecar(label, *exported, perf);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
+    };
+
+    run_enclosed_case("r5-focus-refill-inherited-pv", 0);
+    run_enclosed_case("r5-focus-refill-child-empty-pv", 1);
+    run_enclosed_case("r5-fallback-inherited-pv", 2);
+    run_enclosed_case("r5-root-pass-pv", 3);
+    run_enclosed_case("r5-root-missing-head-pv", 4);
+    run_enclosed_case("r5-focus-refill-inherited-art-pv", 5);
+
+    // Part B case 11: kGameHistory with 2 pre_moves — root has continuation_depth=0 & null first reply,
+    // child focus refill has continuation_depth=1 & empty pv artificial reply.
+    {
+        TsumegoProblem p = BuildSmallHistoryCornerProblem();
+        p.budget.total_query_budget = 16U;
+        p.budget.max_focus_queries = 2U;
+        p.budget.max_tier2_queries = 4U;
+        p.budget.max_fallback_queries = 0U;
+        p.budget.min_candidate_visits = 30U;
+        p.budget.timeout_ms = 60000U; // I9: test fixture budget only; production timeout_ms default stays 5000 ms
+
+        const auto pre_ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(pre_ctx.has_value());
+        const auto pre_frame = FrameTsumegoProblem(p, *pre_ctx, FramingConfig{});
+        ASSERT_TRUE(pre_frame.has_value());
+        const BitMask361 art_mask = ExtractArtificialProbeMoves(*pre_frame);
+        const MoveOrPass art_mv{FirstPointIndex(art_mask)};
+        const MoveOrPass cand_da = Mv(0, 3);
+        const std::size_t pre_len = RootPreMovesLen(p);
+        ASSERT_EQ(pre_len, 2U);
+
+        SolverStagePerfStats perf;
+        std::vector<CapturedRawExchange> raw_exchanges;
+        boost::asio::io_context io;
+        DeterministicScriptedEngine engine(
+            [&](const KataGoQuery& q, std::stop_token)
+                -> boost::asio::awaitable<Expected<KataGoResult, EngineError>> {
+                KataGoResult kr;
+                kr.queue_ms = 0U;
+                std::array<float, kBoardIntersections> own{};
+                own.fill(0.90f);
+                kr.root_ownership_defender = own;
+                if (q.moves.size() == pre_len) {
+                    kr.root_visits = 200U;
+                    MoveEvalInfo mi;
+                    mi.move = cand_da;
+                    mi.visits = 10U;
+                    mi.winrate_defender = 0.98;
+                    mi.score_lead_defender = 12.0;
+                    mi.policy_prior = 0.90;
+                    mi.pv = {cand_da};
+                    mi.ownership_defender = own;
+                    kr.move_infos.push_back(std::move(mi));
+                } else {
+                    kr.root_visits = 200U;
+                    MoveEvalInfo art_rep;
+                    art_rep.move = art_mv;
+                    art_rep.visits = 100U;
+                    art_rep.ownership_defender = own;
+                    // empty pv intentionally
+                    kr.move_infos.push_back(std::move(art_rep));
+                }
+                RecordRawExchange(&raw_exchanges, q, kr, pre_len, &art_mask);
+                co_return kr;
+            });
+
+        KataGoFramedSolverOptions opts;
+        opts.problem_id = "r5-hist-root-and-child-empty-pv";
+        opts.manifest_sha256 = std::string(64U, 'f');
+        opts.run_tier2_verification = true;
+        opts.run_fallback_sweep = false;
+        opts.perf_stats_out = &perf;
+        opts.elapsed_ms_clock = []() { return 5U; };
+        KataGoFramedSolver solver(engine, opts);
+        std::stop_source ss;
+        auto fut = boost::asio::co_spawn(
+            io, solver.async_solve_with_export(p, ss.get_token(), nullptr), boost::asio::use_future);
+        io.run();
+        const SolveWithExportResult res = fut.get();
+        EXPECT_TRUE(res.report().best_moves.empty());
+        EXPECT_EQ(res.report().best_status, LifeStatus::kUnknown);
+        const auto exported = SerializeTrajectoryRecordJson(p, res, opts.problem_id, opts.manifest_sha256);
+        ASSERT_TRUE(exported.has_value());
+        const nlohmann::json j = nlohmann::json::parse(*exported);
+        VerifyLedgerPartition(j);
+        VerifyPerfQueryRecordsMatchTrace(j, perf);
+        ASSERT_EQ(perf.candidate_evidence.size(), 1U);
+        const auto& ce = perf.candidate_evidence[0];
+        EXPECT_EQ(ce.artificial_dependency_disposition, "blocked_unresolved");
+        ASSERT_TRUE(ce.strict_probe.has_value());
+        const std::string art_str = FormatMoveLabel(art_mv);
+        EXPECT_EQ(ce.strict_probe->raw_first_reply, std::optional<std::string>(art_str));
+        EXPECT_TRUE(ce.strict_probe->top_reply_is_artificial);
+        bool saw_root = false;
+        bool saw_child = false;
+        for (const auto& ex : raw_exchanges) {
+            if (ex.continuation_depth == 0U) {
+                saw_root = true;
+                ASSERT_EQ(ex.move_infos.size(), 1U);
+                EXPECT_TRUE(ex.move_infos[0].at("raw_first_reply").is_null());
+                EXPECT_FALSE(ex.move_infos[0].at("is_artificial_reply").get<bool>());
+            } else if (ex.continuation_depth == 1U) {
+                saw_child = true;
+                ASSERT_EQ(ex.move_infos.size(), 1U);
+                EXPECT_EQ(ex.move_infos[0].at("raw_first_reply"), art_str);
+                EXPECT_TRUE(ex.move_infos[0].at("is_artificial_reply").get<bool>());
+            }
+        }
+        EXPECT_TRUE(saw_root);
+        EXPECT_TRUE(saw_child);
+        MaybeAppendR4ExtraTraceAndSidecar(opts.problem_id, *exported, perf);
+        MaybeAppendR3HandoffRecord(p, j, opts, perf, raw_exchanges);
+    }
 }
 
 } // namespace
