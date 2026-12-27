@@ -81,6 +81,34 @@ class CompilerIdentityTest(unittest.TestCase):
             bdir = self.write_case(pathlib.Path(d), "C:/VS/cl.exe", None)
             self.assertTrue(rcp.compiler_identity_errors(bdir))
 
+    def test_same_windows_compiler_file_through_hardlink_alias_passes(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            actual = root / "MSVC" / "cl.exe"
+            actual.parent.mkdir()
+            actual.write_bytes(b"same compiler")
+            alias = root / "alias" / "cl.exe"
+            alias.parent.mkdir()
+            try:
+                os.link(actual, alias)
+            except OSError as exc:
+                self.skipTest(f"hard links unavailable: {exc}")
+            bdir = self.write_case(root, str(alias), str(actual))
+            self.assertEqual(rcp.compiler_identity_errors(bdir), [])
+
+    def test_current_log_mismatch_is_not_hidden_by_stale_outer_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            outer = "C:/VS/2022/14.44/cl.exe"
+            ports = "C:/VS/2022/14.52/cl.exe"
+            bdir = self.write_case(root, outer, ports)
+            (bdir / "vcpkg_installed" / "vcpkg" / "compiler-file-hash-cache.json").write_text(
+                json.dumps({outer: "a" * 40}), encoding="utf-8")
+            errors = rcp.compiler_identity_errors(bdir)
+            self.assertTrue(errors)
+            self.assertIn("differs from vcpkg port compiler set", errors[0])
+
 
 class RunnerCliAndPeTest(unittest.TestCase):
     def test_missing_vcpkg_root_exits_3_and_records_steps_json(self):
@@ -134,6 +162,20 @@ class EngineeringGuardrailTest(unittest.TestCase):
         sampler_src = (ROOT / "scripts" / "stack_sampler_main.cpp").read_text(encoding="utf-8")
         self.assertIn("if (argc < 5)", sampler_src)
         self.assertNotIn("argc < 6", sampler_src)
+
+    def test_linux_parent_death_hook_captures_pid_before_fork(self):
+        header = (ROOT / "src" / "engine" / "parent_death_signal.hpp").read_text(encoding="utf-8")
+        self.assertIn("const ::pid_t expected_parent = ::getpid();", header)
+        self.assertEqual(header.count("::getppid() != expected"), 2)
+        self.assertIn("PR_SET_PDEATHSIG", header)
+        client = (ROOT / "src" / "engine" / "katago_client.cpp").read_text(encoding="utf-8")
+        self.assertIn("ParentDeathSignalOnLinux{}", client)
+        self.assertNotIn("parent_before", client)
+        lifecycle = (ROOT / "tests" / "engine" / "process_lifecycle_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("ParentDeathHookUsesPidCapturedBeforeFork", lifecycle)
+        self.assertIn("ParentDeathHookRejectsAReplacedParentBeforeExec", lifecycle)
+        mock = (ROOT / "tests" / "engine" / "katago_client_mock_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("#if defined(_WIN32) || defined(__linux__)", mock)
 
     def test_presets_and_triplets_preserve_locked_triplet_names(self):
         presets = json.loads((ROOT / "CMakePresets.json").read_text(encoding="utf-8"))

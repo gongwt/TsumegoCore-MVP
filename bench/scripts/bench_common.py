@@ -606,13 +606,62 @@ def solution_lines(view: ProblemView, sgf: str) -> list[list[list[str]]]:
     return lines
 
 
+def synthesized_local_target_zone(view: ProblemView) -> set[tuple[int, int]]:
+    """Python equivalent of topology_analyzer.cpp SynthesizeLocalTargetZone for an explicit target_coord."""
+    if view.target_coord is None:
+        return set(view.target_zone)
+    pos = view.position
+    occupied = pos.black | pos.white
+    target = _chain_at(pos, view.target_coord)
+    defender = pos.black if view.target_coord in pos.black else pos.white
+    attacker = pos.white if defender is pos.black else pos.black
+
+    def liberties(chain: set[tuple[int, int]]) -> set[tuple[int, int]]:
+        return {nb for point in chain for nb in _NEIGHBORS[point] if nb not in occupied}
+
+    zone = target | liberties(target)
+    empty_regions: list[set[tuple[int, int]]] = []
+    unseen = set((r, c) for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)) - occupied
+    open_exterior: set[tuple[int, int]] = set()
+    while unseen:
+        seed = unseen.pop()
+        region = {seed}
+        stack = [seed]
+        while stack:
+            for nb in _NEIGHBORS[stack.pop()]:
+                if nb in unseen:
+                    unseen.remove(nb)
+                    region.add(nb)
+                    stack.append(nb)
+        empty_regions.append(region)
+        if len(region) >= 25:
+            open_exterior.update(region)
+    for region in empty_regions:
+        if len(region) >= 25:
+            continue
+        border = {nb for point in region for nb in _NEIGHBORS[point] if nb in defender}
+        if border & target:
+            zone.update(region)
+    seen_chains: set[tuple[int, int]] = set()
+    for point in sorted(attacker):
+        if point in seen_chains:
+            continue
+        chain = _chain_from(pos, point)
+        seen_chains.update(chain)
+        libs = liberties(chain)
+        if not libs & open_exterior and len(chain) <= 8 and len(libs) <= 3 \
+                and any(nb in zone for stone in chain for nb in _NEIGHBORS[stone]):
+            zone.update(chain | libs)
+    return zone
+
+
 def target_chain_points(view: ProblemView) -> set[tuple[int, int]]:
     """Whole-chain target points used by D4 + color-swap isomorphism keys (D10 / K6)."""
     pos = view.position
     occupied = pos.black | pos.white
     target: set[tuple[int, int]] = set()
     if view.target_coord is not None:
-        target.update(_chain_at(pos, view.target_coord))
+        return _chain_at(pos, view.target_coord)
     for point in view.target_zone:
         if point in occupied:
             target.update(_chain_at(pos, point))
@@ -716,6 +765,30 @@ def input_sha256(record: dict[str, Any], defaults: dict[str, int] | None = None)
 def os_path_key(path: str | Path) -> str:
     """Canonical path key for collision guards (case-folded on Windows)."""
     return os.path.normcase(str(Path(path).resolve()))
+
+
+def same_file_identity(a: str | Path, b: str | Path) -> bool:
+    """Compare normalized paths first, then device/inode identity for hard-link and alias paths."""
+    if os_path_key(a) == os_path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def check_output_file_collisions(outputs: list[str | Path], protected: list[str | Path]) -> None:
+    """Fail before creating, unlinking or writing any output that aliases an input or another output."""
+    out_paths = [Path(p) for p in outputs]
+    protected_paths = [Path(p) for p in protected]
+    for output in out_paths:
+        for source in protected_paths:
+            if same_file_identity(output, source):
+                raise DataError(f"output path {output} aliases protected input {source} by path or file identity")
+    for index, output in enumerate(out_paths):
+        for other in out_paths[index + 1:]:
+            if same_file_identity(output, other):
+                raise DataError(f"output paths {output} and {other} alias one another by path or file identity")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -1456,6 +1529,64 @@ def _check_candidates(
             errors.append(f"query {q['query_id']}: rules_overridden must match completion_reason")
 
 
+def _check_original_line(view: ProblemView, line: list[list[str]], label: str, errors: list[str]) -> None:
+    try:
+        history = replay_history(view)
+    except DataError as exc:
+        errors.append(f"{label}: input history cannot be replayed: {exc}")
+        return
+    pos = view.position
+    last_two = [move for _color, move in view.pre_moves[-2:]]
+    for index, item in enumerate(line):
+        if not isinstance(item, list) or len(item) != 2 or item[0] not in ("B", "W") or not is_move(item[1]):
+            errors.append(f"{label}: invalid colored move at index {index}")
+            return
+        color, move = item
+        if last_two == ["pass", "pass"]:
+            errors.append(f"{label}: move after two passes")
+            return
+        if index == 0 and view.initial_ko_point is not None and move == coord_to_sgf(*view.initial_ko_point):
+            errors.append(f"{label}: move violates initial ko")
+            return
+        try:
+            pos = replay_move(pos, history, color, move)
+        except DataError as exc:
+            errors.append(f"{label}: original-board replay failed at ply {index + 1}: {exc}")
+            return
+        last_two = (last_two + [move])[-2:]
+
+
+def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+    minimum = t["effective_budget"]["min_candidate_visits"]
+    for candidate in t["best_moves"]:
+        if candidate["evidence_level"] != "kEngineEstimated":
+            continue
+        for field in ("visits_strict", "visits_lenient"):
+            if candidate[field] < minimum:
+                errors.append(f"candidate {candidate['move']}: {field}={candidate[field]} is below "
+                              f"min_candidate_visits={minimum} for an estimated result")
+    if view is None:
+        return
+    prefix = [list(item) for item in view.pre_moves]
+    queries = t["query_diagnostics"]
+    for candidate in t["best_moves"]:
+        for probe, field in (("strict", "visits_strict"), ("lenient", "visits_lenient"), ("equal", "visits_equal")):
+            expected = candidate[field]
+            if expected is None:
+                continue
+            candidate_queries: list[dict[str, Any]] = []
+            for query in queries:
+                if query["probe_id"] != probe or query["history_path"][:len(prefix)] != prefix:
+                    continue
+                continuation = query["history_path"][len(prefix):]
+                if continuation and continuation[0][1] == candidate["move"]:
+                    candidate_queries.append(query)
+            evidence = candidate_queries
+            if evidence and expected not in {query["visits"] for query in evidence}:
+                errors.append(f"candidate {candidate['move']}: {field}={expected} has no matching {probe} query visits "
+                              f"({sorted(query['visits'] for query in evidence)})")
+
+
 def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
     for q in t["query_diagnostics"]:
         qid = q.get("query_id")
@@ -1495,19 +1626,53 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
     for b in branches:
         if not isinstance(b, dict):
             continue
-        if b.get("root_candidate") not in ledger_moves:
-            errors.append(f"tier2 branch root_candidate {b.get('root_candidate')} is not in the root candidate ledger")
+        root_candidate = b.get("root_candidate")
+        if root_candidate not in ledger_moves:
+            errors.append(f"tier2 branch root_candidate {root_candidate} is not in the root candidate ledger")
         line = b.get("line")
-        if isinstance(line, list):
-            prev: str | None = None
-            for cm in line:
-                if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
-                    errors.append(f"tier2 branch {b.get('root_candidate')} has an invalid line colored move")
-                    break
-                if prev is not None and cm[0] == prev:
-                    errors.append(f"tier2 branch {b.get('root_candidate')} line colors do not alternate")
-                    break
-                prev = cm[0]
+        if not isinstance(line, list):
+            continue
+        if not line:
+            errors.append(f"tier2 branch {root_candidate} must contain its root candidate as the first move")
+            continue
+        prev: str | None = None
+        for cm in line:
+            if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
+                errors.append(f"tier2 branch {root_candidate} has an invalid line colored move")
+                break
+            if prev is not None and cm[0] == prev:
+                errors.append(f"tier2 branch {root_candidate} line colors do not alternate")
+                break
+            prev = cm[0]
+        if line[0][1] != root_candidate:
+            errors.append(f"tier2 branch root_candidate {root_candidate} differs from the line's first move "
+                          f"{line[0][1]}")
+        reached = b.get("reached_plies")
+        if reached != len(line) - 1:
+            errors.append(f"tier2 branch {root_candidate}: reached_plies={reached} does not equal line depth "
+                          f"{len(line) - 1}")
+        maximum = t["effective_budget"]["tier2_max_plies"]
+        if isinstance(reached, int) and reached > maximum:
+            errors.append(f"tier2 branch {root_candidate}: reached_plies={reached} exceeds tier2_max_plies={maximum}")
+        if view is not None:
+            _check_original_line(view, line, f"tier2 branch {root_candidate}", errors)
+    if view is not None:
+        prefix = [list(item) for item in view.pre_moves]
+        for query in t["query_diagnostics"]:
+            path = query["history_path"]
+            if path[:len(prefix)] != prefix:
+                continue
+            _check_original_line(view, path[len(prefix):], f"query {query['query_id']} history_path", errors)
+        for candidate in t["best_moves"] + t["unresolved_moves"]:
+            pv = candidate["pv"]
+            if pv and pv[0] != candidate["move"]:
+                errors.append(f"candidate {candidate['move']}: pv first move is {pv[0]}")
+            color = view.position.to_play
+            line = []
+            for move in pv:
+                line.append([color, move])
+                color = opposite(color)
+            _check_original_line(view, line, f"candidate {candidate['move']} pv", errors)
 
 
 def verify_trajectory_record(
@@ -1543,6 +1708,7 @@ def verify_trajectory_record(
     if problem is not None:
         view = problem_view(problem)
     _check_query_wire_and_tier2(t, view, errors)
+    _check_candidate_query_evidence(t, view, errors)
     if t["framing_error"] == "kHistoryFrameConflict" and t["history_assumption"] != "kVerifiedHistory":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:
@@ -1568,6 +1734,30 @@ def verify_trajectory_record(
             errors.append("acceptable_statuses differ from the problem")
         if view.target_coord is not None and t["target_coord"] != coord_to_sgf(*view.target_coord):
             errors.append("target_coord differs from the problem")
+        if t["entered_move_selection"] and (view.target_coord is not None or "target_zone" in problem):
+            actual_zone = {sgf_to_coord(p) for p in (t["target_zone"] or []) if is_coord(p)}
+            expected_zone = view.target_zone if "target_zone" in problem else synthesized_local_target_zone(view)
+            if actual_zone != expected_zone:
+                errors.append("target_zone differs from the input target's resolved target_zone")
+        if t["target_chains"] is not None:
+            actual_chains = set(t["target_chains"])
+            expected_chains: set[tuple[int, int]] | None = None
+            if view.target_coord is not None:
+                expected_chains = _chain_at(view.position, view.target_coord)
+            elif t["entered_move_selection"] and "target_zone" in problem:
+                expected_chains = target_chain_points(view)
+            if expected_chains is not None:
+                actual_points = {sgf_to_coord(p) for p in actual_chains if is_coord(p)}
+                if actual_points != expected_chains:
+                    errors.append("target_chains differs from the input target's whole original chain")
+            else:
+                for point_text in actual_chains:
+                    if is_coord(point_text):
+                        point = sgf_to_coord(point_text)
+                        if point in view.position.black | view.position.white and not _chain_at(view.position, point) <= {
+                                sgf_to_coord(p) for p in actual_chains if is_coord(p)}:
+                            errors.append("target_chains must contain complete original chains")
+                            break
         _check_history_contract(t, view, errors)
         try:
             replay_history(view)

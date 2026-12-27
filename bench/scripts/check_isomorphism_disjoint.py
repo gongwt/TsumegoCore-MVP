@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -103,10 +104,6 @@ def find_collisions(files: dict[str, dict[str, tuple[str, str, str]]]) -> dict[s
 def _write_report(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((json.dumps(report, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
-
-
-def _same_path(a: str | Path, b: str | Path) -> bool:
-    return bc.os_path_key(Path(a)) == bc.os_path_key(Path(b))
 
 
 def load_forbidden_layout_hashes(files: list[str] | None, inline: list[str] | None) -> set[str]:
@@ -208,9 +205,9 @@ def run_check(args: argparse.Namespace) -> int:
     report["seen_layout_hits"] = seen_hits
     if args.report:
         report_path = Path(args.report)
-        protected = [value for _name, value in specs if value] + [p for p in catalogs.values() if p]
-        if any(_same_path(report_path, p) for p in protected):
-            raise bc.DataError("--report must not overwrite an input JSONL or catalog file")
+        protected = ([value for _name, value in specs if value] + [p for p in catalogs.values() if p]
+                     + list(args.seen_layout_hashes or []))
+        bc.check_output_file_collisions([report_path], protected)
         _write_report(report_path, report)
     for members in report["intra_set_collisions"]:
         print(f"error: intra-set isomorphism collision: {members}", file=sys.stderr)
@@ -384,6 +381,21 @@ def selftest() -> int:
         code = _run_cli(["--intra", str(tr_a), "--report", str(tr_a)])
         check(f"--report overwriting input refused without writing: exit={code} expected=2",
               code == 2 and tr_a.read_bytes() == before)
+
+        # A different path name may still be the same exclusion-list file through a hard link.
+        linked_seen = tmp_path / "linked_seen_report.json"
+        unrelated_seen = tmp_path / "unrelated_seen.txt"
+        unrelated_seen.write_bytes(("0" * 64 + "\n").encode("utf-8"))
+        try:
+            os.link(unrelated_seen, linked_seen)
+        except OSError as exc:
+            print(f"  [skip] hard-link alias check unavailable: {exc}")
+        else:
+            seen_before = unrelated_seen.read_bytes()
+            code = _run_cli(["--intra", str(tr_a), "--seen-layout-hashes", str(unrelated_seen),
+                             "--report", str(linked_seen)])
+            check(f"--report hard-linked to seen-layout hashes refused: exit={code} expected=2",
+                  code == 2 and unrelated_seen.read_bytes() == seen_before and linked_seen.read_bytes() == seen_before)
     if failures:
         for failure in failures:
             print(f"selftest FAIL: {failure}", file=sys.stderr)

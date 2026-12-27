@@ -6,7 +6,7 @@
 //   --mock-late-writer <ms> <line-file> <log>     a helper the mock starts before it crashes: holds the
 //                                                  stdout it inherited open, then writes one late line
 //   --orphan-host <scenario> <ready> <log>        a host that owns a client and is killed by the test
-//                                                  (Windows: the job object must take the engine along)
+//                                                  (Windows Job Object / Linux PR_SET_PDEATHSIG must reap the engine)
 //
 // The mock's log has one JSON object per line: {"t", "pid", "event", "kind", "id"}.
 
@@ -2352,10 +2352,10 @@ TEST_F(KataGoClientMockTest, OptionsThatCannotWorkAreRefusedWithoutStartingAnyth
     EXPECT_TRUE(ReadLog(mock.log).empty());
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 TEST_F(KataGoClientMockTest, KillingTheHostLeavesNoEngineProcessBehind) {
-    // The host that owns the client is ended from outside. None of its destructors run, so only the job
-    // object can take the engine along.
+    // The host that owns the client is ended from outside. None of its destructors run: Windows uses the
+    // job object, and Linux uses PR_SET_PDEATHSIG bound to the PID captured before fork.
     const Mock mock = NewMock();
     WriteScenario(mock, Scenario({}));
     const std::filesystem::path ready = directory_ / "orphan_ready.json";
@@ -2387,7 +2387,7 @@ TEST_F(KataGoClientMockTest, KillingTheHostLeavesNoEngineProcessBehind) {
     EXPECT_TRUE(WaitForExit(engine_pid, std::chrono::seconds(10)))
         << "the engine outlived the host that started it: a katago.exe would be left behind";
 }
-#endif
+#endif // _WIN32 / __linux__
 
 int main(int argc, char** argv) {
     // A process that must not hang must not sit on a runtime dialog either: whatever ends the process says

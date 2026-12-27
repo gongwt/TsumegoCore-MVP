@@ -481,6 +481,46 @@ class TamperDetectionTest(unittest.TestCase):
         record["manifest_sha256"] = "0" * 64
         self.assert_violated(record, "manifest_sha256")
 
+    def test_estimated_candidate_visits_must_clear_gate_and_match_query_evidence(self):
+        for field, value in (("visits_strict", 0), ("visits_lenient", 1), ("visits_strict", 799)):
+            with self.subTest(field=field, value=value):
+                record = sample_record()
+                record["best_moves"][0][field] = value
+                self.assert_violated(record, field)
+
+    def test_tier2_branch_must_match_first_move_budget_and_original_board(self):
+        record = sample_record()
+        record["tier2_branches"][0]["root_candidate"] = "ab"
+        self.assert_violated(record, "first move")
+
+        record = sample_record()
+        record["tier2_branches"][0]["reached_plies"] = 5
+        self.assert_violated(record, "tier2_max_plies")
+
+        record = sample_record()
+        branch = record["tier2_branches"][0]
+        branch["line"].append(["B", "ba"])
+        branch["reached_plies"] = 2
+        self.assert_violated(record, "occupied")
+
+    def test_query_history_and_candidate_pv_replay_on_original_board(self):
+        record = sample_record()
+        record["query_diagnostics"][2]["history_path"].append(["B", "ba"])
+        self.assert_violated(record, "occupied")
+
+        record = sample_record()
+        record["best_moves"][0]["pv"] = ["ba", "ab", "ba"]
+        self.assert_violated(record, "occupied")
+
+    def test_explicit_target_zone_and_anchor_chain_are_bound_to_input(self):
+        record = sample_record()
+        record["target_zone"].append("ss")
+        self.assert_violated(record, "target_zone differs")
+
+        record = sample_record()
+        record["target_chains"] = ["bb"]
+        self.assert_violated(record, "target_chains differs")
+
     def test_pre_move_swap_changes_the_input_hash(self):
         swapped = copy.deepcopy(PROBLEM)
         swapped["pre_moves"] = [PRE_MOVES[1], PRE_MOVES[0]]

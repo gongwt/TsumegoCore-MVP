@@ -63,9 +63,10 @@ def nearest_rank(values: list[float], percentile: float) -> float | None:
     return ordered[rank - 1]
 
 
-def load_jsonl(path: Path, schema_file: str, label: str) -> list[dict[str, Any]]:
+def load_jsonl(path: Path, schema_file: str, label: str, data: bytes | None = None) -> list[dict[str, Any]]:
     try:
-        records = [obj for _n, _raw, obj in bc.iter_jsonl(path)]
+        records = [obj for _n, _raw, obj in bc.parse_jsonl_bytes(
+            path.read_bytes() if data is None else data, str(path))]
     except bc.DataError as exc:
         raise InputError(str(exc)) from exc
     validator = jl.Validator.from_file(bc.SCHEMA_DIR / schema_file)
@@ -89,9 +90,10 @@ def _fmt_utc(value: dt.datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03d}Z"
 
 
-def load_json(path: Path, schema_file: str | None, label: str) -> dict[str, Any]:
+def load_json(path: Path, schema_file: str | None, label: str, data: bytes | None = None) -> dict[str, Any]:
     try:
-        obj = bc.load_json_file(path)
+        obj = json.loads((path.read_bytes() if data is None else data).decode("utf-8"),
+                         parse_constant=bc._reject_constant, parse_float=bc._finite_float)
     except (OSError, ValueError, bc.DataError) as exc:
         raise InputError(f"{label}: {exc}") from exc
     if schema_file:
@@ -378,6 +380,7 @@ def score(
         "provided": controlled is not None, "source": None, "samples": 0,
         "dispatch_max_ms": None, "stop_confirm_p95_ms": None,
         "dispatch_under_5ms": None, "confirm_p95_under_50ms": None,
+        "sample_count_sufficient": None, "ok": None, "failures": [],
     }
     if controlled is not None:
         c_samples = controlled.get("samples", [])
@@ -393,7 +396,17 @@ def score(
             "stop_confirm_p95_ms": c_p95,
             "dispatch_under_5ms": bool(c_dispatch) and max(c_dispatch) < L3_LIMITS["cancel_dispatch_ms"],
             "confirm_p95_under_50ms": c_p95 is not None and c_p95 < L3_LIMITS["stop_confirm_p95_ms"],
+            "sample_count_sufficient": len(c_samples) >= 100,
         })
+        independent_failures = []
+        if not controlled_block["sample_count_sufficient"]:
+            independent_failures.append(f"controlled cancel requires >=100 samples, got {len(c_samples)}")
+        if not controlled_block["dispatch_under_5ms"]:
+            independent_failures.append("controlled cancel dispatch is not < 5 ms")
+        if not controlled_block["confirm_p95_under_50ms"]:
+            independent_failures.append("controlled cancel stop-confirm P95 is not < 50 ms")
+        controlled_block["ok"] = not independent_failures
+        controlled_block["failures"] = independent_failures
     l3["controlled_cancel"] = controlled_block
 
     def coverage_of(pids: list[str]) -> dict[str, int]:
@@ -519,23 +532,32 @@ def to_markdown(report: dict[str, Any], failures: list[str], enforce_l2: bool, e
         f"- 停止确认: 样本 {l3['stop_confirm_samples']}，P95 {l3['stop_confirm_p95_ms']} ms（门禁 < {L3_LIMITS['stop_confirm_p95_ms']:.0f}）",
         f"- 受控在途取消证据（独立附加项）: {'已提供' if l3['controlled_cancel']['provided'] else '未提供'}，"
         f"样本 {l3['controlled_cancel']['samples']}（T5.4 生产签收须 ≥100 次且单独复核，不由本页数值签 SLA）",
+        f"- 独立受控取消 SLA 裁决: {'NOT RUN' if not l3['controlled_cancel']['provided'] else ('PASS' if l3['controlled_cancel']['ok'] else 'FAIL')}；"
+        "该结论独立展示，不得用评分器总退出码代替。",
     ]
+    for text in l3["controlled_cancel"]["failures"]:
+        lines.append(f"  - 受控取消失败: {text}")
     if failures:
         lines += ["", "## 未通过项", ""] + [f"- {text}" for text in failures]
     return "\n".join(lines) + "\n"
 
 
 def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
-    catalog = load_json(Path(args.catalog), "benchmark_catalog.schema.json", "catalog")
-    manifest = load_json(Path(args.manifest), "engine_manifest.schema.json", "manifest")
+    input_names = ("catalog", "manifest", "summary", "traces", "metrics", "input", "sha256sums")
+    snapshots = {name: Path(getattr(args, name)).read_bytes()
+                 for name in input_names if getattr(args, name)}
+    snapshot_by_path = {bc.os_path_key(Path(getattr(args, name))): snapshots[name]
+                        for name in input_names if getattr(args, name)}
+    catalog = load_json(Path(args.catalog), "benchmark_catalog.schema.json", "catalog", snapshots["catalog"])
+    manifest = load_json(Path(args.manifest), "engine_manifest.schema.json", "manifest", snapshots["manifest"])
     manifest_errors = bc.check_manifest_semantics(manifest)
     if manifest_errors:
         raise InputError("manifest: " + "; ".join(manifest_errors[:5]))
     if manifest["platform"]["os"] != args.os:
         raise InputError(f"manifest platform.os {manifest['platform']['os']} differs from --os {args.os}")
-    summaries = load_jsonl(Path(args.summary), "eval_summary.schema.json", "summary")
-    traces = load_jsonl(Path(args.traces), "trajectory_record.schema.json", "traces")
-    metrics = load_json(Path(args.metrics), "run_metrics.schema.json", "metrics") if args.metrics else None
+    summaries = load_jsonl(Path(args.summary), "eval_summary.schema.json", "summary", snapshots["summary"])
+    traces = load_jsonl(Path(args.traces), "trajectory_record.schema.json", "traces", snapshots["traces"])
+    metrics = load_json(Path(args.metrics), "run_metrics.schema.json", "metrics", snapshots["metrics"]) if args.metrics else None
     try:
         bc.check_catalog_labels(catalog)
     except bc.DataError as exc:
@@ -545,8 +567,12 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
             raise InputError("metrics were produced under a different manifest")
         if metrics["os"] != args.os:
             raise InputError(f"metrics os {metrics['os']} differs from --os {args.os}")
+        started_t = _parse_utc(metrics["started_utc"])
+        finished_t = _parse_utc(metrics["finished_utc"])
+        if finished_t < started_t:
+            raise InputError("metrics finished_utc is earlier than started_utc")
         if metrics["manifest"].get("file_sha256") is not None \
-                and metrics["manifest"]["file_sha256"] != bc.sha256_file(args.manifest):
+                and metrics["manifest"]["file_sha256"] != bc.sha256_bytes(snapshots["manifest"]):
             raise InputError("metrics manifest file_sha256 differs from the manifest bytes at hand")
 
     enforce = bool(args.enforce_l2_gates or args.enforce_l3_gates)
@@ -562,10 +588,10 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
         if (is_blind or enforce) and (manifest.get("freeze_stage") != "pre_blind" or not manifest.get("solver_config")
                                       or not is_blind):
             raise InputError("require matching pre_blind manifest and blind_500 catalog")
-        ok, faults = verify_sha256sums(Path(args.sha256sums), [Path(args.input), Path(args.catalog)])
+        ok, faults = verify_sha256sums(Path(args.sha256sums), [Path(args.input), Path(args.catalog)], snapshot_by_path)
         if not ok:
             raise InputError("; ".join(faults))
-        records = load_jsonl(Path(args.input), "problem_jsonl.schema.json", "input")
+        records = load_jsonl(Path(args.input), "problem_jsonl.schema.json", "input", snapshots["input"])
         if not records or any(any(type(v) is not int for v in p.get("budget", {}).values()) for p in records):
             raise InputError("input budget fields require integer literals")
         problems = {p["problem_id"]: p for p in records}
@@ -587,8 +613,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
 
         data = metrics["dataset"]
         if (metrics.get("tool") != "run_eval_batch.py"
-                or data["input_sha256"] != bc.sha256_file(args.input)
-                or data["catalog_sha256"] != bc.sha256_file(args.catalog)
+                or data["input_sha256"] != bc.sha256_bytes(snapshots["input"])
+                or data["catalog_sha256"] != bc.sha256_bytes(snapshots["catalog"])
                 or data["dataset_version"] != catalog["dataset_version"]
                 or data.get("sha256sums_ok") is not True or metrics["exit_code"] != 0
                 or metrics["process_returncode"] != 0 or metrics["stdout_lines"] != len(records)
@@ -618,8 +644,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
     report = score(summaries, traces, metrics, catalog, manifest, args.os, problems)
     report["input_bound"] = problems is not None
     report["scope"] = "automated_checks_only"
-    report["manifest_file_sha256"] = bc.sha256_file(args.manifest)
-    report["sha256sums_file_sha256"] = bc.sha256_file(args.sha256sums) if args.sha256sums else None
+    report["manifest_file_sha256"] = bc.sha256_bytes(snapshots["manifest"])
+    report["sha256sums_file_sha256"] = bc.sha256_bytes(snapshots["sha256sums"]) if args.sha256sums else None
     ok, failures = evaluate_gates(report, args.enforce_l2_gates, args.enforce_l3_gates)
     report["gates"] = {"l2_enforced": args.enforce_l2_gates, "l3_enforced": args.enforce_l3_gates,
                        "ok": ok, "failures": failures}
@@ -630,10 +656,9 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
     if args.report_dir:
         out_dir = Path(args.report_dir)
         targets = [out_dir / f"{stem}.json", out_dir / f"{stem}.md"]
-        protected = {bc.os_path_key(p) for p in (args.input, args.summary, args.traces, args.metrics,
-                                                args.catalog, args.manifest, args.sha256sums) if p}
-        if any(bc.os_path_key(t) in protected for t in targets):
-            raise InputError("report output path would overwrite an input artifact")
+        protected = [p for p in (args.input, args.summary, args.traces, args.metrics,
+                                args.catalog, args.manifest, args.sha256sums) if p]
+        bc.check_output_file_collisions(targets, protected)
         out_dir.mkdir(parents=True, exist_ok=True)
         targets[0].write_bytes((json.dumps(report, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
         targets[1].write_bytes(to_markdown(report, failures, args.enforce_l2_gates, args.enforce_l3_gates).encode("utf-8"))
@@ -645,6 +670,11 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
           f"{'PASS' if ok else 'FAIL'}")
     for text in failures:
         print(f"  gate failure: {text}")
+    controlled = report["l3"]["controlled_cancel"]
+    if controlled["provided"]:
+        print(f"  controlled cancel SLA (independent): {'PASS' if controlled['ok'] else 'FAIL'}")
+        for text in controlled["failures"]:
+            print(f"    controlled cancel failure: {text}")
     return (0 if ok else 1), report
 
 

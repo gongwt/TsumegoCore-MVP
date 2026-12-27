@@ -82,6 +82,13 @@ SEEN_POOL_EXCLUDE_PER_PROBLEM = {
     "gokyoshumyo-1-47": 3,
 }
 
+ADJUDICATED_NEAR_DUPLICATE_EXCLUDE = {
+    "cho-1/cho-1-136": 4,
+    "lee-chang-ho/lee-chang-ho-1--23": 4,
+}
+ADJUDICATED_NEAR_DUPLICATE_CLASS_ID = "L0250"
+ADJUDICATED_EXCLUSION_TOTALS = {"classes": 5, "pool_problems": 10, "pool_candidates": 43, "outside_pool_items": 2}
+
 LAYOUT_VARIANT_LABELS = {
     "layout_key（8 种旋转翻转 × 换色，含行棋方）": (True, True, True),
     "盘面、颜色、行棋方都相同（不做任何变换）": (False, False, True),
@@ -303,7 +310,8 @@ def guard_output_paths(
 ) -> None:
     resolved_out: list[pathlib.Path] = []
     seen_keys: set[str] = set()
-    input_keys = {bc.os_path_key(p.resolve()) for p in read_only_files}
+    read_only = list(read_only_files)
+    input_keys = {bc.os_path_key(p.resolve()) for p in read_only}
     for out in outputs:
         ro = out.resolve()
         key = bc.os_path_key(ro)
@@ -324,6 +332,7 @@ def guard_output_paths(
                 continue
             if os.path.normcase(common) == nroot:
                 raise bc.DataError(f"output path {ro} lies inside protected evidence directory {rr}")
+    bc.check_output_file_collisions(resolved_out, read_only)
 
 
 def find_forbidden_serialization(payload: Any) -> list[str]:
@@ -1120,6 +1129,35 @@ def collect_pool(
     check(seen_hit_total_cands == 35, f"seen pool hit candidates {seen_hit_total_cands} != 35")
     check(seen_hit_per_pid == SEEN_POOL_EXCLUDE_PER_PROBLEM, f"seen per-problem candidate counts mismatch: {seen_hit_per_pid}")
 
+    near_layout_hashes = {all_lk_hash.get(uid) for uid in ADJUDICATED_NEAR_DUPLICATE_EXCLUDE}
+    check(len(near_layout_hashes) == 1 and None not in near_layout_hashes,
+          f"{ADJUDICATED_NEAR_DUPLICATE_CLASS_ID} members do not share one recomputed layout_key")
+    near_hash = next(iter(near_layout_hashes))
+    near_pool_uids = sorted(uid for uid, digest in all_lk_hash.items() if digest == near_hash)
+    check(set(near_pool_uids) == set(ADJUDICATED_NEAR_DUPLICATE_EXCLUDE),
+          f"{ADJUDICATED_NEAR_DUPLICATE_CLASS_ID} pool aliases differ from the adjudicated two members: {near_pool_uids}")
+    near_per_uid = {uid: cand_count_by_srcprob[tuple(uid.split("/", 1))] for uid in near_pool_uids}
+    check(near_per_uid == ADJUDICATED_NEAR_DUPLICATE_EXCLUDE,
+          f"{ADJUDICATED_NEAR_DUPLICATE_CLASS_ID} candidate counts mismatch: {near_per_uid}")
+    near_per_pid = {uid.split("/", 1)[1]: count for uid, count in sorted(near_per_uid.items())}
+    combined_hashes = set(seen_layout_hashes) | near_layout_hashes
+    combined_per_pid = dict(seen_hit_per_pid)
+    combined_per_pid.update(near_per_pid)
+    combined_totals = {
+        "classes": len(seen_layout_hashes | near_layout_hashes),
+        "pool_problems": seen_hit_total_pids + len(near_pool_uids),
+        "pool_candidates": seen_hit_total_cands + sum(near_per_uid.values()),
+        "outside_pool_items": 2,
+    }
+    check(combined_totals == ADJUDICATED_EXCLUSION_TOTALS,
+          f"combined exclusion totals {combined_totals} != {ADJUDICATED_EXCLUSION_TOTALS}")
+    for src, metrics in per_source.items():
+        src_near = {uid: count for uid, count in near_per_uid.items() if uid.startswith(src + "/")}
+        metrics["adjudicated_near_duplicate_exclusion"] = {
+            "problem_ids": sorted(uid.split("/", 1)[1] for uid in src_near),
+            "candidates_count": sum(src_near.values()),
+        }
+
     counts_ref = json.loads((audit_v2 / "results/counts.json").read_text(encoding="utf-8"))
     variant_match = {}
     for label in LAYOUT_VARIANT_LABELS:
@@ -1153,7 +1191,7 @@ def collect_pool(
     # Author-original direction and location cross-cuts for feasibility ceilings
     center_pool_uids = [uid for uid, loc in all_box_loc.items() if loc == "center"]
     center_pool_distinct_layouts = len({all_lk[uid] for uid in center_pool_uids})
-    center_pool_seen_hits = sum(1 for uid in center_pool_uids if all_lk_hash[uid] in seen_layout_hashes)
+    center_pool_seen_hits = sum(1 for uid in center_pool_uids if all_lk_hash[uid] in combined_hashes)
     author_orig_box = collections.Counter(all_box_loc[f"ggg/{pid}"] for pid in meta_by_src["ggg"])
     author_orig_stated_dir = sum(
         1 for pid in meta_by_src["ggg"]
@@ -1191,6 +1229,21 @@ def collect_pool(
             "pool_problems_hit": seen_hit_total_pids,
             "pool_candidates_hit": seen_hit_total_cands,
             "pool_hit_candidates_per_problem_id": dict(sorted(seen_hit_per_pid.items())),
+            "adjudicated_near_duplicate_exclusion": {
+                "class_id": ADJUDICATED_NEAR_DUPLICATE_CLASS_ID,
+                "decision": "EXCLUDE",
+                "decision_basis": "总控 T8.1/T8.2/T8.3 联合复核：按‘无关外围加子不另算一道题’排除 L0250",
+                "layout_key_sha256": near_hash,
+                "pool_problem_ids": [uid.split("/", 1)[1] for uid in near_pool_uids],
+                "pool_candidates_per_problem_id": near_per_pid,
+                "pool_problems_hit": len(near_pool_uids),
+                "pool_candidates_hit": sum(near_per_uid.values()),
+            },
+            "combined_exclusion_after_adjudication": {
+                **combined_totals,
+                "layout_key_sha256_hashes": sorted(combined_hashes),
+                "pool_candidates_per_problem_id": dict(sorted(combined_per_pid.items())),
+            },
             "outside_pool_isomorphic_items_documented_in_seen_md": [
                 "tasuki 官子谱第 117 题",
                 "UliGo 官子谱一第 173 棵树",
@@ -1198,10 +1251,10 @@ def collect_pool(
             "hard_exclusion_rule": (
                 "SEEN.md §3 规则 2：已见排除必须用 layout_key（不含目标），不能只靠含目标点的 isomorphism_key；"
                 "本任务已给 check_isomorphism_disjoint.py 增加 --seen-layout-hashes/--forbid-layout-sha256 并以退出码 1 阻断。"
+                "总控复核已裁决叠加 L0250 近重复类；冻结时须使用 combined_exclusion_after_adjudication 的 5 个哈希。"
             ),
             "pending_user_decisions_from_seen_md_s4": [
                 "cho-vol1-p057 两条记录未进入求解搜索，是否保留在已见清单由用户决定（当前从严保留并排除其 8 个池内同构/自身共 1 题、2 候选）。",
-                "cho-1-136 与 lee-chang-ho-1--23（同一盘面，与 cho-vol1-p057 差一颗棋形外白子，非 layout_key 同构）是否一并排除由用户决定。",
                 "规则 4：今后每用求解器跑一道真实题，须按 layout_key 追加登记全部同构题。B 本次 T8.2 未用真实题跑求解器。",
             ],
         },
@@ -1458,7 +1511,7 @@ def build_feasibility(pool_summary: dict[str, Any], survey_v2_overview: dict[str
             "blockers": "T0.4/T0.5 未批准、T8.4 未裁决、金标与 chinese-ogs 迁移未完成；严禁启动 500 题盲测。",
         },
         "surveyed_pool_exposure_layers": {
-            "layer_1_solver_seen": "SEEN.md 的 4 道源题（其中池内 layout_key 命中 8 道题、35 条候选）+ 池外已见同构 2 道（tasuki 官子谱 #117、UliGo gzp1 #173 树）。",
+            "layer_1_solver_seen": "SEEN.md 的 4 道源题对应池内 4 类、8 题、35 候选；叠加总控已裁决的 L0250 近重复类后为 5 类、10 题、43 条池内候选，另有池外已见同构 2 条（tasuki 官子谱 #117、UliGo gzp1 #173 树）。",
             "layer_2_framing_measurement_seen": "4,878 池全部跑过构框测量（包括 GGG 420、291 方向题等）；因此‘求解器未见’不等于‘构框测量未见’。",
             "layer_3_publicly_published_problems": "古典书、赵/李现代辞典、GGG、UliGo 题面本身均公开发表过；KataGo b18 网络权重是否训练见过公开题面无法从文件证明，只能按项目定义的求解器/调参已见隔离口径表述，不宣称对网络权重绝对未见。",
             "role_b_this_stage": "角色 B 本次 T8.2 仅用合成题与 A 固定样本轨迹离线读回测试工具，未对任何真实题源运行求解器或构框器。",
@@ -1591,6 +1644,14 @@ def render_md(report: dict[str, Any]) -> str:
     a(f"- SEEN 硬排除：4 道源题的 4 个 `layout_key` sha256 自哈希重算全部一致（{sum(1 for x in se['self_hash_recomputation'] if x['match'])}/4），池内命中 {se['pool_problems_hit']} 道题、{se['pool_candidates_hit']} 条候选，逐题候选数与 SEEN.md §3 完全相符：")
     for h in se["seen_layout_key_sha256_hashes"]:
         a(f"  - `{h}`")
+    near = se["adjudicated_near_duplicate_exclusion"]
+    combined = se["combined_exclusion_after_adjudication"]
+    a(f"- 总控已裁决近重复排除类 `{near['class_id']}`：{near['decision_basis']}；成员 {near['pool_problem_ids']}，"
+      f"各题候选数 {near['pool_candidates_per_problem_id']}，layout_key sha256 `{near['layout_key_sha256']}`。")
+    a(f"- 叠加后的硬排除总计：**{combined['classes']} 类、{combined['pool_problems']} 题、{combined['pool_candidates']} 条池内候选**；"
+      f"池外另 {combined['outside_pool_items']} 条。逐题候选数：{combined['pool_candidates_per_problem_id']}。")
+    for h in combined["layout_key_sha256_hashes"]:
+        a(f"  - 冻结排除哈希 `{h}`")
     a(f"- 池外已见同构（SEEN.md 记录）：{'、'.join(se['outside_pool_isomorphic_items_documented_in_seen_md'])}。")
     a(f"- 规则：{se['hard_exclusion_rule']}")
     for item in se["pending_user_decisions_from_seen_md_s4"]:
@@ -1802,6 +1863,11 @@ def run_survey(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None, st
                 "problem_ids": per_source[sid]["seen_solver_layout_hit_problem_ids"],
                 "candidates_count": per_source[sid]["seen_solver_layout_hit_candidates"],
             }
+            near = per_source[sid]["adjudicated_near_duplicate_exclusion"]
+            r["combined_exclusion_hits_in_source"] = {
+                "problem_ids": sorted(set(per_source[sid]["seen_solver_layout_hit_problem_ids"] + near["problem_ids"])),
+                "candidates_count": per_source[sid]["seen_solver_layout_hit_candidates"] + near["candidates_count"],
+            }
 
     ext_info["discrepancies"] = ext_info.get("discrepancies", [])
     integrity = build_integrity(pkg_hashes, pool_disc, ext_info["discrepancies"], frozen)
@@ -1824,8 +1890,9 @@ def run_survey(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None, st
     links = scan_local_file_links(link_dirs, max_depth=3)
 
     report = {
-        "schema_version": "t8.2-source-eligibility-survey-v1",
+        "schema_version": "t8.2-source-eligibility-survey-v2",
         "baseline_commit": "0a5f429c02250a995464b6e85275e49b2195602c",
+        "implementation_revision": "T8.2-R2",
         "role": "B",
         "scope_and_non_filtering": {
             "target_ruleset": TARGET_RULESET,
@@ -1851,7 +1918,7 @@ def run_survey(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None, st
             "条目数 vs 题数：`b3-2-source-survey-v2-erratum-1-addendum-1`（1,409 条目含 3 参考图，原统计口径 1,405 不同棋面；死活妙机四节杀48/活30/劫32/对杀10）。",
             "许可与三源裁定：`b3-p2-licence-evidence-v2` README §2（SL 为 Open Content License 1.0 1998-07-14，非 OPL 1999；棋经精妙条件候选、死活妙机条件候选版本风险高、忘忧清乐集继续受限；不批准公开入库或再分发）。",
             "位置口径：`b3-2-source-survey-v2` CHANGES-v2 第 5、6、9 条与 `b3-r1-source-audit-v2` SOURCES.md 行 26（撤回‘UliGo 保留原位’与 v1 平移影响结论；仅 GGG 确认作者原位；官子谱 1,106 vs 1,086 归属口径区分）。",
-            "已见隔离：`b3-r1-source-audit-v2` SEEN.md §3–4 与 `results/seen_aliases.json`（layout_key 而非含目标 isomorphism_key 排除）。",
+            "已见隔离：`b3-r1-source-audit-v2` SEEN.md §3–4 与 `results/seen_aliases.json`（layout_key 而非含目标 isomorphism_key 排除）；总控 T8.1/T8.2/T8.3 联合复核裁定 L0250 近重复类一并排除。",
         ],
     }
 

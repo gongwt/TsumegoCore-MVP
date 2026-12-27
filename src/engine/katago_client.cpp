@@ -42,6 +42,9 @@
 #include "engine/cancel_timing.hpp"
 #include "engine/protocol_codec.hpp"
 #include "engine/win_job_guard.hpp"
+#ifndef _WIN32
+#include "engine/parent_death_signal.hpp"
+#endif
 
 namespace tsumego::v1 {
 namespace {
@@ -241,28 +244,6 @@ bool CreateEnginePipe(const bool to_engine, HANDLE& parent_end, HANDLE& engine_e
     }
     return true;
 }
-#endif
-
-#ifndef _WIN32
-// PL1：宿主被强杀（含 SIGKILL，析构无法运行）时由内核向直接子进程发送 SIGKILL，回收忽略 stdin EOF 的卡死引擎。
-// 钩子在 fork() 后的子进程内、execve 之前执行；只调用异步信号安全的系统调用。prctl 前记录父 PID 并在设置后复核，
-// 消除父进程恰在 prctl 前死亡造成的漏杀窗口。
-struct ParentDeathSignalOnLinux {
-    template <typename CmdLine>
-    boost::system::error_code on_exec_setup(process::posix::default_launcher&, const process::filesystem::path&,
-                                            CmdLine&&) const {
-#if defined(__linux__)
-        const ::pid_t parent_before = ::getppid();
-        if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
-            return boost::system::error_code(errno, boost::system::system_category());
-        }
-        if (::getppid() != parent_before) {
-            ::_exit(1);
-        }
-#endif
-        return {};
-    }
-};
 #endif
 
 } // namespace

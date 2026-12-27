@@ -47,11 +47,18 @@ def detect_os() -> str:
     return "macos" if sys.platform == "darwin" else "linux"
 
 
-def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]]:
-    """Verify a sha256sum-style manifest (paths relative to its directory). Returns (ok, problems)."""
+def verify_sha256sums(path: Path, required: list[Path],
+                      snapshots: dict[str, bytes] | None = None) -> tuple[bool, list[str]]:
+    """Verify a freeze manifest, hashing required files from their already-parsed byte snapshots when supplied."""
     problems: list[str] = []
     listed: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+
+    def read_bytes(target: Path) -> bytes:
+        if snapshots is not None and bc.os_path_key(target) in snapshots:
+            return snapshots[bc.os_path_key(target)]
+        return target.read_bytes()
+
+    for line in read_bytes(path).decode("utf-8").splitlines():
         if not line.strip():
             continue
         digest, _, rest = line.partition(" ")
@@ -70,7 +77,7 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
         target = path.parent / rel
         if not target.is_file():
             problems.append(f"{path.name}: listed file missing: {rel}")
-        elif bc.sha256_file(target) != digest:
+        elif bc.sha256_bytes(read_bytes(target)) != digest:
             problems.append(f"{path.name}: hash mismatch for {rel}")
     for req in required:
         try:
@@ -78,7 +85,8 @@ def verify_sha256sums(path: Path, required: list[Path]) -> tuple[bool, list[str]
         except ValueError:
             problems.append(f"{path.name}: {req} is not under the manifest directory")
             continue
-        if rel not in listed:
+        required_key = rel.lower() if os.name == "nt" else rel
+        if required_key not in listed:
             problems.append(f"{path.name}: {rel} is not listed in the freeze manifest")
     return (not problems), problems
 
@@ -226,7 +234,11 @@ class Batch:
         self.sha256sums_ok: bool | None = None
         if self.args.sha256sums:
             required = [self.input_path] + ([Path(self.args.catalog)] if self.args.catalog else [])
-            self.sha256sums_ok, problems = verify_sha256sums(Path(self.args.sha256sums), required)
+            snapshots = {bc.os_path_key(self.input_path): input_bytes,
+                         bc.os_path_key(self.manifest_path): manifest_bytes}
+            if self.args.catalog:
+                snapshots[bc.os_path_key(Path(self.args.catalog))] = catalog_bytes
+            self.sha256sums_ok, problems = verify_sha256sums(Path(self.args.sha256sums), required, snapshots)
             if not self.sha256sums_ok:
                 raise EvalRunError("SHA256SUMS verification failed: " + "; ".join(problems[:5]))
         if self.args.blind:
@@ -265,6 +277,10 @@ class Batch:
                 if path_key in protected:
                     raise EvalRunError("output paths must be distinct from inputs and one another")
                 protected.add(path_key)
+        bc.check_output_file_collisions(
+            [Path(out) for out in outputs if out],
+            [p for p in (self.input_path, self.manifest_path, self.eval_bin,
+                         self.args.catalog, self.args.sha256sums) if p])
         for out in outputs:
             if out:
                 target = Path(out)

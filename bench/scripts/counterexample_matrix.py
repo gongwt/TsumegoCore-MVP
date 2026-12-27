@@ -1207,6 +1207,7 @@ def _vo_case(mode: str):
 def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     t_ok = prepare_full_template(template_root, "blind_ok")
+    t_gate196 = prepare_full_template(template_root, "blind_gate196", break_basic=4)
     t_wrong = prepare_full_template(template_root, "blind_wrong", break_basic=5)
     t_slow = prepare_full_template(template_root, "blind_slow", slow_core=30)
     t_defect = prepare_full_template(template_root, "blind_defect", add_defect=True)
@@ -1230,6 +1231,9 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
     tmpl_case("F-PASS-L2-L3", "T5.4", "全量 500 合成合法基线 L2+L3 门禁全开通过且 input_bound=True", 0, t_ok,
               ("--enforce-l2-gates", "--enforce-l3-gates"),
               check=lambda p, r, t: [] if r and r["overall"]["passed"] == 500 and r["input_bound"] else ["500 baseline did not pass"])
+    tmpl_case("GATE-L2-L3-196-POSITIVE", "P0-3/T5.4", "基础组恰好 196/200 且 L3 合法的独立正向对照通过", 0, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"),
+              check=lambda p, r, t: [] if r and r["by_group"]["basic_life_kill"]["passed"] == 196 else ["196 positive control failed"])
 
     def m_stage_rehashed(p: dict[str, Path]):
         m = read_json(p["manifest"])
@@ -1405,6 +1409,80 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
         escaped = (d.parent / "escape.json").exists() or (d / "escape.json").exists()
         return code, text, (["path traversal wrote outside report dir"] if escaped else [])
     add("SCORE-REPORT-NAME-TRAVERSAL", "E2", "--report-name 含 ../ 路径穿越被拒", 2, m_report_name_traversal)
+
+    def mutate_first_trace(p: dict[str, Path], mutate: Callable[[dict[str, Any]], None]) -> None:
+        lines = p["traces"].read_bytes().splitlines(keepends=True)
+        first = json.loads(lines[0])
+        mutate(first)
+        lines[0] = bc.dump_json_line(first)
+        p["traces"].write_bytes(b"".join(lines))
+
+    def visits_strict_zero(p: dict[str, Path]):
+        mutate_first_trace(p, lambda t: t["best_moves"][0].update(visits_strict=0))
+    tmpl_case("P0-GATE-VISITS-STRICT-ZERO", "P0-3/K10", "196/200 通过线上 visits_strict=0 不得继续评分", 2, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), visits_strict_zero)
+
+    def visits_lenient_one(p: dict[str, Path]):
+        mutate_first_trace(p, lambda t: t["best_moves"][0].update(visits_lenient=1))
+    tmpl_case("P0-GATE-VISITS-LENIENT-ONE", "P0-3/K10", "196/200 通过线上 visits_lenient=1 不得继续评分", 2, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), visits_lenient_one)
+
+    def add_branch(p: dict[str, Path], branch: dict[str, Any]):
+        mutate_first_trace(p, lambda t: t["tier2_branches"].append(branch))
+
+    def branch_root_mismatch(p: dict[str, Path]):
+        add_branch(p, {"root_candidate": "dd", "reached_plies": 0,
+                       "branch_stop_reason": "kSettled", "line": [["B", "pp"]]})
+    tmpl_case("P0-GATE-TIER2-ROOT-MISMATCH", "P0-3/K6", "Tier-2 分支根候选与实际首手不符被拒", 2, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), branch_root_mismatch)
+
+    def branch_over_budget(p: dict[str, Path]):
+        add_branch(p, {"root_candidate": "pp", "reached_plies": 5,
+                       "branch_stop_reason": "kDepthLimit", "line": [["B", "pp"]]})
+    tmpl_case("P0-GATE-TIER2-DEPTH-OVER-BUDGET", "P0-3/K10", "Tier-2 reached_plies 超过冻结深度预算被拒", 2, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), branch_over_budget)
+
+    def branch_repeat_occupied(p: dict[str, Path]):
+        add_branch(p, {"root_candidate": "pp", "reached_plies": 2, "branch_stop_reason": "kSettled",
+                       "line": [["B", "pp"], ["W", "dd"], ["B", "pp"]]})
+    tmpl_case("P0-GATE-TIER2-REPEAT-OCCUPIED", "P0-3/K6", "Tier-2 分支重复落子在原盘重放下被拒", 2, t_gate196,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), branch_repeat_occupied)
+
+    def report_catalog_hardlink(d: Path):
+        p = clone_full(t_ok, d)
+        reports = d / "reports"
+        reports.mkdir()
+        linked = reports / "linked.json"
+        try:
+            os.link(p["catalog"], linked)
+        except OSError as exc:
+            return 2, f"hard link unavailable: {exc}", []
+        other = reports / "linked.md"
+        other.write_bytes(b"unchanged\n")
+        before = (p["catalog"].read_bytes(), other.read_bytes())
+        code, text, _ = run_sb_report(full_score_argv(p, ("--enforce-l2-gates", "--enforce-l3-gates",
+                                                         "--report-dir", str(reports), "--report-name", "linked")))
+        after = (p["catalog"].read_bytes(), other.read_bytes())
+        return code, text, [] if after == before else ["hard-link conflict changed catalog or other output"]
+    add("P0-SCORE-REPORT-CATALOG-HARDLINK", "P0-2/E2", "报告 JSON 与 catalog.json 为硬链接时退出 2 且全部字节不变", 2,
+        report_catalog_hardlink)
+
+    def batch_finished_before_started(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        metrics["finished_utc"] = "2025-12-31T23:59:59.000Z"
+        write_json(p["metrics"], metrics)
+    tmpl_case("F-METRICS-FINISHED-BEFORE-STARTED", "K4/L3", "批次 finished_utc 早于 started_utc 被拒", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), batch_finished_before_started)
+
+    def controlled_cancel_failed(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        metrics["controlled_cancel"] = {"source": "synthetic-failed-controlled-harness", "samples": [
+            {"cancel_dispatch_ms": 6.0, "stop_confirm_ms": 60.0} for _ in range(100)]}
+        write_json(p["metrics"], metrics)
+    tmpl_case("K15-CONTROLLED-CANCEL-FAIL-INDEPENDENT", "K15/L3", "受控取消超阈独立 FAIL；不得借评分器总退出码签收取消 SLA", 0, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), controlled_cancel_failed,
+              check=lambda p, r, t: [] if r and r["gates"]["ok"] and r["l3"]["controlled_cancel"]["ok"] is False
+              and len(r["l3"]["controlled_cancel"]["failures"]) == 2 else ["independent controlled-cancel verdict missing"])
 
     return specs
 
@@ -1914,6 +1992,44 @@ def build_dataset_iso_specs(assets: dict[str, Any]) -> tuple[list[dict[str, Any]
                                ["--intra", str(f1), "--seen-layout-hashes", str(bad)]), [])
     add("ISO-SEEN-HASH-FILE-MALFORMED-EXIT2", "E3/D10", "同构去重脚本",
         "已见 layout_key 哈希排除文件含非法行时按输入错误退出 2", 2, iso_bad_seen_hash_file)
+
+    def iso_seen_report_hardlink(d: Path):
+        source = d / "input.jsonl"
+        write_jsonl(source, [rec_shape("x", black0, white0)])
+        seen = d / "seen.txt"
+        seen.write_bytes(("0" * 64 + "\n").encode("utf-8"))
+        report = d / "report.json"
+        try:
+            os.link(seen, report)
+        except OSError as exc:
+            return 2, f"hard link unavailable: {exc}", []
+        before = seen.read_bytes()
+        code, text = run_py_script("check_isomorphism_disjoint.py", [
+            "--intra", str(source), "--seen-layout-hashes", str(seen), "--report", str(report)])
+        return code, text, [] if seen.read_bytes() == before else ["seen exclusion file was overwritten"]
+    add("P0-ISO-REPORT-SEEN-HASH-HARDLINK-EXIT2", "P0-2/D10", "同构去重脚本",
+        "--report 与 --seen-layout-hashes 为硬链接时退出 2 且排除清单字节不变", 2, iso_seen_report_hardlink)
+
+    def iso_anchor_zone_expansion(d: Path):
+        b = [(3, 3), (3, 4), (10, 10)]
+        w = [(15, 15)]
+        a = rec_shape("a", b, w, target_coord="dd", target_zone=["dd"])
+        expanded = rec_shape("b", b, w, target_coord="dd", target_zone=["dd", "kk"])
+        code, text = write_pair(d, [a], [expanded])
+        return code, text, []
+    add("F1-EXPLICIT-ANCHOR-ZONE-EXPANSION-COLLIDES", "F1/D10", "同构去重脚本",
+        "显式锚点相同而目标区域扩大到另一棋串仍按锚点整串判同构碰撞", 1, iso_anchor_zone_expansion)
+
+    def iso_anchor_changes_between_two_chains(d: Path):
+        b = [(3, 3), (3, 4), (10, 10)]
+        w = [(15, 15)]
+        a = rec_shape("a", b, w, target_coord="dd", target_zone=["dd", "kk"])
+        other = rec_shape("b", b, w, target_coord="kk", target_zone=["dd", "kk"])
+        code, text = write_pair(d, [a], [other])
+        doc = read_json(d / "iso.json")
+        return code, text, [] if doc.get("layout_only_near_duplicates") else ["same-layout review clue missing"]
+    add("F1-EXPLICIT-ANCHOR-TWO-CHAINS-NOT-COLLISION", "F1/D10", "同构去重脚本",
+        "相同双串区域改换锚点到另一棋串不得误判同构；保留同布局审查线索", 0, iso_anchor_changes_between_two_chains)
 
     return specs, {}
 

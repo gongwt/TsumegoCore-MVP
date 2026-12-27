@@ -77,6 +77,20 @@ class SourceEligibilitySurveyTest(unittest.TestCase):
         self.assertEqual(rep["intra_set_collisions"], [])
         self.assertEqual(len(rep["layout_only_near_duplicates"]), 1)
 
+    def test_explicit_anchor_ignores_zone_expansion_but_distinguishes_two_chains(self):
+        black = {(3, 3), (3, 4), (10, 10)}
+        white = {(15, 15)}
+        base = {"problem_id": "a", "sgf": "(;SZ[19]PL[B]AB[dd][de][kk]AW[pp])",
+                "history_origin": "kSetupPosition", "target_coord": "dd", "target_zone": ["dd"]}
+        expanded = dict(base, target_zone=["dd", "kk"])
+        other_anchor = dict(expanded, target_coord="kk")
+        self.assertEqual(bc.problem_keys(bc.problem_view(base))[0],
+                         bc.problem_keys(bc.problem_view(expanded))[0])
+        self.assertNotEqual(bc.problem_keys(bc.problem_view(expanded))[0],
+                            bc.problem_keys(bc.problem_view(other_anchor))[0])
+        self.assertEqual(bc.target_chain_points(bc.problem_view(base)), {(3, 3), (4, 3)})
+        self.assertEqual(bc.target_chain_points(bc.problem_view(other_anchor)), {(10, 10)})
+
     def test_translation_review_key_pure_translation_only(self):
         black = {(2, 3), (4, 4)}
         white = {(2, 5), (7, 2)}
@@ -126,6 +140,14 @@ class SourceEligibilitySurveyTest(unittest.TestCase):
             # sibling prefix sharing string name or workspace sharing common parent must NOT be refused
             ws = root / "TsumegoCore-MVP" / "bench" / "reports"
             ses.guard_output_paths([sibling / "out.json", root / "out.csv", ws / "r.json"], [pkg], [inp])
+            import os
+            alias = sibling / "input-alias.json"
+            try:
+                os.link(inp, alias)
+            except OSError as exc:
+                self.skipTest(f"hard links unavailable: {exc}")
+            with self.assertRaises(bc.DataError):
+                ses.guard_output_paths([alias], [pkg], [inp])
 
     def test_forbidden_serialization_catches_sgf_and_raw_keys(self):
         self.assertTrue(ses.find_forbidden_serialization({"sgf": "(;FF[4])"}))
@@ -183,6 +205,16 @@ class SourceEligibilitySurveyTest(unittest.TestCase):
         # Policy output also unchanged by arbitrary extra metadata keys
         prof = {"licence_tier": "A_cc_by_nc_sa_conditional", "reasons": [], "conditions": []}
         self.assertEqual(ses.evaluate_eligibility(prof), ses.evaluate_eligibility({**prof, "expected": {"framing_supported": True}}))
+
+    def test_l0250_adjudicated_exclusion_totals(self):
+        self.assertEqual(ses.ADJUDICATED_NEAR_DUPLICATE_CLASS_ID, "L0250")
+        self.assertEqual(set(ses.ADJUDICATED_NEAR_DUPLICATE_EXCLUDE),
+                         {"cho-1/cho-1-136", "lee-chang-ho/lee-chang-ho-1--23"})
+        original_candidates = sum(ses.SEEN_POOL_EXCLUDE_PER_PROBLEM.values())
+        near_candidates = sum(ses.ADJUDICATED_NEAR_DUPLICATE_EXCLUDE.values())
+        self.assertEqual((original_candidates, near_candidates), (35, 8))
+        self.assertEqual(ses.ADJUDICATED_EXCLUSION_TOTALS,
+                         {"classes": 5, "pool_problems": 10, "pool_candidates": 43, "outside_pool_items": 2})
 
     def test_verify_sha256sums_tamper_and_path_traversal(self):
         import hashlib

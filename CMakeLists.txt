@@ -546,8 +546,8 @@ gtest_discover_tests(eval_cli_test PROPERTIES
     TIMEOUT 1500
 )
 
-# T8.3: Windows Job Object atomic membership and forced process-tree cleanup / handle lifecycle.
-if(WIN32)
+# T8.3: Windows Job Object and Linux parent-death process lifecycle.
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(process_lifecycle_test
         tests/engine/process_lifecycle_test.cpp
     )
@@ -557,7 +557,9 @@ if(WIN32)
         GTest::gtest
     )
     gtest_discover_tests(process_lifecycle_test PROPERTIES TIMEOUT 120)
+endif()
 
+if(WIN32)
     add_executable(stack_sampler
         scripts/stack_sampler_main.cpp
     )

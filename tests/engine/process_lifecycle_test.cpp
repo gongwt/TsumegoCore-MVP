@@ -320,4 +320,66 @@ int main(int argc, char** argv) {
     return RUN_ALL_TESTS();
 }
 
-#endif // _WIN32
+#elif defined(__linux__)
+
+#include <cerrno>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "engine/parent_death_signal.hpp"
+
+namespace {
+
+int WaitForChild(const ::pid_t child, int& status) {
+    for (;;) {
+        const ::pid_t result = ::waitpid(child, &status, 0);
+        if (result == child) {
+            return 0;
+        }
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        return errno;
+    }
+}
+
+} // namespace
+
+TEST(ProcessLifecycleTest, ParentDeathHookUsesPidCapturedBeforeFork) {
+    const tsumego::v1::ParentDeathSignalOnLinux hook;
+    ASSERT_EQ(hook.expected_parent, ::getpid());
+    const ::pid_t child = ::fork();
+    ASSERT_GE(child, 0) << "fork failed";
+    if (child == 0) {
+        const boost::system::error_code error = hook.Apply(hook.expected_parent);
+        ::_exit(error ? 2 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(WaitForChild(child, status), 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(ProcessLifecycleTest, ParentDeathHookRejectsAReplacedParentBeforeExec) {
+    const tsumego::v1::ParentDeathSignalOnLinux hook;
+    const ::pid_t replaced_parent = ::getppid();
+    ASSERT_NE(replaced_parent, ::getpid());
+    const ::pid_t child = ::fork();
+    ASSERT_GE(child, 0) << "fork failed";
+    if (child == 0) {
+        const boost::system::error_code error = hook.Apply(replaced_parent);
+        ::_exit(error ? 2 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(WaitForChild(child, status), 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
+
+#endif // _WIN32 / __linux__

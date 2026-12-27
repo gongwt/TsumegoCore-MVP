@@ -136,13 +136,26 @@ def recover_input_for_trace(t: dict) -> dict | None:
     tz_opts = [t["target_zone"] if t["target_zone"] else None, None]
     tc_opts = [t["target_coord"] if t["target_coord"] else None, None]
     pol_opts = list({t["resolved_polarity"], "kAuto"})
+    verified_history = t["history_assumption"] == "kVerifiedHistory"
+    root_paths = [q["history_path"] for q in t["query_diagnostics"] if q["stage"] == "root_probe"]
+    history_prefix = min(root_paths, key=len) if verified_history and root_paths else []
+    base_black, base_white = set(pos.black), set(pos.white)
+    for color, move in history_prefix:
+        if move != "pass":
+            (base_black if color == "B" else base_white).discard(bc.sgf_to_coord(move))
+    history_base_sgf = pos_to_sgf((frozenset(base_black), frozenset(base_white),
+                                   history_prefix[0][0] if history_prefix else "B"))
     for tz, tc, pol, opt in itertools.product(tz_opts, tc_opts, pol_opts, (True, False)):
         rec = {
-            "problem_id": t["problem_id"], "sgf": sgf, "history_origin": "kSetupPosition",
+            "problem_id": t["problem_id"], "sgf": sgf,
+            "history_origin": "kGameHistory" if verified_history else "kSetupPosition",
             "survival_semantics": t["survival_semantics"], "preference_order": t["preference_order"],
             "objective_mode": t["objective_mode"], "polarity": pol, "optimize_sente_and_score": opt,
             "budget": dict(t["effective_budget"]),
         }
+        if verified_history:
+            rec["pre_moves"] = [list(move) for move in history_prefix]
+            rec["history_base_board"] = history_base_sgf
         if tz is not None:
             rec["target_zone"] = tz
         if tc is not None:
@@ -320,6 +333,97 @@ class RoleAIndependentTraceReviewTest(unittest.TestCase):
         self.assertEqual(sc["best_moves"][0]["evidence_level"], "kRuleProven")
         self.assertIsNone(sc["best_moves"][0]["is_sente_solver"])
         self.assertFalse(any("sente" in q["query_id"].lower() for q in sc["query_diagnostics"]))
+
+    def test_a_r2_traces_and_thirteen_semantic_mutations(self):
+        bundle = SCRIPTS.parents[1] / "评审记录" / "v1.16-T8.1-角色A-R2"
+        trace_file = bundle / "traces_t8_1_r2_samples.jsonl"
+        if not trace_file.is_file():
+            self.skipTest("role A T8.1 R2 handoff bundle not present in this checkout")
+        sums_file = bundle / "SHA256SUMS"
+        listed = {}
+        for line in sums_file.read_text(encoding="utf-8").splitlines():
+            digest, _, relative = line.partition(" ")
+            relative = relative.lstrip(" *")
+            listed[relative] = digest
+            self.assertEqual(bc.sha256_file(bundle / relative), digest, relative)
+        self.assertEqual(len(listed), 17)
+        traces = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(traces), 14)
+        schema = jl.Validator.from_file(bc.SCHEMA_DIR / "trajectory_record.schema.json")
+        recovered = {}
+        for trace in traces:
+            with self.subTest(problem_id=trace["problem_id"], mutation="positive"):
+                problem = recover_input_for_trace(trace)
+                self.assertIsNotNone(problem)
+                recovered[trace["problem_id"]] = problem
+                self.assertEqual(schema.validate(trace), [])
+                self.assertEqual(bc.verify_trajectory_record(
+                    trace, problem, dict(trace["effective_budget"]), None,
+                    require_complete_root_u=True, check_solution_sgf=True), [])
+
+        sidecar_path = bundle / "query_perf_and_queue_r2.jsonl"
+        sidecar = [json.loads(line) for line in sidecar_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        trace_queries = [(t["problem_id"], q) for t in traces for q in t["query_diagnostics"]]
+        self.assertEqual(len(trace_queries), 58)
+        self.assertEqual(len(sidecar), 58)
+        sidecar_by_key = {(s["problem_id"], s["query_id"]): s for s in sidecar}
+        self.assertEqual(len(sidecar_by_key), 58)
+        self.assertEqual({(pid, q["query_id"]) for pid, q in trace_queries}, set(sidecar_by_key))
+        for pid, query in trace_queries:
+            with self.subTest(problem_id=pid, query_id=query["query_id"], sidecar="projection"):
+                other = sidecar_by_key[(pid, query["query_id"])]
+                for trace_key, sidecar_key in (("stage", "budget_stage"), ("probe_id", "probe_id"),
+                                               ("visits", "visits"), ("elapsed_ms", "elapsed_ms"),
+                                               ("queue_ms", "queue_ms")):
+                    self.assertEqual(query[trace_key], other[sidecar_key], (trace_key, sidecar_key))
+
+        base = next(t for t in traces if t["problem_id"] == "r1-stab-clean-control")
+        problem = recovered[base["problem_id"]]
+
+        def root_mismatch(t):
+            t["tier2_branches"][0]["root_candidate"] = t["unchecked_candidates"][0]["move"]
+
+        def deep_branch(t):
+            t["tier2_branches"][0]["reached_plies"] = 2
+
+        def repeat_branch(t):
+            branch = t["tier2_branches"][0]
+            branch["line"].append(["B", "da"])
+            branch["reached_plies"] = 2
+
+        def repeat_query(t):
+            t["query_diagnostics"][2]["history_path"] += [["W", "ab"], ["B", "da"]]
+
+        def forged_strict_query_visits(t):
+            for query in t["query_diagnostics"]:
+                if query["probe_id"] == "strict" and query["history_path"] \
+                        and query["history_path"][0][1] == "da":
+                    query["visits"] = 71
+
+        mutations = [
+            ("candidate visits_strict", lambda t: t["best_moves"][0].update(visits_strict=71)),
+            ("candidate visits_lenient", lambda t: t["best_moves"][0].update(visits_lenient=71)),
+            ("target_coord", lambda t: t.update(target_coord="aa")),
+            ("target_zone", lambda t: t["target_zone"].append("ss")),
+            ("target_chains", lambda t: t["target_chains"].pop()),
+            ("query history wrong player", lambda t: t["query_diagnostics"][2]["history_path"][0].__setitem__(0, "W")),
+            ("query history repeated move", repeat_query),
+            ("tier2 root candidate differs from first move", root_mismatch),
+            ("tier2 depth exceeds budget", deep_branch),
+            ("tier2 repeated occupied move", repeat_branch),
+            ("candidate pv wrong first move", lambda t: t["best_moves"][0].update(pv=["aa"])),
+            ("candidate pv repeated occupied move", lambda t: t["best_moves"][0].update(pv=["da", "ab", "da"])),
+            ("tier2 strict query visits", forged_strict_query_visits),
+        ]
+        self.assertEqual(len(mutations), 13)
+        for label, mutate in mutations:
+            with self.subTest(problem_id=base["problem_id"], mutation=label):
+                forged = copy.deepcopy(base)
+                mutate(forged)
+                errors = bc.verify_trajectory_record(
+                    forged, problem, dict(base["effective_budget"]), None,
+                    require_complete_root_u=True, check_solution_sgf=True)
+                self.assertTrue(errors, f"mutation escaped strict read-back: {label}")
 
 
 if __name__ == "__main__":

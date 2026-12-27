@@ -12,7 +12,7 @@ class CounterexampleMatrixTest(unittest.TestCase):
     def test_all_single_condition_cases_match_expected_exit_codes(self):
         report = cm.run_matrix(None)
         summary = report["summary"]
-        self.assertGreaterEqual(summary["total"], 163)
+        self.assertGreaterEqual(summary["total"], 175)
         if summary["mismatched"]:
             lines = [f"{r['id']}: expected={r['expected_exit']} actual={r['actual_exit']} "
                      f"post={r['post_check_failures']} tail={r['stderr_excerpt'][:300]}"
@@ -26,6 +26,11 @@ class CounterexampleMatrixTest(unittest.TestCase):
             "T06-CROSS-COLLISION-BLOCKS-FREEZE", "T06-SYNTH-FREEZE-OK-AND-SUMS",
             "ISO-SEEN-LAYOUT-HASH-BLOCKS-DIFF-TARGET", "ISO-SEEN-HASH-FILE-MALFORMED-EXIT2",
             "K5-GOAL-PROVING-NON-RULEPROVEN-REJECTED", "K5-RULEPROVEN-SUSPECT-REPORTED",
+            "GATE-L2-L3-196-POSITIVE", "P0-GATE-VISITS-STRICT-ZERO", "P0-GATE-VISITS-LENIENT-ONE",
+            "P0-GATE-TIER2-ROOT-MISMATCH", "P0-GATE-TIER2-DEPTH-OVER-BUDGET", "P0-GATE-TIER2-REPEAT-OCCUPIED",
+            "P0-SCORE-REPORT-CATALOG-HARDLINK", "P0-ISO-REPORT-SEEN-HASH-HARDLINK-EXIT2",
+            "F-METRICS-FINISHED-BEFORE-STARTED", "K15-CONTROLLED-CANCEL-FAIL-INDEPENDENT",
+            "F1-EXPLICIT-ANCHOR-ZONE-EXPANSION-COLLIDES", "F1-EXPLICIT-ANCHOR-TWO-CHAINS-NOT-COLLISION",
         ):
             self.assertIn(required, ids)
 

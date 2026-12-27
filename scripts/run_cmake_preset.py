@@ -76,6 +76,15 @@ def parse_cmake_cache(text: str) -> dict[str, str]:
     return out
 
 
+def same_compiler_file(a: str, b: str) -> bool:
+    if norm_path_key(a) == norm_path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except (FileNotFoundError, OSError):
+        return False
+
+
 def compiler_identity_errors(binary_dir: Path) -> list[str]:
     cache_path = binary_dir / "CMakeCache.txt"
     if not cache_path.is_file():
@@ -89,30 +98,40 @@ def compiler_identity_errors(binary_dir: Path) -> list[str]:
     if not uses_vcpkg:
         return []
 
-    candidates: set[str] = set()
+    log_candidates: list[str] = []
     log_path = binary_dir / "vcpkg-manifest-install.log"
     if log_path.is_file():
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r"Compiler found:\s*([^\r\n]+)", log_text):
-            candidates.add(norm_path_key(m.group(1)))
+            log_candidates.append(m.group(1).strip())
         for m in re.finditer(r"#COMPILER_CXX_PATH#([^\r\n]+)", log_text):
-            candidates.add(norm_path_key(m.group(1)))
+            log_candidates.append(m.group(1).strip())
     hash_cache = binary_dir / "vcpkg_installed" / "vcpkg" / "compiler-file-hash-cache.json"
+    cache_candidates: list[str] = []
     if hash_cache.is_file():
         try:
             obj = json.loads(hash_cache.read_text(encoding="utf-8"))
             if isinstance(obj, dict):
                 for key in obj:
                     if isinstance(key, str) and (key.lower().endswith(("cl.exe", "clang-cl.exe", "g++", "clang++")) or "cl.exe" in key.lower()):
-                        candidates.add(norm_path_key(key))
+                        cache_candidates.append(key)
         except (OSError, ValueError):
             pass
-    outer_key = norm_path_key(outer)
+    # A cached run may have no Compiler found line. Otherwise the current configure log is authoritative;
+    # stale cache entries must not widen the accepted compiler set or hide a mixed-toolchain configure.
+    candidates = log_candidates or cache_candidates
     if not candidates:
         return [f"vcpkg toolchain active but no compiler identity evidence found in {log_path} or {hash_cache}"]
-    if outer_key not in candidates:
+    distinct: list[str] = []
+    for candidate in candidates:
+        if not any(same_compiler_file(candidate, existing) for existing in distinct):
+            distinct.append(candidate)
+    if len(distinct) != 1:
+        return [f"vcpkg compiler evidence contains multiple distinct compilers ({', '.join(sorted(distinct))}); "
+                "refusing ambiguous or mixed toolset identity"]
+    if not same_compiler_file(outer, distinct[0]):
         return [f"outer CMAKE_CXX_COMPILER ({outer}) differs from vcpkg port compiler set "
-                f"({', '.join(sorted(candidates))}); refusing mixed MSVC STL/toolset ABI link"]
+                f"({norm_path_key(distinct[0])}); refusing mixed MSVC STL/toolset ABI link"]
     return []
 
 
