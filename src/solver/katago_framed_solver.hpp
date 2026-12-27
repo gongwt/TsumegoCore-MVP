@@ -55,6 +55,25 @@ struct QueryPerfRecord {
     std::string queue_ms_reason; // measured_submit_to_dispatch_ms | not_reported_by_engine_client | not_captured_by_proxy
 };
 
+struct CandidateProbeAdoptionRecord {
+    std::string query_id;
+    std::string visits_source;     // root_move_info | focus_refill_single_step | stability_deepening | fallback_single_step
+    std::string response_location; // move_infos[move=<mv>] | root_visits
+    uint32_t visits = 0;
+    std::optional<std::string> raw_first_reply; // nullopt when PV has no reply beyond candidate
+    bool top_reply_is_artificial = false;
+    bool secondary_artificial_ignored = false;
+};
+
+struct CandidateEvidenceRecord {
+    MoveOrPass move;
+    bool evaluated = false;
+    std::optional<CandidateProbeAdoptionRecord> strict_probe;
+    std::optional<CandidateProbeAdoptionRecord> lenient_probe;
+    std::optional<CandidateProbeAdoptionRecord> equal_probe;
+    std::string artificial_dependency_disposition = "none"; // none | blocked_unresolved | secondary_ignored_legal_top
+};
+
 struct SolverStagePerfStats {
     StagePerfCounters root_rule_check;
     StagePerfCounters framing;
@@ -68,6 +87,7 @@ struct SolverStagePerfStats {
     uint64_t tt_misses = 0;
     uint32_t f1_analyze_calls = 0;
     std::vector<QueryPerfRecord> query_records;
+    std::vector<CandidateEvidenceRecord> candidate_evidence;
 };
 
 struct KataGoFramedSolverOptions {
