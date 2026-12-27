@@ -521,6 +521,19 @@ class TamperDetectionTest(unittest.TestCase):
         record["target_chains"] = ["bb"]
         self.assert_violated(record, "target_chains differs")
 
+    def test_equal_minimum_and_insufficient_branch_allow_independent_proof_and_unresolved(self):
+        record = sample_record()
+        record["best_moves"][0]["evidence_level"] = "kRuleProven"
+        record["best_moves"][0]["proof_or_probe_source"] = "benson_original_board"
+        record["evidence_level"] = "kRuleProven"
+        record["best_moves"][0]["visits_equal"] = 0
+        record["tier2_branches"][0]["branch_stop_reason"] = "kInsufficientEvidence"
+        self.assertEqual(violations(record), [])
+
+        record = sample_record()
+        record["unresolved_moves"][0]["visits_equal"] = 0
+        self.assertEqual(violations(record), [])
+
     def test_pre_move_swap_changes_the_input_hash(self):
         swapped = copy.deepcopy(PROBLEM)
         swapped["pre_moves"] = [PRE_MOVES[1], PRE_MOVES[0]]

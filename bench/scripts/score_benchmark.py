@@ -633,6 +633,10 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
             delta_ms = (complete_t - submit_t).total_seconds() * 1000.0
             if delta_ms < -2.0 or abs(m["wall_ms"] - delta_ms) > 2.0:
                 raise InputError(f"{m['problem_id']}: wall_ms {m['wall_ms']} disagrees with submit/complete timestamps")
+            if submit_t < started_t - dt.timedelta(milliseconds=2):
+                raise InputError(f"{m['problem_id']}: submit_utc precedes the batch started_utc")
+            if complete_t > finished_t + dt.timedelta(milliseconds=2):
+                raise InputError(f"{m['problem_id']}: complete_utc is after the batch finished_utc")
             if metrics["submit_mode"] == "sequential" and previous_complete is not None \
                     and submit_t < previous_complete - dt.timedelta(milliseconds=2):
                 raise InputError(f"{m['problem_id']}: submitted before previous problem completed in sequential run")

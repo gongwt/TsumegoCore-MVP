@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -59,6 +60,16 @@ class CompilerIdentityTest(unittest.TestCase):
             cl = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
             bdir = self.write_case(pathlib.Path(d), cl.replace("/", "\\"), cl)
             self.assertEqual(rcp.compiler_identity_errors(bdir), [])
+
+    def test_windows_path_spellings_are_normalized_on_every_host(self):
+        long = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+        windows_normcase = rcp.ntpath.normcase
+        with mock.patch.object(rcp.os.path, "normcase", side_effect=lambda p: p), \
+                mock.patch.object(rcp.ntpath, "normcase", new=windows_normcase), \
+                mock.patch.object(rcp.Path, "resolve", side_effect=lambda self: self):
+            self.assertEqual(rcp.norm_path_key(long), rcp.norm_path_key(long.replace("/", "\\")))
+            self.assertEqual(rcp.norm_path_key(long), rcp.norm_path_key(long.upper()))
+            self.assertEqual(rcp.norm_path_key("C:/VS/2022/../2022/cl.exe"), rcp.norm_path_key("c:\\vs\\2022\\cl.exe"))
 
     def test_vs18_ports_with_vs2022_outer_compiler_rejected(self):
         with tempfile.TemporaryDirectory() as d:

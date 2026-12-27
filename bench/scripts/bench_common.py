@@ -1567,6 +1567,9 @@ def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None,
             if candidate[field] < minimum:
                 errors.append(f"candidate {candidate['move']}: {field}={candidate[field]} is below "
                               f"min_candidate_visits={minimum} for an estimated result")
+        if candidate["visits_equal"] is not None and candidate["visits_equal"] < minimum:
+            errors.append(f"candidate {candidate['move']}: visits_equal={candidate['visits_equal']} is below "
+                          f"min_candidate_visits={minimum} for an estimated result")
     if view is None:
         return
     prefix = [list(item) for item in view.pre_moves]
@@ -1578,7 +1581,8 @@ def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None,
                 continue
             candidate_queries: list[dict[str, Any]] = []
             for query in queries:
-                if query["probe_id"] != probe or query["history_path"][:len(prefix)] != prefix:
+                if query["stage"] not in ("tier2", "fallback") or query["probe_id"] != probe \
+                        or query["history_path"][:len(prefix)] != prefix:
                     continue
                 continuation = query["history_path"][len(prefix):]
                 if continuation and continuation[0][1] == candidate["move"]:
@@ -1657,11 +1661,17 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
         maximum = t["effective_budget"]["tier2_max_plies"]
         if isinstance(reached, int) and reached > maximum:
             errors.append(f"tier2 branch {root_candidate}: reached_plies={reached} exceeds tier2_max_plies={maximum}")
-        if b.get("branch_stop_reason") == "kInsufficientEvidence" and view is not None:
-            matching = [q for q in t["query_diagnostics"] if q["stage"] in ("tier2", "fallback")
-                        and q["history_path"][len(history_prefix):] == line]
-            if not matching:
-                errors.append(f"kInsufficientEvidence branch {root_candidate}: no matching deepening query path")
+        if b.get("branch_stop_reason") == "kInsufficientEvidence":
+            for candidate in t["best_moves"]:
+                if candidate["move"] == root_candidate and candidate["evidence_level"] == "kEngineEstimated":
+                    errors.append(f"kInsufficientEvidence branch {root_candidate} cannot support an estimated defined result")
+            has_rule_proof = any(c["move"] == root_candidate and c["evidence_level"] == "kRuleProven"
+                                 for c in t["best_moves"])
+            if view is not None and not has_rule_proof:
+                matching = [q for q in t["query_diagnostics"] if q["stage"] in ("tier2", "fallback")
+                            and q["history_path"][len(history_prefix):] == line]
+                if not matching:
+                    errors.append(f"kInsufficientEvidence branch {root_candidate}: no matching deepening query path")
         if view is not None:
             _check_original_line(view, line, f"tier2 branch {root_candidate}", errors)
     if view is not None:
@@ -1690,10 +1700,16 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
         errors.append(f"raw evidence problem_id/run_id does not match {pid}")
         return
     for field in ("input_sha256", "manifest_sha256", "best_status", "evidence_level", "stop_reason"):
-        if field in raw and raw[field] != t[field]:
+        if field not in raw:
+            errors.append(f"raw evidence is missing required identity field {field}")
+        elif raw[field] != t[field]:
             errors.append(f"raw evidence {field} differs from the trajectory")
     query_by_id = {q["query_id"]: q for q in t["query_diagnostics"]}
-    raw_query_by_id = {q["query_id"]: q for q in raw.get("raw_exchanges", [])}
+    raw_exchanges = raw.get("raw_exchanges", [])
+    raw_query_ids = [q.get("query_id") for q in raw_exchanges]
+    if len(raw_query_ids) != len(set(raw_query_ids)):
+        errors.append("raw evidence contains duplicate query_id records")
+    raw_query_by_id = {q["query_id"]: q for q in raw_exchanges}
     raw_candidates = raw.get("candidates", [])
     if not isinstance(raw_candidates, list):
         errors.append("raw evidence candidates must be an array")
@@ -1705,9 +1721,14 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             errors.append(f"raw evidence {section} differs from the trajectory")
     trace_candidates = {(section, c["move"]): c for section in ("best_moves", "unresolved_moves")
                         for c in t[section]}
+    seen_candidate_keys: set[tuple[Any, Any]] = set()
     for candidate in raw_candidates:
         section = candidate.get("section")
         move = candidate.get("move")
+        candidate_key = (section, move)
+        if candidate_key in seen_candidate_keys:
+            errors.append(f"raw evidence contains duplicate candidate {section}/{move}")
+        seen_candidate_keys.add(candidate_key)
         probes = candidate.get("adopted_probes", {})
         disposition = candidate.get("artificial_dependency_disposition")
         if section == "unchecked_candidates":
@@ -1719,6 +1740,18 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             continue
         if candidate.get("evaluated") is not True:
             errors.append(f"raw evaluated candidate {move} is not marked evaluated=true")
+        if not isinstance(disposition, str) or not disposition:
+            errors.append(f"raw candidate {move}: artificial_dependency_disposition is required")
+        if trace_candidate["evidence_level"] != "kRuleProven":
+            if not probes:
+                errors.append(f"raw candidate {move}: adopted_probes must not be empty for an estimated or unresolved result")
+            for required_probe in ("strict", "lenient"):
+                if trace_candidate[f"visits_{required_probe}"] > 0 and required_probe not in probes:
+                    errors.append(f"raw candidate {move}: adopted {required_probe} probe is missing")
+            if (trace_candidate["visits_equal"] is not None
+                    or (t["ko_diagnostic"]["involved"] and "equal" in trace_candidate["proof_or_probe_source"])) \
+                    and "equal" not in probes:
+                errors.append(f"raw candidate {move}: adopted equal probe is missing")
         for field in ("status", "evidence_level", "visits_strict", "visits_lenient", "visits_equal"):
             if candidate.get(field) != trace_candidate[field]:
                 errors.append(f"raw candidate {move}: {field} differs from the trajectory")
@@ -1749,6 +1782,8 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
                 errors.append(f"raw candidate {move}: raw continuation_depth differs from history_path")
             location = adopted.get("response_location")
             if location == f"move_infos[move={move}]":
+                if continuation or raw_query.get("continuation_depth") != 0:
+                    errors.append(f"raw candidate {move}: root move_info cannot come from an auxiliary/deep query")
                 info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
                 if info is None or info.get("visits") != adopted.get("visits"):
                     errors.append(f"raw candidate {move}: root move_info visits do not match {probe}")
@@ -1761,6 +1796,8 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             if reply is not None and not any(m.get("move") == reply for m in raw_query.get("move_infos", [])):
                 errors.append(f"raw candidate {move}: raw_first_reply {reply} is absent from the exchange")
             if adopted.get("top_reply_is_artificial"):
+                if disposition != "blocked_unresolved":
+                    errors.append(f"raw candidate {move}: artificial top reply requires blocked_unresolved disposition")
                 if reply is None or not any(m.get("move") == reply and m.get("is_artificial_reply") is True
                                             for m in raw_query.get("move_infos", [])):
                     errors.append(f"raw candidate {move}: artificial top reply evidence is missing")
@@ -1774,6 +1811,14 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             if not any(m.get("is_artificial_reply") is True
                        for raw_query in adopted_raw_queries for m in raw_query.get("move_infos", [])):
                 errors.append(f"raw candidate {move}: blocked_unresolved lacks artificial reply evidence")
+
+
+def raw_evidence_required(t: dict[str, Any]) -> bool:
+    if t["ko_diagnostic"]["involved"] or any(b.get("branch_stop_reason") == "kInsufficientEvidence"
+                                            for b in t.get("tier2_branches", [])):
+        return True
+    return any("artificial" in c["proof_or_probe_source"] or "deepened_pv" in c["proof_or_probe_source"]
+               for c in t["best_moves"] + t["unresolved_moves"])
 
 
 def verify_trajectory_record(

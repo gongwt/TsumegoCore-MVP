@@ -33,6 +33,7 @@ import ctypes
 import hashlib
 import json
 import locale
+import ntpath
 import os
 import platform
 import re
@@ -62,7 +63,10 @@ def sha256_file(path: Path) -> str:
 
 
 def norm_path_key(text: str) -> str:
-    return os.path.normcase(str(Path(text.strip()).resolve()))
+    raw = text.strip().strip('"')
+    if re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith(("\\\\", "//")):
+        return ntpath.normcase(ntpath.normpath(raw)).replace("\\", "/")
+    return os.path.normcase(str(Path(raw).resolve()))
 
 
 def parse_cmake_cache(text: str) -> dict[str, str]:

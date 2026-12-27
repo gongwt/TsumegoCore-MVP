@@ -495,7 +495,63 @@ class RoleAIndependentTraceReviewTest(unittest.TestCase):
             with self.subTest(problem_id=f5["problem_id"], visits_equal=value):
                 self.assertTrue(read_back(forged, handoff[f5["problem_id"]]))
 
-        art = next(t for t in traces["traces_t8_1_r4_samples.jsonl"] if t["problem_id"] == "r1-stab-strict-art")
+        def synchronized_equal(value):
+            trace = copy.deepcopy(f5)
+            raw = copy.deepcopy(handoff[f5["problem_id"]])
+            trace["best_moves"][0]["visits_equal"] = value
+            for candidate in raw["candidates"]:
+                if candidate["section"] == "best_moves":
+                    candidate["visits_equal"] = value
+                    candidate["adopted_probes"]["equal"]["visits"] = value
+            for exchange in raw["raw_exchanges"]:
+                if exchange["probe_id"] == "equal":
+                    for info in exchange["move_infos"]:
+                        info["visits"] = value
+            return trace, raw
+
+        for value, rejected in ((200, False), (30, False), (29, True), (0, True)):
+            trace, raw = synchronized_equal(value)
+            with self.subTest(problem_id=f5["problem_id"], synchronized_equal=value):
+                errors = read_back(trace, raw)
+                self.assertEqual(bool(errors), rejected, errors)
+
+        clean = next(t for t in traces["traces_t8_1_r4_samples.jsonl"] if t["problem_id"] == "r1-stab-clean-control")
+        for raw in (None, handoff[clean["problem_id"]]):
+            forged = copy.deepcopy(clean)
+            forged["tier2_branches"][0]["branch_stop_reason"] = "kInsufficientEvidence"
+            with self.subTest(problem_id=clean["problem_id"], insufficient_estimated=raw is not None):
+                self.assertTrue(read_back(forged, raw))
+
+        other_problem = dict(handoff[f5["problem_id"]], problem_id="not-f5")
+        self.assertTrue(read_back(f5, other_problem))
+        no_equal = copy.deepcopy(handoff[f5["problem_id"]])
+        no_equal["candidates"][0]["adopted_probes"].pop("equal")
+        self.assertTrue(read_back(f5, no_equal))
+        no_probes = copy.deepcopy(handoff[f5["problem_id"]])
+        no_probes["candidates"][0]["adopted_probes"] = {}
+        self.assertTrue(read_back(f5, no_probes))
+        for field in ("input_sha256", "manifest_sha256"):
+            missing = copy.deepcopy(handoff[f5["problem_id"]])
+            del missing[field]
+            with self.subTest(raw_missing=field):
+                self.assertTrue(read_back(f5, missing))
+        duplicate_candidate = copy.deepcopy(handoff[f5["problem_id"]])
+        duplicate_candidate["candidates"].append(copy.deepcopy(duplicate_candidate["candidates"][0]))
+        self.assertTrue(read_back(f5, duplicate_candidate))
+        duplicate_query = copy.deepcopy(handoff[f5["problem_id"]])
+        duplicate_query["raw_exchanges"].append(copy.deepcopy(duplicate_query["raw_exchanges"][0]))
+        self.assertTrue(read_back(f5, duplicate_query))
+        auxiliary_root = copy.deepcopy(handoff[f5["problem_id"]])
+        auxiliary_root["candidates"][0]["adopted_probes"]["equal"]["query_id"] = "g2_ko_ans_equal_m2_r4_1_v800_hae224d8e"
+        auxiliary_root["raw_exchanges"][3]["move_infos"] = [
+            {"is_artificial_reply": False, "move": "ca", "pv": ["ca"], "raw_first_reply": None, "visits": 200}]
+        self.assertTrue(read_back(f5, auxiliary_root))
+        no_block = copy.deepcopy(handoff["r1-stab-strict-art"])
+        del no_block["candidates"][0]["artificial_dependency_disposition"]
+        art_for_compare = next(t for t in traces["traces_t8_1_r4_samples.jsonl"] if t["problem_id"] == "r1-stab-strict-art")
+        self.assertTrue(read_back(art_for_compare, no_block))
+
+        art = art_for_compare
         forged = copy.deepcopy(art)
         forged["query_diagnostics"][2]["history_path"] = [["B", "db"]]
         self.assertTrue(read_back(forged, handoff[art["problem_id"]]))
@@ -503,6 +559,10 @@ class RoleAIndependentTraceReviewTest(unittest.TestCase):
         raw_bad = copy.deepcopy(handoff["f5-ko-ok-007"])
         raw_bad["candidates"][1]["evaluated"] = True
         self.assertTrue(read_back(f5, raw_bad))
+        for pid in ("i6-measured", "i6-null"):
+            sample = next(t for t in traces["traces_t8_1_r4_legacy_samples.jsonl"] if t["problem_id"] == pid)
+            self.assertEqual(read_back(sample, None), [])
+            self.assertEqual(read_back(sample, handoff[pid]), [])
 
         for pid in ("i4-hist-1", "i4-hist-2", "i4-hist-3"):
             raw = handoff[pid]

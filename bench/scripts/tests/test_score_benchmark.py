@@ -280,6 +280,40 @@ class EndToEndTest(unittest.TestCase):
             for path, content in before.items():
                 self.assertEqual(path.read_bytes(), content, str(path))
 
+    def test_batch_and_sample_time_intervals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = pathlib.Path(tmp)
+            paths = sb._synthetic(case_dir)
+            manifest_path = case_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
+            original = json.loads(paths["metrics"].read_text(encoding="utf-8"))
+            instant = "2026-01-01T00:00:00.000Z"
+
+            def score(metrics):
+                paths["metrics"].write_text(json.dumps(metrics), encoding="utf-8")
+                return sb.run_main_quiet([
+                    "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
+                    "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+                    "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
+                    "--catalog", str(paths["catalog"]), "--enforce-l2-gates"])[0]
+
+            metrics = json.loads(json.dumps(original))
+            metrics["finished_utc"] = metrics["started_utc"]
+            self.assertEqual(score(metrics), 2)
+            metrics = json.loads(json.dumps(original))
+            metrics["finished_utc"] = "2026-01-01T00:00:00.050Z"
+            self.assertEqual(score(metrics), 2)
+            metrics = json.loads(json.dumps(original))
+            metrics["started_utc"] = "2026-01-01T00:00:01.000Z"
+            self.assertEqual(score(metrics), 2)
+
+            metrics = json.loads(json.dumps(original))
+            metrics["started_utc"] = instant
+            metrics["finished_utc"] = instant
+            for sample in metrics["problems"]:
+                sample.update(wall_ms=0, submit_utc=instant, complete_utc=instant)
+            self.assertEqual(score(metrics), 0)
+
     def test_selftest_gates_via_cli(self):
         result = subprocess.run([sys.executable, str(SCRIPTS / "score_benchmark.py"), "--selftest-gates"],
                                 capture_output=True, text=True)

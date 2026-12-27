@@ -158,6 +158,8 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
             if isinstance(summary.get("best_moves"), list) and isinstance(trace.get("best_moves"), list):
                 if summary["best_moves"] != [candidate["move"] for candidate in trace["best_moves"]]:
                     errors.append(f"summary {at}: best_moves does not mirror the trace's best_moves")
+        if raw_evidence is not None and bc.raw_evidence_required(trace) and pid not in raw_evidence:
+            errors.append(f"trace {at}: no matching original handoff evidence record")
         try:
             view = bc.problem_view(problem)
             bc.replay_history(view)
@@ -244,13 +246,18 @@ def main(argv: list[str] | None = None) -> int:
             raise bc.DataError("--require-problem-readback needs --traces: without traces nothing is read back")
         traces = read_output(args.traces) if args.traces is not None else None
         manifest = load_manifest(args.manifest)
-        raw_evidence = {}
+        if args.handoff_evidence is not None and args.handoff_evidence == "":
+            raise bc.DataError("--handoff-evidence: the path is empty")
+        raw_evidence = None
         if args.handoff_evidence:
+            raw_evidence = {}
             for line_no, _raw, record in bc.iter_jsonl(args.handoff_evidence):
                 pid = record.get("problem_id")
                 if not isinstance(pid, str) or not pid or pid in raw_evidence:
                     raise bc.DataError(f"handoff evidence line {line_no}: missing or duplicate problem_id {pid!r}")
                 raw_evidence[pid] = record
+            if not raw_evidence:
+                raise bc.DataError("--handoff-evidence must contain at least one record")
         errors, counts = verify(problems, summaries, traces, manifest, args.require_problem_readback, raw_evidence)
     except (bc.DataError, OSError, ValueError) as exc:
         print(f"verify_eval_output: {exc}")

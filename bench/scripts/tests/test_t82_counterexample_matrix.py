@@ -12,7 +12,7 @@ class CounterexampleMatrixTest(unittest.TestCase):
     def test_all_single_condition_cases_match_expected_exit_codes(self):
         report = cm.run_matrix(None)
         summary = report["summary"]
-        self.assertGreaterEqual(summary["total"], 175)
+        self.assertGreaterEqual(summary["total"], 185)
         if summary["mismatched"]:
             lines = [f"{r['id']}: expected={r['expected_exit']} actual={r['actual_exit']} "
                      f"post={r['post_check_failures']} tail={r['stderr_excerpt'][:300]}"
@@ -31,6 +31,10 @@ class CounterexampleMatrixTest(unittest.TestCase):
             "P0-SCORE-REPORT-CATALOG-HARDLINK", "P0-ISO-REPORT-SEEN-HASH-HARDLINK-EXIT2",
             "F-METRICS-FINISHED-BEFORE-STARTED", "K15-CONTROLLED-CANCEL-FAIL-INDEPENDENT",
             "F1-EXPLICIT-ANCHOR-ZONE-EXPANSION-COLLIDES", "F1-EXPLICIT-ANCHOR-TWO-CHAINS-NOT-COLLISION",
+            "P0-NECESSARY-EQUAL-30-OK", "P0-NECESSARY-EQUAL-29-REJECT", "P0-NECESSARY-EQUAL-0-REJECT",
+            "P0-INSUFFICIENT-BRANCH-WITH-ESTIMATED-RESULT", "P0-INSUFFICIENT-BRANCH-INDEPENDENT-RULE-PROOF-OK",
+            "F-METRICS-EQUAL-START-POSITIVE-SAMPLES", "F-METRICS-SAMPLE-AFTER-FINISH", "F-METRICS-SAMPLE-BEFORE-START",
+            "F-METRICS-ZERO-DURATION-VALID", "P1-EXPLICIT-EMPTY-SEEN-FILE-REJECTED",
         ):
             self.assertIn(required, ids)
 

@@ -114,6 +114,7 @@ def load_forbidden_layout_hashes(files: list[str] | None, inline: list[str] | No
         forbidden.add(text)
     for path_str in files or []:
         raw = Path(path_str).read_text(encoding="utf-8")
+        file_forbidden: set[str] = set()
         stripped = raw.lstrip()
         if stripped.startswith("["):
             try:
@@ -122,7 +123,7 @@ def load_forbidden_layout_hashes(files: list[str] | None, inline: list[str] | No
                 raise bc.DataError(f"{path_str}: invalid JSON array ({exc.msg})") from exc
             if not isinstance(items, list) or any(not isinstance(x, str) or bc.SHA256_RE.fullmatch(x) is None for x in items):
                 raise bc.DataError(f"{path_str}: JSON array must contain only 64-hex sha256 strings")
-            forbidden.update(items)
+            file_forbidden.update(items)
         else:
             for line_no, line in enumerate(raw.splitlines(), 1):
                 token = line.split("#", 1)[0].strip()
@@ -130,7 +131,10 @@ def load_forbidden_layout_hashes(files: list[str] | None, inline: list[str] | No
                     continue
                 if bc.SHA256_RE.fullmatch(token) is None:
                     raise bc.DataError(f"{path_str}:{line_no}: expected 64-hex layout_key sha256, got {token!r}")
-                forbidden.add(token)
+                file_forbidden.add(token)
+        forbidden.update(file_forbidden)
+        if not file_forbidden:
+            raise bc.DataError(f"{path_str}: explicit seen-layout exclusion list is empty")
     return forbidden
 
 
@@ -375,6 +379,11 @@ def selftest() -> int:
         bad_seen.write_bytes(b"not-a-hash\n")
         bad_seen_code = _run_cli(["--intra", str(sb_a), "--seen-layout-hashes", str(bad_seen)])
         check(f"malformed seen layout hash file is input error: exit={bad_seen_code} expected=2", bad_seen_code == 2)
+        for name, content in (("empty.txt", ""), ("comments.txt", "# no hashes\n"), ("empty.json", "[]")):
+            empty_seen = tmp_path / name
+            empty_seen.write_bytes(content.encode("utf-8"))
+            empty_code = _run_cli(["--intra", str(tr_a), "--seen-layout-hashes", str(empty_seen)])
+            check(f"explicit empty seen list {name} is input error: exit={empty_code} expected=2", empty_code == 2)
 
         # Report path may not overwrite an input file.
         before = tr_a.read_bytes()

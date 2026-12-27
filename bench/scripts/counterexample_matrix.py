@@ -1484,6 +1484,81 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
               check=lambda p, r, t: [] if r and r["gates"]["ok"] and r["l3"]["controlled_cancel"]["ok"] is False
               and len(r["l3"]["controlled_cancel"]["failures"]) == 2 else ["independent controlled-cancel verdict missing"])
 
+    def necessary_equal(p: dict[str, Path], value):
+        def mutate(t):
+            t["ko_diagnostic"]["involved"] = True
+            t["best_moves"][0]["proof_or_probe_source"] = "single_ko_equal_probe_unfavorable"
+            t["best_moves"][0]["visits_equal"] = value
+        lines = p["traces"].read_bytes().splitlines(keepends=True)
+        trace = json.loads(lines[200])
+        mutate(trace)
+        lines[200] = bc.dump_json_line(trace)
+        p["traces"].write_bytes(b"".join(lines))
+    tmpl_case("P0-NECESSARY-EQUAL-30-OK", "P0-1/K10", "必要 equal=30 达到最低访问数，允许通过", 0, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), lambda p: necessary_equal(p, 30))
+    tmpl_case("P0-NECESSARY-EQUAL-29-REJECT", "P0-1/K10", "必要 equal=29 低于最低访问数 30，退出 2", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), lambda p: necessary_equal(p, 29))
+    tmpl_case("P0-NECESSARY-EQUAL-0-REJECT", "P0-1/K10", "必要 equal=0 不得贡献门禁分数，退出 2", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), lambda p: necessary_equal(p, 0))
+
+    def insufficient_with_estimated_best(p: dict[str, Path]):
+        add_branch(p, {"root_candidate": "pp", "reached_plies": 0,
+                       "branch_stop_reason": "kInsufficientEvidence", "line": [["B", "pp"]]})
+    tmpl_case("P0-INSUFFICIENT-BRANCH-WITH-ESTIMATED-RESULT", "P0-3/K6", "证据不足分支不得支撑已定性估计主推荐", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), insufficient_with_estimated_best)
+
+    def insufficient_with_rule_proof(p: dict[str, Path]):
+        add_branch(p, {"root_candidate": "pp", "reached_plies": 0,
+                       "branch_stop_reason": "kInsufficientEvidence", "line": [["B", "pp"]]})
+        mutate_first_trace(p, lambda t: t.update(evidence_level="kRuleProven"))
+        lines = p["traces"].read_bytes().splitlines(keepends=True)
+        trace = json.loads(lines[0])
+        trace["best_moves"][0]["evidence_level"] = "kRuleProven"
+        trace["best_moves"][0]["proof_or_probe_source"] = "benson_original_board"
+        lines[0] = bc.dump_json_line(trace)
+        p["traces"].write_bytes(b"".join(lines))
+        summaries = p["summary"].read_bytes().splitlines(keepends=True)
+        summary = json.loads(summaries[0])
+        summary["evidence_level"] = "kRuleProven"
+        summaries[0] = bc.dump_json_line(summary)
+        p["summary"].write_bytes(b"".join(summaries))
+    tmpl_case("P0-INSUFFICIENT-BRANCH-INDEPENDENT-RULE-PROOF-OK", "P0-3/K5", "证据不足不妨碍另有独立规则证明的正向对照", 0, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), insufficient_with_rule_proof)
+
+    def batch_equal_start_with_positive_samples(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        metrics["finished_utc"] = metrics["started_utc"]
+        write_json(p["metrics"], metrics)
+    tmpl_case("F-METRICS-EQUAL-START-POSITIVE-SAMPLES", "K4/L3", "批次起止相同但含后续正耗时样本，退出 2", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), batch_equal_start_with_positive_samples)
+
+    def batch_sample_after_finish(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        metrics["finished_utc"] = "2026-01-01T00:00:00.050Z"
+        write_json(p["metrics"], metrics)
+    tmpl_case("F-METRICS-SAMPLE-AFTER-FINISH", "K4/L3", "逐题 complete_utc 晚于批次 finished_utc，退出 2", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), batch_sample_after_finish)
+
+    def batch_sample_before_start(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        metrics["started_utc"] = "2026-01-01T00:00:01.000Z"
+        write_json(p["metrics"], metrics)
+    tmpl_case("F-METRICS-SAMPLE-BEFORE-START", "K4/L3", "逐题 submit_utc 早于批次 started_utc，退出 2", 2, t_ok,
+              ("--enforce-l2-gates", "--enforce-l3-gates"), batch_sample_before_start)
+
+    def batch_zero_duration_valid(p: dict[str, Path]):
+        metrics = read_json(p["metrics"])
+        instant = "2026-01-01T00:00:00.000Z"
+        metrics["started_utc"] = instant
+        metrics["finished_utc"] = instant
+        for sample in metrics["problems"]:
+            sample["wall_ms"] = 0
+            sample["submit_utc"] = instant
+            sample["complete_utc"] = instant
+        write_json(p["metrics"], metrics)
+    tmpl_case("F-METRICS-ZERO-DURATION-VALID", "K4/L3", "全部样本与批次均为零耗时的合法正向对照", 0, t_ok,
+              ("--enforce-l2-gates",), batch_zero_duration_valid)
+
     return specs
 
 
@@ -2030,6 +2105,23 @@ def build_dataset_iso_specs(assets: dict[str, Any]) -> tuple[list[dict[str, Any]
         return code, text, [] if doc.get("layout_only_near_duplicates") else ["same-layout review clue missing"]
     add("F1-EXPLICIT-ANCHOR-TWO-CHAINS-NOT-COLLISION", "F1/D10", "同构去重脚本",
         "相同双串区域改换锚点到另一棋串不得误判同构；保留同布局审查线索", 0, iso_anchor_changes_between_two_chains)
+
+    def iso_explicit_empty_seen_file(d: Path):
+        source = d / "input.jsonl"
+        write_jsonl(source, [rec_shape("x", black0, white0)])
+        for name, content in (("empty.txt", ""), ("comments.txt", "# comment only\n"), ("empty.json", "[]")):
+            seen = d / name
+            seen.write_bytes(content.encode("utf-8"))
+            code, text = run_py_script("check_isomorphism_disjoint.py", [
+                "--intra", str(source), "--seen-layout-hashes", str(seen)])
+            if code != 2:
+                return code, text, [f"explicit empty seen file accepted: {name}"]
+        code, text = run_py_script("check_isomorphism_disjoint.py", ["--intra", str(source)])
+        if code != 0:
+            return code, text, ["omitted seen file must remain valid"]
+        return 2, text + "\nall explicit empty lists rejected; omitted list accepted", []
+    add("P1-EXPLICIT-EMPTY-SEEN-FILE-REJECTED", "P1/SEEN", "同构去重脚本",
+        "显式空文件、纯注释文件或 JSON 空数组的已见清单退出 2；省略清单仍有效", 2, iso_explicit_empty_seen_file)
 
     return specs, {}
 
