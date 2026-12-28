@@ -1556,11 +1556,17 @@ def _check_original_line(view: ProblemView, line: list[list[str]], label: str, e
         last_two = (last_two + [move])[-2:]
 
 
-def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+def _candidate_requires_equal(candidate: dict[str, Any]) -> bool:
+    return candidate["evidence_level"] == "kEngineEstimated" and candidate["status"] in (
+        "kDefenderFavorableKo", "kDefenderUnfavorableKo")
+
+
+def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None, errors: list[str],
+                                    raw_evidence: dict[str, Any] | None = None) -> None:
     minimum = t["effective_budget"]["min_candidate_visits"]
     for candidate in t["best_moves"]:
-        if t["ko_diagnostic"]["involved"] and "equal" in candidate["proof_or_probe_source"] and candidate["visits_equal"] is None:
-            errors.append(f"candidate {candidate['move']}: visits_equal is null despite an equal-probe ko result")
+        if _candidate_requires_equal(candidate) and candidate["visits_equal"] is None:
+            errors.append(f"candidate {candidate['move']}: visits_equal is null for an estimated ko result")
         if candidate["evidence_level"] != "kEngineEstimated":
             continue
         for field in ("visits_strict", "visits_lenient"):
@@ -1570,7 +1576,7 @@ def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None,
         if candidate["visits_equal"] is not None and candidate["visits_equal"] < minimum:
             errors.append(f"candidate {candidate['move']}: visits_equal={candidate['visits_equal']} is below "
                           f"min_candidate_visits={minimum} for an estimated result")
-    if view is None:
+    if view is None or raw_evidence is not None:
         return
     prefix = [list(item) for item in view.pre_moves]
     queries = t["query_diagnostics"]
@@ -1591,6 +1597,37 @@ def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None,
             if evidence and expected not in {query["visits"] for query in evidence}:
                 errors.append(f"candidate {candidate['move']}: {field}={expected} has no matching {probe} query visits "
                               f"({sorted(query['visits'] for query in evidence)})")
+
+
+def _production_query_ordinal(qid: Any) -> int | None:
+    if not isinstance(qid, str) or not qid.startswith("g2_"):
+        return None
+    if any(f"_{tag}_" in qid for tag in ("stab", "fb", "refill", "ko_ans", "ko_ign", "sente", "sente_ref")):
+        match = re.search(r"_m(\d+)_", qid)
+    elif "_t2_" in qid:
+        match = re.search(r"_c(\d+)_", qid)
+    else:
+        return None
+    return int(match.group(1)) if match else None
+
+
+def _check_production_query_path(qid: Any, continuation_moves: list[str], errors: list[str]) -> None:
+    expected = _production_query_ordinal(qid)
+    if expected is None:
+        return
+    if not continuation_moves:
+        errors.append(f"query {qid}: production request ID requires a candidate continuation")
+        return
+    move = continuation_moves[0]
+    try:
+        actual = BOARD_SIZE * BOARD_SIZE if move == "pass" else (
+            lambda point: point[0] * BOARD_SIZE + point[1])(sgf_to_coord(move))
+    except DataError:
+        errors.append(f"query {qid}: continuation starts with an invalid move {move!r}")
+        return
+    if actual != expected:
+        errors.append(f"query {qid}: encoded candidate ordinal {expected} differs from continuation move "
+                      f"{move} (ordinal {actual})")
 
 
 def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
@@ -1617,6 +1654,8 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
                 errors.append(f"query {qid}: history_path colors must alternate starting with {initial_color}")
                 break
             color = opposite(color)
+        _check_production_query_path(
+            qid, [item[1] for item in hp[len(view.pre_moves):] if isinstance(item, list) and len(item) == 2], errors)
     if view is not None and t.get("target_chains") is not None:
         occupied = view.position.black | view.position.white
         bad = [p for p in t["target_chains"] if isinstance(p, str) and is_coord(p) and sgf_to_coord(p) not in occupied]
@@ -1708,17 +1747,30 @@ def _check_adopted_reply(adopted: dict[str, Any], raw_query: dict[str, Any], mov
                          continuation_depth: int, inherited: bool, location: str | None,
                          errors: list[str]) -> None:
     if adopted.get("raw_first_reply") is None and adopted.get("effective_first_reply") is None \
-            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial"):
+            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial") \
+            and adopted.get("effective_pv") is None:
         return
-    if inherited or location != "root_visits":
-        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
-    else:
-        reply = adopted.get("raw_first_reply")
+    if location == "root_visits":
+        reply = adopted.get("effective_first_reply") if inherited else adopted.get("raw_first_reply")
         info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == reply), None)
+    else:
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
     if info is None:
-        errors.append(f"raw candidate {move}: cannot verify first reply without the candidate move_info")
+        no_reply = adopted.get("raw_first_reply") is None and adopted.get("effective_first_reply") is None \
+            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial")
+        if location == "root_visits" and no_reply:
+            effective_pv = adopted.get("effective_pv")
+            if effective_pv is not None and effective_pv != [move]:
+                errors.append(f"raw candidate {move}: response has no reply but effective_pv extends beyond the candidate")
+            return
+        errors.append(f"raw candidate {move}: cannot verify first reply without the response move_info")
         return
     expected = _expected_first_reply(info, continuation_depth)
+    first_source = adopted.get("first_reply_source", "raw_response")
+    if first_source in ("raw_response", "inherited_from_prior_probe") \
+            and info.get("raw_first_reply") != expected:
+        errors.append(f"raw candidate {move}: wire raw_first_reply {info.get('raw_first_reply')!r} differs from "
+                      f"the response continuation {expected!r}")
     if not inherited and adopted.get("raw_first_reply") != expected:
         errors.append(f"raw candidate {move}: raw_first_reply {adopted.get('raw_first_reply')!r} differs from "
                       f"the response continuation {expected!r}")
@@ -1727,23 +1779,129 @@ def _check_adopted_reply(adopted: dict[str, Any], raw_query: dict[str, Any], mov
     if "effective_top_reply_is_artificial" in adopted \
             and adopted["effective_top_reply_is_artificial"] != info.get("is_artificial_reply"):
         errors.append(f"raw candidate {move}: effective_top_reply_is_artificial differs from the response")
-    if adopted.get("first_reply_source", "raw_response") == "raw_response" \
-            and adopted.get("top_reply_is_artificial") != info.get("is_artificial_reply"):
+    if first_source == "raw_response" and adopted.get("top_reply_is_artificial") != info.get("is_artificial_reply"):
         errors.append(f"raw candidate {move}: top_reply_is_artificial differs from the response")
     effective_pv = adopted.get("effective_pv")
     if effective_pv is not None:
         if not isinstance(effective_pv, list) or any(not isinstance(m, str) for m in effective_pv):
             errors.append(f"raw candidate {move}: effective_pv must be a string array")
-        elif effective_pv and adopted.get("effective_first_reply") not in effective_pv:
+            return
+        wire_pv = info.get("pv") or []
+        if location == "root_visits":
+            suffix = [] if expected is None else [expected]
+            suffix += list(wire_pv[1:] if wire_pv and wire_pv[0] == expected else wire_pv)
+            expected_pv = [move] + suffix
+        else:
+            expected_pv = list(wire_pv)
+        if effective_pv != expected_pv:
+            errors.append(f"raw candidate {move}: effective_pv differs from the source response PV")
+        if adopted.get("effective_first_reply") is not None \
+                and adopted.get("effective_first_reply") not in effective_pv:
             errors.append(f"raw candidate {move}: effective_first_reply is absent from effective_pv")
-        elif not effective_pv and adopted.get("effective_first_reply") is not None:
+        if not effective_pv and adopted.get("effective_first_reply") is not None:
             errors.append(f"raw candidate {move}: effective_first_reply must be null for an empty effective_pv")
 
 
+_ADOPTION_SOURCE_CONTRACT = {
+    "root_move_info": ("move_info", "root_probe", "tier1_probes"),
+    "focus_refill_single_step": ("root_visits", "focus_refill", "tier1_probes"),
+    "stability_deepening": ("root_visits", "tier2", "stability_deepening"),
+    "fallback_single_step": ("root_visits", "fallback", "fallback_sweep"),
+}
+
+
+def _check_query_id_contract(raw_query: dict[str, Any], errors: list[str]) -> None:
+    qid = raw_query["query_id"]
+    depth = raw_query["continuation_depth"]
+    budget = raw_query["budget_stage"]
+    exec_stage = raw_query["exec_stage"]
+    expected: tuple[int | None, str | None, str | None] = (None, None, None)
+    if qid.startswith("g2_root_"):
+        expected = (0, "root_probe", "tier1_probes")
+    elif "_stab_" in qid:
+        expected = (1, "tier2", "stability_deepening")
+    elif "_fb_" in qid:
+        expected = (1, "fallback", "fallback_sweep")
+    elif "_refill_" in qid:
+        expected = (1, "focus_refill", "tier1_probes")
+    elif "_t2_" in qid:
+        expected = (None, "tier2", "tier2_verification")
+        if depth < 2:
+            errors.append(f"raw query {qid}: tier2 request ID requires continuation_depth >= 2")
+    elif "_ko_ans_" in qid or "_ko_ign_" in qid:
+        expected = (None, "tier2", "classification_and_ko_sente")
+        if depth < 2:
+            errors.append(f"raw query {qid}: ko auxiliary request ID requires continuation_depth >= 2")
+    exact_depth, expected_budget, expected_exec = expected
+    if exact_depth is not None and depth != exact_depth:
+        errors.append(f"raw query {qid}: continuation_depth {depth} does not match its encoded request kind")
+    if expected_budget is not None and (budget, exec_stage) != (expected_budget, expected_exec):
+        errors.append(f"raw query {qid}: budget_stage/exec_stage do not match its encoded request kind")
+    path = raw_query["moves"][raw_query["root_pre_moves_len"]:]
+    _check_production_query_path(qid, [move.partition(":")[2] for move in path], errors)
+
+
+def _check_adoption_source(adopted: dict[str, Any], query: dict[str, Any], raw_query: dict[str, Any],
+                           move: str, continuation: list[list[str]], errors: list[str]) -> None:
+    source = adopted.get("visits_source")
+    contract = _ADOPTION_SOURCE_CONTRACT.get(source)
+    if contract is None:
+        errors.append(f"raw candidate {move}: unknown or missing visits_source {source!r}")
+        return
+    kind, budget_stage, exec_stage = contract
+    location = adopted.get("response_location")
+    if (raw_query.get("budget_stage"), raw_query.get("exec_stage")) != (budget_stage, exec_stage):
+        errors.append(f"raw candidate {move}: visits_source {source} conflicts with the adopted query stages")
+    if kind == "move_info":
+        if location != f"move_infos[move={move}]":
+            errors.append(f"raw candidate {move}: root_move_info requires the candidate move_info location")
+        if continuation or raw_query.get("continuation_depth") != 0:
+            errors.append(f"raw candidate {move}: root move_info cannot come from an auxiliary/deep query")
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
+        if info is None or info.get("visits") != adopted.get("visits"):
+            errors.append(f"raw candidate {move}: root move_info visits do not match the adopted visits")
+    else:
+        if location != "root_visits":
+            errors.append(f"raw candidate {move}: visits_source {source} requires root_visits")
+        if raw_query.get("root_visits") != adopted.get("visits"):
+            errors.append(f"raw candidate {move}: root_visits does not match the adopted visits")
+        if not continuation or continuation[0][1] != move:
+            errors.append(f"raw candidate {move}: adopted root_visits query belongs to a different candidate/path")
+
+
+def _check_inherited_source_location(adopted: dict[str, Any], source_query: dict[str, Any],
+                                     current_query: dict[str, Any], move: str, history_prefix: list[list[str]],
+                                     errors: list[str]) -> None:
+    location = adopted.get("inherited_from_response_location")
+    continuation = source_query["moves"][len(history_prefix):]
+    if location == f"move_infos[move={move}]":
+        if continuation or source_query.get("continuation_depth") != 0 \
+                or (source_query.get("budget_stage"), source_query.get("exec_stage")) != ("root_probe", "tier1_probes"):
+            errors.append(f"raw candidate {move}: inherited root move_info has an invalid source query/path")
+        info = next((m for m in source_query.get("move_infos", []) if m.get("move") == move), None)
+        if info is None:
+            errors.append(f"raw candidate {move}: inherited source lacks the candidate move_info")
+    elif location == "root_visits":
+        if source_query.get("root_visits") is None:
+            errors.append(f"raw candidate {move}: inherited source has no root_visits")
+        path = source_query["moves"][len(history_prefix):]
+        if (source_query.get("budget_stage"), source_query.get("exec_stage")) not in {
+                ("focus_refill", "tier1_probes"), ("tier2", "stability_deepening"),
+                ("fallback", "fallback_sweep")}:
+            errors.append(f"raw candidate {move}: inherited root_visits source has invalid stages")
+        if not path or path[0].partition(":")[2] != move:
+            errors.append(f"raw candidate {move}: inherited root_visits source belongs to a different candidate/path")
+    else:
+        errors.append(f"raw candidate {move}: invalid inherited response location {location!r}")
+
+
 def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+    if not isinstance(raw, dict):
+        errors.append("raw evidence must be an object")
+        return
     pid = t["problem_id"]
     history_prefix = [list(item) for item in view.pre_moves] if view is not None else []
-    if raw.get("problem_id") != pid or not raw.get("run_id"):
+    if raw.get("problem_id") != pid or not isinstance(raw.get("run_id"), str) or not raw.get("run_id"):
         errors.append(f"raw evidence problem_id/run_id does not match {pid}")
         return
     for field in ("input_sha256", "manifest_sha256", "best_status", "evidence_level", "stop_reason"):
@@ -1751,26 +1909,119 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             errors.append(f"raw evidence is missing required identity field {field}")
         elif raw[field] != t[field]:
             errors.append(f"raw evidence {field} differs from the trajectory")
-    query_by_id = {q["query_id"]: q for q in t["query_diagnostics"]}
-    raw_exchanges = raw.get("raw_exchanges", [])
-    raw_query_ids = [q.get("query_id") for q in raw_exchanges]
+    trace_queries = t["query_diagnostics"]
+    trace_query_ids = [q["query_id"] for q in trace_queries]
+    if len(trace_query_ids) != len(set(trace_query_ids)):
+        errors.append("trajectory contains duplicate query_id records")
+    query_by_id = {q["query_id"]: q for q in trace_queries}
+    raw_exchanges = raw.get("raw_exchanges")
+    if not isinstance(raw_exchanges, list):
+        errors.append("raw evidence raw_exchanges must be an array")
+        return
+    valid_exchanges = []
+    for index, query in enumerate(raw_exchanges):
+        if not isinstance(query, dict):
+            errors.append(f"raw evidence raw_exchanges[{index}] must be an object")
+            continue
+        qid = query.get("query_id")
+        structure_ok = True
+        if not isinstance(qid, str) or not qid:
+            errors.append(f"raw evidence raw_exchanges[{index}].query_id must be a non-empty string")
+            continue
+        expected_types = {
+            "probe_id": ("strict", "lenient", "equal"),
+            "budget_stage": ("root_probe", "focus_refill", "tier2", "fallback"),
+            "exec_stage": ("tier1_probes", "stability_deepening", "tier2_verification",
+                           "classification_and_ko_sente", "fallback_sweep"),
+        }
+        for field, choices in expected_types.items():
+            if query.get(field) not in choices:
+                errors.append(f"raw query {qid}: invalid or missing {field} {query.get(field)!r}")
+                structure_ok = False
+        for field in ("continuation_depth", "root_pre_moves_len", "root_visits"):
+            value = query.get(field)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                errors.append(f"raw query {qid}: {field} must be a non-negative integer")
+                structure_ok = False
+        if not isinstance(query.get("moves"), list) or any(not isinstance(m, str) for m in query.get("moves", [])):
+            errors.append(f"raw query {qid}: moves must be a string array")
+            structure_ok = False
+        infos = query.get("move_infos")
+        if not isinstance(infos, list):
+            errors.append(f"raw query {qid}: move_infos must be an array")
+            structure_ok = False
+            infos = []
+        for info_index, info in enumerate(infos):
+            if not isinstance(info, dict):
+                errors.append(f"raw query {qid}: move_infos[{info_index}] must be an object")
+                structure_ok = False
+                continue
+            if not isinstance(info.get("move"), str) or not info.get("move"):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].move must be a non-empty string")
+                structure_ok = False
+            if not isinstance(info.get("visits"), int) or isinstance(info.get("visits"), bool) or info.get("visits") < 0:
+                errors.append(f"raw query {qid}: move_infos[{info_index}].visits must be a non-negative integer")
+                structure_ok = False
+            if not isinstance(info.get("pv"), list) or any(not isinstance(m, str) for m in info.get("pv", [])):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].pv must be a string array")
+                structure_ok = False
+            if "raw_first_reply" in info and info["raw_first_reply"] is not None \
+                    and not isinstance(info["raw_first_reply"], str):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].raw_first_reply must be a string or null")
+                structure_ok = False
+        if structure_ok:
+            valid_exchanges.append(query)
+    raw_query_ids = [q["query_id"] for q in valid_exchanges]
     if len(raw_query_ids) != len(set(raw_query_ids)):
         errors.append("raw evidence contains duplicate query_id records")
-    raw_query_by_id = {q["query_id"]: q for q in raw_exchanges}
-    raw_query_order = {q["query_id"]: index for index, q in enumerate(raw_exchanges)}
-    raw_candidates = raw.get("candidates", [])
+    if set(raw_query_ids) != set(trace_query_ids):
+        missing = sorted(set(trace_query_ids) - set(raw_query_ids))
+        unexpected = sorted(set(raw_query_ids) - set(trace_query_ids))
+        errors.append(f"raw evidence query set differs from the trajectory (missing={missing}, unexpected={unexpected})")
+    raw_query_by_id = {q["query_id"]: q for q in valid_exchanges}
+    raw_query_order = {q["query_id"]: index for index, q in enumerate(raw_exchanges)
+                       if isinstance(q, dict) and isinstance(q.get("query_id"), str)}
+    for raw_query in valid_exchanges:
+        qid = raw_query["query_id"]
+        query = query_by_id.get(qid)
+        if query is None:
+            continue
+        if raw_query["probe_id"] != query["probe_id"] or raw_query["budget_stage"] != query["stage"]:
+            errors.append(f"raw query {qid}: probe_id/budget_stage differs from the trajectory")
+        expected_moves = [f"{color}:{path_move}" for color, path_move in query["history_path"]]
+        if raw_query["moves"] != expected_moves:
+            errors.append(f"raw query {qid}: moves differ from the trajectory history_path")
+        continuation = query["history_path"][len(history_prefix):]
+        if raw_query["root_pre_moves_len"] != len(history_prefix) \
+                or raw_query["continuation_depth"] != len(continuation) \
+                or len(raw_query["moves"]) != len(history_prefix) + len(continuation):
+            errors.append(f"raw query {qid}: root/continuation path lengths are inconsistent")
+        if raw_query["root_visits"] != query["visits"]:
+            errors.append(f"raw query {qid}: root_visits differs from the trajectory query visits")
+        _check_query_id_contract(raw_query, errors)
+    raw_candidates = raw.get("candidates")
     if not isinstance(raw_candidates, list):
         errors.append("raw evidence candidates must be an array")
         return
+    valid_candidates = []
+    for index, candidate in enumerate(raw_candidates):
+        if not isinstance(candidate, dict):
+            errors.append(f"raw evidence candidates[{index}] must be an object")
+            continue
+        if candidate.get("section") not in ("best_moves", "unresolved_moves", "unchecked_candidates") \
+                or not isinstance(candidate.get("move"), str) or not candidate.get("move"):
+            errors.append(f"raw evidence candidates[{index}] has an invalid section or move")
+            continue
+        valid_candidates.append(candidate)
     for section in ("best_moves", "unresolved_moves", "unchecked_candidates"):
         expected = {c["move"] for c in t[section]}
-        actual = {c["move"] for c in raw_candidates if c.get("section") == section}
+        actual = {c["move"] for c in valid_candidates if c.get("section") == section}
         if actual != expected:
             errors.append(f"raw evidence {section} differs from the trajectory")
     trace_candidates = {(section, c["move"]): c for section in ("best_moves", "unresolved_moves")
                         for c in t[section]}
     seen_candidate_keys: set[tuple[Any, Any]] = set()
-    for candidate in raw_candidates:
+    for candidate in valid_candidates:
         section = candidate.get("section")
         move = candidate.get("move")
         candidate_key = (section, move)
@@ -1780,7 +2031,9 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
         probes = candidate.get("adopted_probes", {})
         disposition = candidate.get("artificial_dependency_disposition")
         if section == "unchecked_candidates":
-            if candidate.get("evaluated") is not False or probes != {} or disposition != "none":
+            fabricated_values = any(candidate.get(field) is not None for field in (
+                "status", "evidence_level", "visits_strict", "visits_lenient", "visits_equal"))
+            if candidate.get("evaluated") is not False or probes != {} or disposition != "none" or fabricated_values:
                 errors.append(f"raw unchecked candidate {move} has fabricated evaluation evidence")
             continue
         trace_candidate = trace_candidates.get((section, move))
@@ -1796,8 +2049,7 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             for required_probe in ("strict", "lenient"):
                 if trace_candidate[f"visits_{required_probe}"] > 0 and required_probe not in probes:
                     errors.append(f"raw candidate {move}: adopted {required_probe} probe is missing")
-            if (trace_candidate["visits_equal"] is not None
-                    or (t["ko_diagnostic"]["involved"] and "equal" in trace_candidate["proof_or_probe_source"])) \
+            if (trace_candidate["visits_equal"] is not None or _candidate_requires_equal(trace_candidate)) \
                     and "equal" not in probes:
                 errors.append(f"raw candidate {move}: adopted equal probe is missing")
         for field in ("status", "evidence_level", "visits_strict", "visits_lenient", "visits_equal"):
@@ -1828,18 +2080,7 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
                 errors.append(f"raw candidate {move}: adopted query history_path differs from the raw exchange")
             if "continuation_depth" in raw_query and raw_query["continuation_depth"] != len(continuation):
                 errors.append(f"raw candidate {move}: raw continuation_depth differs from history_path")
-            location = adopted.get("response_location")
-            if location == f"move_infos[move={move}]":
-                if continuation or raw_query.get("continuation_depth") != 0:
-                    errors.append(f"raw candidate {move}: root move_info cannot come from an auxiliary/deep query")
-                info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
-                if info is None or info.get("visits") != adopted.get("visits"):
-                    errors.append(f"raw candidate {move}: root move_info visits do not match {probe}")
-            elif location == "root_visits":
-                if raw_query.get("root_visits") != adopted.get("visits"):
-                    errors.append(f"raw candidate {move}: root_visits does not match {probe}")
-            else:
-                errors.append(f"raw candidate {move}: unknown response_location {location!r}")
+            _check_adoption_source(adopted, query, raw_query, move, continuation, errors)
             first_source = adopted.get("first_reply_source", "raw_response")
             if adopted.get("pv_inherited"):
                 if first_source != "inherited_from_prior_probe" or adopted.get("raw_first_reply") is not None:
@@ -1849,23 +2090,27 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
                 if source_query is None:
                     errors.append(f"raw candidate {move}: inherited source query {source_id} is missing")
                     continue
-                if raw_query_order[source_id] >= raw_query_order[query["query_id"]]:
-                    errors.append(f"raw candidate {move}: inherited source query is not a prior response")
-                if source_query.get("probe_id") != probe:
-                    errors.append(f"raw candidate {move}: inherited source query probe mismatch")
-                inherited_location = adopted.get("inherited_from_response_location")
-                if inherited_location not in ("root_visits", f"move_infos[move={move}]"):
-                    errors.append(f"raw candidate {move}: invalid inherited response location {inherited_location!r}")
+                source_trace = query_by_id.get(source_id)
+                if source_trace is None:
+                    errors.append(f"raw candidate {move}: inherited source query {source_id} is absent from the trajectory")
                     continue
-                if inherited_location == "root_visits" and source_query.get("root_visits") is None:
-                    errors.append(f"raw candidate {move}: inherited source has no root_visits")
+                if source_id == query["query_id"] or raw_query_order[source_id] >= raw_query_order[query["query_id"]]:
+                    errors.append(f"raw candidate {move}: inherited source query is not a prior response")
+                if source_query.get("probe_id") != probe or source_trace["probe_id"] != probe:
+                    errors.append(f"raw candidate {move}: inherited source query probe mismatch")
+                if raw_query["moves"][:len(source_query["moves"])] != source_query["moves"]:
+                    errors.append(f"raw candidate {move}: inherited source history is not a prefix of the adopted history")
+                inherited_location = adopted.get("inherited_from_response_location")
+                _check_inherited_source_location(adopted, source_query, query, move, history_prefix, errors)
                 adopted_raw_queries.append(source_query)
                 _check_adopted_reply(adopted, source_query, move,
                                      source_query.get("continuation_depth", 0), True, inherited_location, errors)
             else:
                 if first_source == "none":
-                    if adopted.get("raw_first_reply") is not None:
-                        errors.append(f"raw candidate {move}: first_reply_source=none requires raw_first_reply=null")
+                    if adopted.get("raw_first_reply") is not None or adopted.get("effective_first_reply") is not None:
+                        errors.append(f"raw candidate {move}: first_reply_source=none requires null raw/effective replies")
+                    _check_adopted_reply(adopted, raw_query, move, len(continuation), False,
+                                         adopted.get("response_location"), errors)
                 elif first_source == "raw_response":
                     _check_adopted_reply(adopted, raw_query, move, len(continuation), False,
                                          adopted.get("response_location"), errors)
@@ -1932,7 +2177,7 @@ def verify_trajectory_record(
     if problem is not None:
         view = problem_view(problem)
     _check_query_wire_and_tier2(t, view, errors)
-    _check_candidate_query_evidence(t, view, errors)
+    _check_candidate_query_evidence(t, view, errors, raw_evidence)
     if t["framing_error"] == "kHistoryFrameConflict" and t["history_assumption"] != "kVerifiedHistory":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:
@@ -2018,5 +2263,8 @@ def verify_trajectory_record(
         if expected_manifest is None or t["manifest_sha256"] != expected_manifest:
             errors.append("manifest_sha256 differs from the loaded manifest")
     if raw_evidence is not None:
-        _check_raw_evidence(t, raw_evidence, view, errors)
+        try:
+            _check_raw_evidence(t, raw_evidence, view, errors)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            errors.append(f"raw evidence structure could not be checked ({exc!r})")
     return errors

@@ -12,7 +12,7 @@ class CounterexampleMatrixTest(unittest.TestCase):
     def test_all_single_condition_cases_match_expected_exit_codes(self):
         report = cm.run_matrix(None)
         summary = report["summary"]
-        self.assertGreaterEqual(summary["total"], 185)
+        self.assertEqual(summary["total"], 205)
         if summary["mismatched"]:
             lines = [f"{r['id']}: expected={r['expected_exit']} actual={r['actual_exit']} "
                      f"post={r['post_check_failures']} tail={r['stderr_excerpt'][:300]}"
@@ -35,6 +35,16 @@ class CounterexampleMatrixTest(unittest.TestCase):
             "P0-INSUFFICIENT-BRANCH-WITH-ESTIMATED-RESULT", "P0-INSUFFICIENT-BRANCH-INDEPENDENT-RULE-PROOF-OK",
             "F-METRICS-EQUAL-START-POSITIVE-SAMPLES", "F-METRICS-SAMPLE-AFTER-FINISH", "F-METRICS-SAMPLE-BEFORE-START",
             "F-METRICS-ZERO-DURATION-VALID", "P1-EXPLICIT-EMPTY-SEEN-FILE-REJECTED",
+            "P0-EQUAL-GATE93-RESTORE-200", "P0-EQUAL-GATE93-NULL-ORIGINAL",
+            "P0-EQUAL-GATE93-SOURCE-NULL", "P0-EQUAL-GATE93-SOURCE-ZERO",
+            "P0-EQUAL-GATE93-SOURCE-29", "P0-EQUAL-GATE93-SOURCE-30-OK",
+            "P0-EQUAL-GATE93-RENAMED-200-OK", "P0-HANDOFF-VALID-OK",
+            "P0-HANDOFF-MISSING-ORDINARY", "P0-HANDOFF-UNRELATED-EXTRA",
+            "P0-HANDOFF-RAW-NULL-NO-TRACEBACK", "P0-HANDOFF-WRONG-VISITS-SOURCE",
+            "P0-HANDOFF-MISSING-EXCHANGE", "P0-HANDOFF-UNCHECKED-FABRICATED",
+            "P0-HANDOFF-AUXILIARY-SUBSTITUTION-400", "P0-HANDOFF-ROOT-CANDIDATE-400-OK",
+            "P0-HANDOFF-EXTERNAL-PASS-ROOT-200-SUCCESSOR-400-OK", "P0-PRODUCTION-ID-PATH-MISMATCH",
+            "P0-PRODUCTION-ID-PATH-OK", "P0-EXTERNAL-ID-COMPATIBILITY-OK",
         ):
             self.assertIn(required, ids)
 

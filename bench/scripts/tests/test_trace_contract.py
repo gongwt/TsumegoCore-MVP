@@ -755,6 +755,7 @@ class ProvingMoveRelationTest(unittest.TestCase):
         # accepted record is a ranker output once the higher statuses are strictly excluded.
         seki_proven = ranked("bb", "kSeki", "kRuleProven", satisfying=False)
         ko_estimate = ranked("bc", "kDefenderFavorableKo", "kEngineEstimated", satisfying=False)
+        ko_estimate["visits_equal"] = 800
         seki_first = dict(kill, problem_id="kill-seki-first-001", preference_order="kSekiOverKo")
         self.assert_accepted(achieved_record(seki_first, [ko_estimate, seki_proven], proving="bb", polarity="kKill",
                                              tiebreak_optimization_completed=True), seki_first)

@@ -685,6 +685,27 @@ def prepare_full_template(root: Path, name: str, **kwargs: Any) -> Path:
     return dst
 
 
+def prepare_ko93_template(root: Path) -> Path:
+    dst = prepare_full_template(root, "blind_ko93")
+    marker = dst / ".ko93-ready"
+    if marker.exists():
+        return dst
+    traces = read_jsonl(dst / "traces.jsonl")
+    summaries = read_jsonl(dst / "summary.jsonl")
+    for index in range(200, 207):
+        trace = traces[index]
+        trace["best_moves"][0]["move"] = "dd"
+        trace["unchecked_candidates"] = [{"move": "pp" if item["move"] == "dd" else item["move"],
+                                          "reason": "not_dispatched", "detail": None}
+                                         for item in trace["unchecked_candidates"]]
+        trace["solution_sgf"] = trace["solution_sgf"].replace(";B[pp])", ";B[dd])")
+        summaries[index]["best_moves"] = ["dd"]
+    write_jsonl(dst / "traces.jsonl", traces)
+    write_jsonl(dst / "summary.jsonl", summaries)
+    marker.write_bytes(b"synthetic ko_seki=93/100; all other groups pass\n")
+    return dst
+
+
 def clone_full(template: Path, case_dir: Path) -> dict[str, Path]:
     if case_dir.exists():
         shutil.rmtree(case_dir)
@@ -1088,6 +1109,7 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
     # ---- Full 500 synthetic baseline binding and gate cases ----
     full_specs = _build_full500_specs(template_root)
     specs.extend(full_specs)
+    specs.extend(_build_second_handoff_specs())
     return specs
 
 
@@ -1204,10 +1226,177 @@ def _vo_case(mode: str):
     return fn
 
 
+def _small_handoff(c: SmallCase) -> dict[str, Any]:
+    trace = c.trace_list[0]
+    candidates = []
+    for section in ("best_moves", "unresolved_moves", "unchecked_candidates"):
+        for candidate in trace[section]:
+            raw = {"section": section, "move": candidate["move"], "evaluated": section != "unchecked_candidates",
+                   "status": candidate.get("status"), "evidence_level": candidate.get("evidence_level"),
+                   "visits_strict": candidate.get("visits_strict"), "visits_lenient": candidate.get("visits_lenient"),
+                   "visits_equal": candidate.get("visits_equal"), "approach_extra_plies": None,
+                   "artificial_dependency_disposition": "none", "adopted_probes": {}}
+            if section != "unchecked_candidates":
+                for probe in ("strict", "lenient"):
+                    query = next(q for q in trace["query_diagnostics"] if q["probe_id"] == probe)
+                    raw["adopted_probes"][probe] = {
+                        "query_id": query["query_id"], "visits": candidate[f"visits_{probe}"],
+                        "visits_source": "root_move_info", "response_location": f"move_infos[move={candidate['move']}]",
+                        "raw_first_reply": None, "effective_first_reply": None, "effective_pv": [candidate["move"]],
+                        "effective_top_reply_is_artificial": False, "first_reply_source": "none",
+                        "inherited_from_query_id": None, "inherited_from_response_location": None,
+                        "pv_inherited": False, "secondary_artificial_ignored": False, "top_reply_is_artificial": False,
+                    }
+            candidates.append(raw)
+    exchanges = []
+    for query in trace["query_diagnostics"]:
+        infos = [{"move": c["move"], "pv": [c["move"]], "raw_first_reply": None,
+                  "visits": c[f"visits_{query['probe_id']}"], "is_artificial_reply": False}
+                 for c in trace["best_moves"] + trace["unresolved_moves"]]
+        exchanges.append({"query_id": query["query_id"], "probe_id": query["probe_id"],
+                          "budget_stage": query["stage"], "exec_stage": "tier1_probes",
+                          "continuation_depth": 0, "root_pre_moves_len": 0, "moves": [],
+                          "root_visits": query["visits"], "move_infos": infos})
+    return {"problem_id": trace["problem_id"], "run_id": "t82-second-limited-synthetic",
+            "input_sha256": trace["input_sha256"], "manifest_sha256": trace["manifest_sha256"],
+            "best_status": trace["best_status"], "evidence_level": trace["evidence_level"],
+            "stop_reason": trace["stop_reason"], "raw_exchanges": exchanges, "candidates": candidates}
+
+
+def _build_second_handoff_specs() -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+
+    def add(cid, desc, expected, mutate=None, post=None):
+        def fn(d: Path):
+            c = SmallCase(d)
+            raw = _small_handoff(c)
+            records = [raw]
+            if mutate:
+                mutate(c, raw, records)
+            paths = {"problems": d / "one.jsonl", "summary": d / "one-summary.jsonl", "traces": d / "one-trace.jsonl"}
+            write_jsonl(paths["problems"], [c.records[0]])
+            write_jsonl(paths["summary"], [c.summaries[0]])
+            write_jsonl(paths["traces"], [c.trace_list[0]])
+            handoff = d / "handoff.jsonl"
+            write_jsonl(handoff, records)
+            import verify_eval_output as vo
+            argv = ["--problems", str(paths["problems"]), "--summary", str(paths["summary"]),
+                    "--traces", str(paths["traces"]), "--manifest", str(c.manifest),
+                    "--handoff-evidence", str(handoff), "--require-problem-readback"]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = vo.main(argv)
+            text = out.getvalue()
+            return code, text, post(c, raw, text) if post else []
+        specs.append({"id": cid, "audit": "P0-2/handoff", "group": "二次限定交接完整性",
+                      "description": desc, "expected_exit": expected, "run": fn, "harness": "main_or_lib"})
+
+    add("P0-HANDOFF-VALID-OK", "普通题显式交接的完整合法正向对照", 0)
+    add("P0-HANDOFF-MISSING-ORDINARY", "普通题缺少交接同样退出 1", 1, lambda c, raw, records: records.clear())
+    add("P0-HANDOFF-UNRELATED-EXTRA", "本批次之外的其他题交接不得混入", 1,
+        lambda c, raw, records: records.append(dict(copy.deepcopy(raw), problem_id="unrelated-other")))
+    add("P0-HANDOFF-RAW-NULL-NO-TRACEBACK", "raw_exchanges=[null] 正常报错退出 1 且无 Python Traceback", 1,
+        lambda c, raw, records: raw.update(raw_exchanges=[None]),
+        lambda c, raw, text: [] if "Traceback" not in text and "must be an object" in text else ["invalid raw error handling"])
+    add("P0-HANDOFF-WRONG-VISITS-SOURCE", "伪造 visits_source 与实际查询阶段不符", 1,
+        lambda c, raw, records: raw["candidates"][0]["adopted_probes"]["strict"].update(visits_source="fallback_single_step"))
+    add("P0-HANDOFF-MISSING-EXCHANGE", "删除一条原始交换造成轨迹/交接主键不完整", 1,
+        lambda c, raw, records: raw["raw_exchanges"].pop())
+    add("P0-HANDOFF-UNCHECKED-FABRICATED", "未查候选写入定性状态即伪造证据", 1,
+        lambda c, raw, records: next(x for x in raw["candidates"] if x["section"] == "unchecked_candidates").update(
+            status="kUnconditionalAlive"))
+
+    def auxiliary(c, raw, _records):
+        trace = c.trace_list[0]
+        candidate = trace["best_moves"][0]
+        query = tf.query("aux-strict", "tier2", "strict", history_path=[["B", "pp"]], visits=400)
+        trace["query_diagnostics"].append(query)
+        trace["budget_stats"]["tier2_queries"] += 1
+        candidate["visits_strict"] = 400
+        raw_candidate = raw["candidates"][0]
+        raw_candidate["visits_strict"] = 400
+        raw_candidate["adopted_probes"]["strict"].update(query_id="aux-strict", visits=400,
+            response_location="root_visits", visits_source="stability_deepening")
+        raw["raw_exchanges"].append({"query_id": "aux-strict", "probe_id": "strict", "budget_stage": "tier2",
+            "exec_stage": "classification_and_ko_sente", "continuation_depth": 1, "root_pre_moves_len": 0,
+            "moves": ["B:pp"], "root_visits": 400, "move_infos": []})
+    add("P0-HANDOFF-AUXILIARY-SUBSTITUTION-400", "辅助劫查询总访问 400 不得冒充候选根采样", 1, auxiliary)
+
+    def distinct_root_candidate(c, raw, _records):
+        for probe in ("strict", "lenient"):
+            query = next(q for q in c.trace_list[0]["query_diagnostics"] if q["probe_id"] == probe)
+            query["visits"] = 400
+            exchange = next(q for q in raw["raw_exchanges"] if q["probe_id"] == probe)
+            exchange["root_visits"] = 400
+            exchange["move_infos"][0]["visits"] = 400
+            c.trace_list[0]["best_moves"][0][f"visits_{probe}"] = 400
+            raw["candidates"][0][f"visits_{probe}"] = 400
+            raw["candidates"][0]["adopted_probes"][probe]["visits"] = 400
+    add("P0-HANDOFF-ROOT-CANDIDATE-400-OK", "根查询总访问与候选 move_info 均为 400 的合法正向对照", 0, distinct_root_candidate)
+
+    def external_pass(c, raw, _records):
+        trace = c.trace_list[0]
+        candidate = trace["best_moves"][0]
+        candidate["pv"] = ["pp", "pass"]
+        raw_candidate = raw["candidates"][0]
+        for probe in ("strict", "lenient"):
+            query = next(q for q in trace["query_diagnostics"] if q["probe_id"] == probe)
+            query["visits"] = 400
+            exchange = next(q for q in raw["raw_exchanges"] if q["probe_id"] == probe)
+            exchange["root_visits"] = 400
+            exchange["move_infos"][0].update(pv=["pp", "pass"], raw_first_reply="pass", visits=200)
+            candidate[f"visits_{probe}"] = 200
+            raw_candidate[f"visits_{probe}"] = 200
+            adopted = raw_candidate["adopted_probes"][probe]
+            adopted.update(visits=200, first_reply_source="raw_response", raw_first_reply="pass",
+                           effective_first_reply="pass", effective_pv=["pp", "pass"])
+            qid = f"external-t2-{probe}"
+            trace["query_diagnostics"].append(tf.query(qid, "tier2", probe,
+                history_path=[["B", "pp"], ["W", "pass"]], visits=400))
+            trace["budget_stats"]["tier2_queries"] += 1
+            raw["raw_exchanges"].append({"query_id": qid, "probe_id": probe, "budget_stage": "tier2",
+                "exec_stage": "tier2_verification", "continuation_depth": 2, "root_pre_moves_len": 0,
+                "moves": ["B:pp", "W:pass"], "root_visits": 400, "move_infos": []})
+    add("P0-HANDOFF-EXTERNAL-PASS-ROOT-200-SUCCESSOR-400-OK",
+        "根候选实际采纳 200、PV=pp/pass，后继查询 400 不得否定根采样", 0, external_pass)
+
+    def production_id_case(cid, desc, expected, kind):
+        def fn(d: Path):
+            c = SmallCase(d)
+            trace = c.trace_list[0]
+            query = trace["query_diagnostics"][0]
+            query["stage"] = "tier2"
+            trace["budget_stats"]["root_probe_queries"] -= 1
+            trace["budget_stats"]["tier2_queries"] += 1
+            move = "dd" if kind == "wrong" else "pp"
+            query["history_path"] = [["B", move]]
+            query["query_id"] = ("external-custom-id" if kind == "custom" else
+                                 "g2_stab_strict_m300_r3_1_v800_hsynthetic")
+            problems = d / "id-input.jsonl"
+            summary = d / "id-summary.jsonl"
+            traces = d / "id-traces.jsonl"
+            write_jsonl(problems, [c.records[0]])
+            write_jsonl(summary, [c.summaries[0]])
+            write_jsonl(traces, [trace])
+            import verify_eval_output as vo
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = vo.main(["--problems", str(problems), "--summary", str(summary), "--traces", str(traces),
+                                "--manifest", str(c.manifest), "--require-problem-readback"])
+            return code, out.getvalue(), []
+        specs.append({"id": cid, "audit": "P0-2/production-id", "group": "二次限定交接完整性",
+                      "description": desc, "expected_exit": expected, "run": fn, "harness": "main_or_lib"})
+    production_id_case("P0-PRODUCTION-ID-PATH-MISMATCH", "无交接时生产 _m300_ ID 的续路首手改为 dd（序号 66）必须拒绝", 1, "wrong")
+    production_id_case("P0-PRODUCTION-ID-PATH-OK", "生产 _m300_ ID 与实际 pp（序号 300）一致时通过", 0, "correct")
+    production_id_case("P0-EXTERNAL-ID-COMPATIBILITY-OK", "自定义外部 ID 不套用生产序号规则，合法路径读回通过", 0, "custom")
+    return specs
+
+
 def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     t_ok = prepare_full_template(template_root, "blind_ok")
     t_gate196 = prepare_full_template(template_root, "blind_gate196", break_basic=4)
+    t_ko93 = prepare_ko93_template(template_root)
     t_wrong = prepare_full_template(template_root, "blind_wrong", break_basic=5)
     t_slow = prepare_full_template(template_root, "blind_slow", slow_core=30)
     t_defect = prepare_full_template(template_root, "blind_defect", add_defect=True)
@@ -1500,6 +1689,50 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
               ("--enforce-l2-gates", "--enforce-l3-gates"), lambda p: necessary_equal(p, 29))
     tmpl_case("P0-NECESSARY-EQUAL-0-REJECT", "P0-1/K10", "必要 equal=0 不得贡献门禁分数，退出 2", 2, t_ok,
               ("--enforce-l2-gates", "--enforce-l3-gates"), lambda p: necessary_equal(p, 0))
+
+    def equal_source_gate(p: dict[str, Path], source: str, value) -> None:
+        traces = read_jsonl(p["traces"])
+        summaries = read_jsonl(p["summary"])
+        catalog = read_json(p["catalog"])
+        index = 207
+        trace = traces[index]
+        candidate = trace["best_moves"][0]
+        candidate["status"] = "kDefenderUnfavorableKo"
+        candidate["proof_or_probe_source"] = source
+        candidate["visits_equal"] = value
+        trace["best_status"] = "kDefenderUnfavorableKo"
+        trace["ko_diagnostic"]["involved"] = True
+        summaries[index]["best_status"] = "kDefenderUnfavorableKo"
+        catalog["problems"][index]["accepted_first_moves"][0]["defender_status"] = "kDefenderUnfavorableKo"
+        write_jsonl(p["traces"], traces)
+        write_jsonl(p["summary"], summaries)
+        write_json(p["catalog"], catalog)
+        sums = p["sums"].read_text(encoding="utf-8").splitlines()
+        sums[1] = f"{bc.sha256_file(p['catalog'])}  {p['catalog'].name}"
+        p["sums"].write_bytes(("\n".join(sums) + "\n").encode("utf-8"))
+        metrics = read_json(p["metrics"])
+        metrics["dataset"]["catalog_sha256"] = bc.sha256_file(p["catalog"])
+        write_json(p["metrics"], metrics)
+
+    def equal93_check(p, report, _text):
+        return [] if report and report["by_group"]["ko_seki"]["passed"] == 93 and report["gates"]["ok"] else [
+            "ko_seki=93/100 gate control failed"]
+
+    equal_flags = ("--enforce-l2-gates", "--enforce-l3-gates")
+    tmpl_case("P0-EQUAL-GATE93-RESTORE-200", "P0-1/L2", "93/100 劫争门槛完整 equal=200 恢复对照通过", 0, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "single_ko_equal_probe_unfavorable", 200), equal93_check)
+    tmpl_case("P0-EQUAL-GATE93-NULL-ORIGINAL", "P0-1/L2", "原来源下必要 equal=null 不得贡献第 93 分，退出 2", 2, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "single_ko_equal_probe_unfavorable", None))
+    tmpl_case("P0-EQUAL-GATE93-SOURCE-NULL", "P0-1/L2", "来源改为 strict+lenient 后必要 equal=null 仍退出 2", 2, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "strict+lenient", None))
+    tmpl_case("P0-EQUAL-GATE93-SOURCE-ZERO", "P0-1/L2", "来源改名且 equal=0 仍退出 2", 2, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "strict+lenient", 0))
+    tmpl_case("P0-EQUAL-GATE93-SOURCE-29", "P0-1/L2", "来源改名且 equal=29 低于最低访问数仍退出 2", 2, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "renamed-legal-source", 29))
+    tmpl_case("P0-EQUAL-GATE93-SOURCE-30-OK", "P0-1/L2", "来源改名不影响完整 equal=30 的阈值边界通过", 0, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "renamed-legal-source", 30), equal93_check)
+    tmpl_case("P0-EQUAL-GATE93-RENAMED-200-OK", "P0-1/L2", "伪造其他合法来源字符串不影响完整 equal=200 通过", 0, t_ko93,
+              equal_flags, lambda p: equal_source_gate(p, "strict+lenient", 200), equal93_check)
 
     def insufficient_with_estimated_best(p: dict[str, Path]):
         add_branch(p, {"root_candidate": "pp", "reached_plies": 0,

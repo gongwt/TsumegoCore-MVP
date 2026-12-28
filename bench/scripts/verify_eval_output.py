@@ -111,6 +111,14 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
                 except (AttributeError, KeyError, TypeError, ValueError) as exc:
                     errors.append(f"manifest: the cross-field rules could not be checked ({exc!r})")
     defaults = ((checked or {}).get("solver_config") or {}).get("default_budget")
+    if raw_evidence is not None:
+        expected_handoff = {str(problem["problem_id"]) for _line_no, _raw, problem in problems}
+        missing_handoff = sorted(expected_handoff - set(raw_evidence))
+        unexpected_handoff = sorted(set(raw_evidence) - expected_handoff)
+        if missing_handoff:
+            errors.append(f"handoff evidence: no matching record for problems {missing_handoff}")
+        if unexpected_handoff:
+            errors.append(f"handoff evidence: records do not belong to this input batch {unexpected_handoff}")
     if len(summaries) != len(problems):
         errors.append(f"summary: {len(summaries)} lines for {len(problems)} problems")
     if traces is not None and len(traces) != len(problems):
@@ -158,8 +166,6 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
             if isinstance(summary.get("best_moves"), list) and isinstance(trace.get("best_moves"), list):
                 if summary["best_moves"] != [candidate["move"] for candidate in trace["best_moves"]]:
                     errors.append(f"summary {at}: best_moves does not mirror the trace's best_moves")
-        if raw_evidence is not None and bc.raw_evidence_required(trace) and pid not in raw_evidence:
-            errors.append(f"trace {at}: no matching original handoff evidence record")
         try:
             view = bc.problem_view(problem)
             bc.replay_history(view)
