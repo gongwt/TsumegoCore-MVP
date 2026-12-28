@@ -485,6 +485,14 @@ class TamperDetectionTest(unittest.TestCase):
         for field, value in (("visits_strict", 0), ("visits_lenient", 1), ("visits_strict", 799)):
             with self.subTest(field=field, value=value):
                 record = sample_record()
+                if field == "visits_strict" and value == 799:
+                    query = record["query_diagnostics"][2]
+                    query["stage"] = "focus_refill"
+                    query["history_path"] = PRE_MOVES + [["B", "ba"]]
+                    query["query_id"] = "g2_refill_strict_m19_r3" + bc._expected_query_binding_suffix(
+                        query["max_visits_requested"], query["history_path"])
+                    record["budget_stats"]["tier2_queries"] -= 1
+                    record["budget_stats"]["focus_and_refill_queries"] += 1
                 record["best_moves"][0][field] = value
                 self.assert_violated(record, field)
 
@@ -632,7 +640,8 @@ class ProvingMoveRelationTest(unittest.TestCase):
     def read_back(self, record: dict, problem: dict | None, manifest: dict | None = MANIFEST) -> list[str]:
         # problem=None is the scoring path: the record is read without the problem it was produced from.
         errors = [str(e) for e in TRAJECTORY.validate(record)]
-        return errors + bc.verify_trajectory_record(record, problem=problem, manifest=manifest)
+        return errors + bc.verify_trajectory_record(record, problem=problem, manifest=manifest,
+                                                     allow_synthetic_rule_proof=True)
 
     def assert_accepted(self, record: dict, problem: dict | None = BEST_STATUS_PROBLEM,
                         manifest: dict | None = MANIFEST) -> None:

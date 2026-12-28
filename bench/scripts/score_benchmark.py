@@ -166,6 +166,8 @@ def score(
     manifest: dict[str, Any],
     os_name: str,
     problems: dict[str, dict[str, Any]] | None = None,
+    *,
+    allow_synthetic_rule_proof: bool = False,
 ) -> dict[str, Any]:
     summary_validator = jl.Validator.from_file(bc.SCHEMA_DIR / "eval_summary.schema.json")
     for index, s in enumerate(summaries, 1):
@@ -210,7 +212,8 @@ def score(
             errors = bc.verify_trajectory_record(
                 t, problem, defaults, manifest,
                 require_complete_root_u=problem is not None,
-                check_solution_sgf=problem is not None)
+                check_solution_sgf=problem is not None,
+                allow_synthetic_rule_proof=allow_synthetic_rule_proof)
         except bc.DataError as exc:
             raise InputError(f"traces.jsonl ({pid}): input/history read failed: {exc}") from exc
         if problem is not None and t["best_moves"]:
@@ -542,7 +545,7 @@ def to_markdown(report: dict[str, Any], failures: list[str], enforce_l2: bool, e
     return "\n".join(lines) + "\n"
 
 
-def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
+def run(args: argparse.Namespace, *, allow_synthetic_rule_proof: bool = False) -> tuple[int, dict[str, Any] | None]:
     input_names = ("catalog", "manifest", "summary", "traces", "metrics", "input", "sha256sums")
     snapshots = {name: Path(getattr(args, name)).read_bytes()
                  for name in input_names if getattr(args, name)}
@@ -645,7 +648,8 @@ def run(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
         if faults:
             raise InputError(faults[0])
 
-    report = score(summaries, traces, metrics, catalog, manifest, args.os, problems)
+    report = score(summaries, traces, metrics, catalog, manifest, args.os, problems,
+                   allow_synthetic_rule_proof=allow_synthetic_rule_proof)
     report["input_bound"] = problems is not None
     report["scope"] = "automated_checks_only"
     report["manifest_file_sha256"] = bc.sha256_bytes(snapshots["manifest"])
@@ -815,7 +819,8 @@ def selftest_gates() -> int:
                 "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
                 "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
                 "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
-                "--catalog", str(paths["catalog"]), *flags])
+                "--catalog", str(paths["catalog"]), *flags],
+                allow_synthetic_rule_proof=kwargs.get("add_defect", False))
             status = "ok" if code == expected else "FAIL"
             if code != expected:
                 failures.append(f"{label}: exit {code}, expected {expected}")
@@ -828,13 +833,13 @@ def selftest_gates() -> int:
     return 0
 
 
-def run_main_quiet(argv: list[str]) -> tuple[int, dict[str, Any] | None]:
+def run_main_quiet(argv: list[str], *, allow_synthetic_rule_proof: bool = False) -> tuple[int, dict[str, Any] | None]:
     import contextlib
     import io
 
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            return run(build_parser().parse_args(argv))
+            return run(build_parser().parse_args(argv), allow_synthetic_rule_proof=allow_synthetic_rule_proof)
         except (InputError, bc.DataError, OSError, ValueError) as exc:
             print(f"input error: {exc}", file=sys.stderr)
             return 2, None

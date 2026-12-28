@@ -12,7 +12,7 @@ class CounterexampleMatrixTest(unittest.TestCase):
     def test_all_single_condition_cases_match_expected_exit_codes(self):
         report = cm.run_matrix(None)
         summary = report["summary"]
-        self.assertEqual(summary["total"], 205)
+        self.assertEqual(summary["total"], 219)
         if summary["mismatched"]:
             lines = [f"{r['id']}: expected={r['expected_exit']} actual={r['actual_exit']} "
                      f"post={r['post_check_failures']} tail={r['stderr_excerpt'][:300]}"
@@ -45,6 +45,11 @@ class CounterexampleMatrixTest(unittest.TestCase):
             "P0-HANDOFF-AUXILIARY-SUBSTITUTION-400", "P0-HANDOFF-ROOT-CANDIDATE-400-OK",
             "P0-HANDOFF-EXTERNAL-PASS-ROOT-200-SUCCESSOR-400-OK", "P0-PRODUCTION-ID-PATH-MISMATCH",
             "P0-PRODUCTION-ID-PATH-OK", "P0-EXTERNAL-ID-COMPATIBILITY-OK",
+            "P0-D1-FNV-CORRECT-OK", "P0-D1-WRONG-SECOND", "P0-D1-WRONG-MAX-VISITS",
+            "P0-D1-WRONG-SUFFIX", "P0-D3-ROOT-EQUAL-OK", "P0-D3-STAB-EQUAL-REJECT",
+            "P0-D5-G1-WRONG-CANDIDATE", "P0-D5-G12-WRONG-CANDIDATE", "P0-D4-PASS-WITHOUT-HANDOFF-OK",
+            "P0-D2-ROOT-SEKI-REJECT", "P0-D2-ROOT-DEAD-LIVE-ZONE-REJECT",
+            "P0-D2-ROOT-KEEP-ORIGINAL-DEAD-OK", "P0-D2-RULE-PROVEN-KO-REJECT", "P0-D2-RULE-PROVEN-ALIVE-OK",
         ):
             self.assertIn(required, ids)
 

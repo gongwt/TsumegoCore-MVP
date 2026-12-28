@@ -664,10 +664,10 @@ def sync_small(c: SmallCase) -> None:
     c.refresh_hashes()
 
 
-def run_sb_report(argv: list[str]) -> tuple[int, str, dict[str, Any] | None]:
+def run_sb_report(argv: list[str], *, allow_synthetic_rule_proof: bool = False) -> tuple[int, str, dict[str, Any] | None]:
     err = io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-        code, rep = sb.run_main_quiet(argv)
+        code, rep = sb.run_main_quiet(argv, allow_synthetic_rule_proof=allow_synthetic_rule_proof)
     return int(code), err.getvalue(), rep
 
 
@@ -732,21 +732,23 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
 
     def small_case(cid: str, audit: str, desc: str, expected: int,
                    mutate: Callable[[SmallCase], None], flags: tuple[str, ...] = (),
-                   check: Callable[[SmallCase, dict[str, Any] | None, str], list[str]] | None = None) -> None:
+                   check: Callable[[SmallCase, dict[str, Any] | None, str], list[str]] | None = None,
+                   allow_synthetic_rule_proof: bool = False) -> None:
         def fn(d: Path):
             c = SmallCase(d)
             mutate(c)
-            code, text, rep = run_sb_report(c.score_argv(flags))
+            code, text, rep = run_sb_report(c.score_argv(flags), allow_synthetic_rule_proof=allow_synthetic_rule_proof)
             extra = check(c, rep, text) if check else []
             return code, text, extra
         add(cid, audit, desc, expected, fn)
 
-    def small_ok(cid: str, desc: str, mutate: Callable[[SmallCase], None], check_fn) -> None:
+    def small_ok(cid: str, desc: str, mutate: Callable[[SmallCase], None], check_fn,
+                 allow_synthetic_rule_proof: bool = False) -> None:
         def chk(c: SmallCase, rep: dict[str, Any] | None, text: str) -> list[str]:
             if rep is None:
                 return ["report missing despite expected exit 0"]
             return [] if check_fn(c, rep) else [f"post-check failed; overall={rep.get('overall')}"]
-        small_case(cid, "K5/T8.2", desc, 0, mutate, (), chk)
+        small_case(cid, "K5/T8.2", desc, 0, mutate, (), chk, allow_synthetic_rule_proof)
 
     small_case("S-VALID-SMALL-BOUND", "K4", "小型绑定合成基线（完整 U + SGF + 哈希）无门禁通过", 0, lambda c: None)
 
@@ -927,7 +929,7 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
             best_status="kDead", best_evidence="kRuleProven")
         sync_small(c)
     small_ok("K5-ROOT-TERMINAL-OK", "根终局金标 root_status + 空首手：kRuleProven/kRuleTerminated/空推荐通过",
-             m_root_gold_ok, lambda c, r: r["overall"]["passed"] == 4 and r["root_terminal_count"] == 1)
+             m_root_gold_ok, lambda c, r: r["overall"]["passed"] == 4 and r["root_terminal_count"] == 1, True)
 
     def m_root_gold_fake_pass(c: SmallCase):
         c.entries[0]["root_status"] = "kDead"
@@ -1022,7 +1024,7 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
         _rebuild_row(c, 0, first_move="pp", status="kSeki", evidence="kRuleProven", goal_proving=True, sync=True)
     small_ok("K5-RULEPROVEN-STATUS-DEFECT", "kRuleProven 与金标状态矛盾单列 rule_proven_defects（l2 零缺陷标志置 False）",
              m_defect_nonterminal_proven,
-             lambda c, r: len(r["rule_proven_defects"]) == 1 and not r["l2"]["zero_rule_proven_defects"]["ok"])
+             lambda c, r: len(r["rule_proven_defects"]) == 1 and not r["l2"]["zero_rule_proven_defects"]["ok"], True)
     small_case("K5-GOAL-PROVING-NON-RULEPROVEN-REJECTED", "K5/K4",
                "错误规则证明：goal_proving_move 指向 kEngineEstimated 候选而非 kRuleProven 候选，严格读回拒收（退出 2）", 2,
                lambda c: _rebuild_row(c, 0, first_move="pp", status="kDead", evidence="kEngineEstimated", goal_proving=True, sync=True),
@@ -1035,7 +1037,7 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
                lambda c, r, t: [] if r is not None and r["overall"]["count"] == 4 and r["overall"]["wrong_move"] == 1
                and r["overall"]["passed"] == 3 and len(r["rule_proven_suspects"]) == 1
                and len(r["rule_proven_defects"]) == 0 and r["l2"]["zero_rule_proven_defects"]["ok"]
-               else ["suspect/denominator accounting mismatch"])
+               else ["suspect/denominator accounting mismatch"], allow_synthetic_rule_proof=True)
 
     # ---- Trajectory budget, U, history path, query and SGF semantics ----
     small_case("T-U-COUNT-SHRUNK", "I4/K4", "少记一手未查着并同步缩小 legal_root_candidate_count（旧计数检查放过）被 U 全集拒收", 2,
@@ -1110,6 +1112,7 @@ def build_scorer_specs(template_root: Path) -> list[dict[str, Any]]:
     full_specs = _build_full500_specs(template_root)
     specs.extend(full_specs)
     specs.extend(_build_second_handoff_specs())
+    specs.extend(_build_third_limited_specs())
     return specs
 
 
@@ -1371,7 +1374,8 @@ def _build_second_handoff_specs() -> list[dict[str, Any]]:
             move = "dd" if kind == "wrong" else "pp"
             query["history_path"] = [["B", move]]
             query["query_id"] = ("external-custom-id" if kind == "custom" else
-                                 "g2_stab_strict_m300_r3_1_v800_hsynthetic")
+                                 "g2_stab_strict_m300_r3_1" + bc._expected_query_binding_suffix(
+                                     query["max_visits_requested"], query["history_path"]))
             problems = d / "id-input.jsonl"
             summary = d / "id-summary.jsonl"
             traces = d / "id-traces.jsonl"
@@ -1392,6 +1396,90 @@ def _build_second_handoff_specs() -> list[dict[str, Any]]:
     return specs
 
 
+def _build_third_limited_specs() -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+
+    def add(cid, desc, expected, mutate):
+        def fn(d: Path):
+            c = SmallCase(d)
+            mutate(c)
+            trace = c.trace_list[0]
+            errors = bc.verify_trajectory_record(trace, c.records[0], dict(trace["effective_budget"]), c.manifest_obj,
+                                                 require_complete_root_u=True, check_solution_sgf=True)
+            return int(bool(errors)), "\n".join(errors), []
+        specs.append({"id": cid, "audit": "T8.2-R3", "group": "第三轮请求与证明绑定",
+                      "description": desc, "expected_exit": expected, "run": fn, "harness": "main_or_lib"})
+
+    def add_t2(c, generation=2, ordinal=300):
+        query = tf.query("placeholder", "tier2", "strict", history_path=[["B", "pp"], ["W", "pass"]])
+        query["query_id"] = (f"g{generation}_t2_strict_c{ordinal}_p1_s1_r5" +
+                             bc._expected_query_binding_suffix(query["max_visits_requested"], query["history_path"]))
+        c.trace_list[0]["query_diagnostics"].append(query)
+        c.trace_list[0]["budget_stats"]["tier2_queries"] += 1
+        return query
+
+    add("P0-D1-FNV-CORRECT-OK", "完整路径、颜色、点位和访问上限均匹配的 FNV 生产 ID 通过", 0, lambda c: add_t2(c))
+
+    def wrong_second(c):
+        add_t2(c)["history_path"][1][1] = "dd"
+    add("P0-D1-WRONG-SECOND", "保持原 FNV 尾缀而篡改第二手，必须拒绝", 1, wrong_second)
+
+    def wrong_visits(c):
+        add_t2(c)["max_visits_requested"] = 799
+    add("P0-D1-WRONG-MAX-VISITS", "max_visits_requested=799 与原 _v800 尾缀不符", 1, wrong_visits)
+
+    def wrong_suffix(c):
+        query = add_t2(c)
+        query["query_id"] = query["query_id"][:-8] + "00000000"
+    add("P0-D1-WRONG-SUFFIX", "完整路径不变但 FNV 尾缀错误，必须拒绝", 1, wrong_suffix)
+
+    def equal_query(c, kind):
+        trace = c.trace_list[0]
+        candidate = trace["best_moves"][0]
+        candidate["status"] = "kDefenderUnfavorableKo"
+        candidate["visits_equal"] = 200
+        trace["best_status"] = candidate["status"]
+        history = [] if kind == "root" else [["B", "pp"]]
+        base = "g2_root_equal_r3" if kind == "root" else "g2_stab_equal_m300_r3_1"
+        query = tf.query("placeholder", "root_probe" if kind == "root" else "tier2", "equal",
+                         history_path=history, visits=200)
+        query["query_id"] = base + bc._expected_query_binding_suffix(query["max_visits_requested"], history)
+        trace["query_diagnostics"].append(query)
+        trace["budget_stats"]["root_probe_queries" if kind == "root" else "tier2_queries"] += 1
+    add("P0-D3-ROOT-EQUAL-OK", "根 equal 探针和正确 FNV 绑定保持合法", 0, lambda c: equal_query(c, "root"))
+    add("P0-D3-STAB-EQUAL-REJECT", "稳定度加深使用 equal，即使 FNV 正确也拒绝", 1, lambda c: equal_query(c, "stab"))
+
+    for generation in (1, 12):
+        add(f"P0-D5-G{generation}-WRONG-CANDIDATE", f"g{generation} 的 c301 与实际首手 pp（300）不符", 1,
+            lambda c, generation=generation: add_t2(c, generation=generation, ordinal=301))
+
+    def d4_without_handoff(c):
+        trace = c.trace_list[0]
+        candidate = trace["best_moves"][0]
+        candidate.update(pv=["pp", "pass"], visits_strict=200, visits_lenient=200)
+        for query in trace["query_diagnostics"]:
+            query["visits"] = 400
+        for probe in ("strict", "lenient"):
+            query = tf.query(f"external-t2-{probe}", "tier2", probe,
+                             history_path=[["B", "pp"], ["W", "pass"]], visits=400)
+            trace["query_diagnostics"].append(query)
+            trace["budget_stats"]["tier2_queries"] += 1
+    add("P0-D4-PASS-WITHOUT-HANDOFF-OK", "无交接时根候选 200 不被 Tier-2 后继 400 误拒", 0, d4_without_handoff)
+
+    def root_proof(c, status, semantics=None):
+        if semantics is not None:
+            c.records[0]["survival_semantics"] = semantics
+        c.summaries[0], c.trace_list[0] = build_trace(
+            c.records[0], c.manifest_obj, status="kUnknown", stop_reason="kRuleTerminated", entered=False,
+            best_status=status, best_evidence="kRuleProven")
+    add("P0-D2-ROOT-SEKI-REJECT", "根盘规则证明不得宣称双活", 1, lambda c: root_proof(c, "kSeki"))
+    add("P0-D2-ROOT-DEAD-LIVE-ZONE-REJECT", "kLiveInZone 下不得使用静态规则证明判死", 1,
+        lambda c: root_proof(c, "kDead"))
+    add("P0-D2-ROOT-KEEP-ORIGINAL-DEAD-OK", "kKeepOriginalChain 根盘提空判死保持合法", 0,
+        lambda c: root_proof(c, "kDead", "kKeepOriginalChain"))
+    return specs
+
+
 def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     t_ok = prepare_full_template(template_root, "blind_ok")
@@ -1407,12 +1495,14 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
 
     def tmpl_case(cid: str, audit: str, desc: str, expected: int, template: Path, flags: tuple[str, ...],
                   mutate: Callable[[dict[str, Path]], None] | None = None,
-                  check: Callable[[dict[str, Path], dict[str, Any] | None, str], list[str]] | None = None) -> None:
+                  check: Callable[[dict[str, Path], dict[str, Any] | None, str], list[str]] | None = None,
+                  allow_synthetic_rule_proof: bool = False) -> None:
         def fn(d: Path):
             p = clone_full(template, d)
             if mutate:
                 mutate(p)
-            code, text, rep = run_sb_report(full_score_argv(p, flags))
+            code, text, rep = run_sb_report(full_score_argv(p, flags),
+                                            allow_synthetic_rule_proof=allow_synthetic_rule_proof)
             extra = check(p, rep, text) if check else []
             return code, text, extra
         add(cid, audit, desc, expected, fn)
@@ -1538,7 +1628,8 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
               check=lambda p, r, t: [] if r and r["l2"]["total"]["ok"] and not r["l3"]["regular_p95_ms_ok"] else ["L3 fail check wrong"])
     tmpl_case("GATE-RULE-PROVEN-DEFECT-FAIL", "K5/L2", "出现 1 道 kRuleProven 矛盾缺陷：开启 L2 门禁返回非零 1", 1, t_defect,
               ("--enforce-l2-gates",),
-              check=lambda p, r, t: [] if r and len(r["rule_proven_defects"]) == 1 else ["defect count wrong"])
+              check=lambda p, r, t: [] if r and len(r["rule_proven_defects"]) == 1 else ["defect count wrong"],
+              allow_synthetic_rule_proof=True)
     tmpl_case("GATE-L2-ENFORCED-ON-SLOW-PASS", "T5.4", "仅开 L2 门禁时慢题不触发 L3 失败（门禁开关各自独立）", 0, t_slow,
               ("--enforce-l2-gates",))
 
@@ -1734,6 +1825,30 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
     tmpl_case("P0-EQUAL-GATE93-RENAMED-200-OK", "P0-1/L2", "伪造其他合法来源字符串不影响完整 equal=200 通过", 0, t_ko93,
               equal_flags, lambda p: equal_source_gate(p, "strict+lenient", 200), equal93_check)
 
+    def production_proof_score(p: dict[str, Path], status: str) -> None:
+        traces = read_jsonl(p["traces"])
+        summaries = read_jsonl(p["summary"])
+        catalog = read_json(p["catalog"])
+        index = 207
+        candidate = traces[index]["best_moves"][0]
+        candidate.update(status=status, evidence_level="kRuleProven", visits_equal=None)
+        traces[index].update(best_status=status, evidence_level="kRuleProven")
+        summaries[index].update(best_status=status, evidence_level="kRuleProven")
+        catalog["problems"][index]["accepted_first_moves"][0]["defender_status"] = status
+        write_jsonl(p["traces"], traces)
+        write_jsonl(p["summary"], summaries)
+        write_json(p["catalog"], catalog)
+        sums = p["sums"].read_text(encoding="utf-8").splitlines()
+        sums[1] = f"{bc.sha256_file(p['catalog'])}  {p['catalog'].name}"
+        p["sums"].write_bytes(("\n".join(sums) + "\n").encode("utf-8"))
+        metrics = read_json(p["metrics"])
+        metrics["dataset"]["catalog_sha256"] = bc.sha256_file(p["catalog"])
+        write_json(p["metrics"], metrics)
+    tmpl_case("P0-D2-RULE-PROVEN-KO-REJECT", "P0-D2/L2", "伪造 kRuleProven 劫定性不得绕过 equal 并贡献 93/100", 2,
+              t_ko93, equal_flags, lambda p: production_proof_score(p, "kDefenderUnfavorableKo"))
+    tmpl_case("P0-D2-RULE-PROVEN-ALIVE-OK", "P0-D2/L2", "生产可证的 kUnconditionalAlive 保持免 equal 正向对照", 0,
+              t_ko93, equal_flags, lambda p: production_proof_score(p, "kUnconditionalAlive"), equal93_check)
+
     def insufficient_with_estimated_best(p: dict[str, Path]):
         add_branch(p, {"root_candidate": "pp", "reached_plies": 0,
                        "branch_stop_reason": "kInsufficientEvidence", "line": [["B", "pp"]]})
@@ -1756,7 +1871,8 @@ def _build_full500_specs(template_root: Path) -> list[dict[str, Any]]:
         summaries[0] = bc.dump_json_line(summary)
         p["summary"].write_bytes(b"".join(summaries))
     tmpl_case("P0-INSUFFICIENT-BRANCH-INDEPENDENT-RULE-PROOF-OK", "P0-3/K5", "证据不足不妨碍另有独立规则证明的正向对照", 0, t_ok,
-              ("--enforce-l2-gates", "--enforce-l3-gates"), insufficient_with_rule_proof)
+              ("--enforce-l2-gates", "--enforce-l3-gates"), insufficient_with_rule_proof,
+              allow_synthetic_rule_proof=True)
 
     def batch_equal_start_with_positive_samples(p: dict[str, Path]):
         metrics = read_json(p["metrics"])

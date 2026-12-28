@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -1556,6 +1557,19 @@ def _check_original_line(view: ProblemView, line: list[list[str]], label: str, e
         last_two = (last_two + [move])[-2:]
 
 
+def _check_rule_proof_statuses(t: dict[str, Any], errors: list[str]) -> None:
+    def supported(status: str) -> bool:
+        return status == "kUnconditionalAlive" or (status == "kDead" and t["survival_semantics"] == "kKeepOriginalChain")
+
+    for candidate in t["best_moves"] + t["unresolved_moves"]:
+        if candidate["evidence_level"] == "kRuleProven" and not supported(candidate["status"]):
+            errors.append(f"candidate {candidate['move']}: production rule proof cannot establish {candidate['status']} "
+                          f"under {t['survival_semantics']}")
+    if not t["entered_move_selection"] and t["stop_reason"] == "kRuleTerminated" \
+            and t["evidence_level"] == "kRuleProven" and not supported(t["best_status"]):
+        errors.append(f"root rule proof cannot establish {t['best_status']} under {t['survival_semantics']}")
+
+
 def _candidate_requires_equal(candidate: dict[str, Any]) -> bool:
     return candidate["evidence_level"] == "kEngineEstimated" and candidate["status"] in (
         "kDefenderFavorableKo", "kDefenderUnfavorableKo")
@@ -1587,47 +1601,152 @@ def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None,
                 continue
             candidate_queries: list[dict[str, Any]] = []
             for query in queries:
-                if query["stage"] not in ("tier2", "fallback") or query["probe_id"] != probe \
+                parsed = _parse_production_query_id(query["query_id"])
+                if parsed is None or parsed["kind"] not in ("refill", "stab", "fb") or query["probe_id"] != probe \
                         or query["history_path"][:len(prefix)] != prefix:
                     continue
                 continuation = query["history_path"][len(prefix):]
                 if continuation and continuation[0][1] == candidate["move"]:
                     candidate_queries.append(query)
-            evidence = candidate_queries
-            if evidence and expected not in {query["visits"] for query in evidence}:
-                errors.append(f"candidate {candidate['move']}: {field}={expected} has no matching {probe} query visits "
-                              f"({sorted(query['visits'] for query in evidence)})")
+            if len(candidate_queries) == 1 and candidate_queries[0]["visits"] != expected:
+                errors.append(f"candidate {candidate['move']}: {field}={expected} differs from the unique single-step "
+                              f"{probe} query visits={candidate_queries[0]['visits']}")
 
 
-def _production_query_ordinal(qid: Any) -> int | None:
-    if not isinstance(qid, str) or not qid.startswith("g2_"):
+_PRODUCTION_QUERY_RE = re.compile(
+    r"^g(?P<generation>\d+)_(?P<kind>root|refill|stab|fb|t2|ko_ans|ko_ign|sente|sente_ref)_"
+    r"(?P<probe>strict|lenient|equal)(?P<rest>.*)$")
+_QUERY_STAGE_CONTRACT = {
+    "root": ("root_probe", "tier1_probes"),
+    "refill": ("focus_refill", "tier1_probes"),
+    "stab": ("tier2", "stability_deepening"),
+    "fb": ("fallback", "fallback_sweep"),
+    "t2": ("tier2", "tier2_verification"),
+    "ko_ans": ("tier2", "classification_and_ko_sente"),
+    "ko_ign": ("tier2", "classification_and_ko_sente"),
+    "sente": ("tier2", "classification_and_ko_sente"),
+    "sente_ref": ("tier2", "classification_and_ko_sente"),
+}
+
+
+def _move_ordinal(move: str) -> int:
+    if move == "pass":
+        return BOARD_SIZE * BOARD_SIZE
+    row, col = sgf_to_coord(move)
+    return row * BOARD_SIZE + col
+
+
+def _parse_production_query_id(qid: Any) -> dict[str, Any] | None:
+    if not isinstance(qid, str):
         return None
-    if any(f"_{tag}_" in qid for tag in ("stab", "fb", "refill", "ko_ans", "ko_ign", "sente", "sente_ref")):
-        match = re.search(r"_m(\d+)_", qid)
-    elif "_t2_" in qid:
-        match = re.search(r"_c(\d+)_", qid)
-    else:
+    match = _PRODUCTION_QUERY_RE.fullmatch(qid)
+    if match is None:
         return None
-    return int(match.group(1)) if match else None
+    kind = match.group("kind")
+    candidate = None
+    if kind != "root":
+        marker = "_c" if kind == "t2" else "_m"
+        ordinal_match = re.search(rf"{marker}(\d+)(?:_|$)", match.group("rest"))
+        if ordinal_match is None:
+            raise DataError(f"production query {qid}: missing {marker}<ordinal> candidate binding")
+        candidate = int(ordinal_match.group(1))
+        if candidate > BOARD_SIZE * BOARD_SIZE:
+            raise DataError(f"production query {qid}: candidate ordinal {candidate} exceeds the board/pass range")
+    return {"generation": int(match.group("generation")), "kind": kind, "probe": match.group("probe"),
+            "candidate_ordinal": candidate}
 
 
-def _check_production_query_path(qid: Any, continuation_moves: list[str], errors: list[str]) -> None:
-    expected = _production_query_ordinal(qid)
-    if expected is None:
-        return
-    if not continuation_moves:
-        errors.append(f"query {qid}: production request ID requires a candidate continuation")
-        return
-    move = continuation_moves[0]
+def _parse_query_binding_suffix(qid: str) -> tuple[int, str] | None:
+    v_pos = qid.rfind("_v")
+    if v_pos < 0:
+        return None
+    tail = qid[v_pos + 2:]
+    h_pos = tail.find("_h")
+    if h_pos <= 0 or h_pos + 2 >= len(tail):
+        return None
+    digits = tail[:h_pos]
+    hex_text = tail[h_pos + 2:]
+    if not digits.isascii() or not digits.isdigit() or len(hex_text) != 8 \
+            or any(ch not in "0123456789abcdef" for ch in hex_text):
+        return None
+    visits = int(digits)
+    if visits > 1000000000:
+        return None
+    return visits, qid[v_pos:]
+
+
+def _expected_query_binding_suffix(max_visits: int, history_path: list[list[str]]) -> str:
+    effective_visits = max(1, max_visits)
+    values = [effective_visits, len(history_path)]
+    for color, move in history_path:
+        values.extend(({"B": 1, "W": 2}[color], _move_ordinal(move)))
+    fnv = 2166136261
+    for value in values:
+        for byte in struct.pack("<I", value):
+            fnv = ((fnv ^ byte) * 16777619) & 0xFFFFFFFF
+    return f"_v{effective_visits}_h{fnv:08x}"
+
+
+def _validate_query_id(qid: Any, max_visits: int, history_path: list[list[str]],
+                       budget_stage: str, exec_stage: str | None = None,
+                       continuation_depth: int | None = None, check_continuation: bool = True) -> list[str]:
+    errors: list[str] = []
     try:
-        actual = BOARD_SIZE * BOARD_SIZE if move == "pass" else (
-            lambda point: point[0] * BOARD_SIZE + point[1])(sgf_to_coord(move))
-    except DataError:
-        errors.append(f"query {qid}: continuation starts with an invalid move {move!r}")
-        return
-    if actual != expected:
-        errors.append(f"query {qid}: encoded candidate ordinal {expected} differs from continuation move "
-                      f"{move} (ordinal {actual})")
+        production = _parse_production_query_id(qid)
+    except DataError as exc:
+        return [str(exc)]
+    if production is not None:
+        kind = production["kind"]
+        expected_stages = _QUERY_STAGE_CONTRACT[kind]
+        if budget_stage != expected_stages[0] or (exec_stage is not None and exec_stage != expected_stages[1]):
+            errors.append(f"query {qid}: production kind {kind} conflicts with budget/execution stage")
+        if kind == "stab" and production["probe"] not in ("strict", "lenient"):
+            errors.append(f"query {qid}: stability_deepening permits only strict/lenient probes")
+        if check_continuation:
+            depth = len(history_path) if continuation_depth is None else continuation_depth
+            if depth > len(history_path):
+                errors.append(f"query {qid}: continuation_depth exceeds the full history length")
+                depth = len(history_path)
+            continuation = history_path[len(history_path) - depth:]
+            if kind == "root" and depth != 0:
+                errors.append(f"query {qid}: root request must have no continuation")
+            if kind in ("refill", "stab", "fb") and depth != 1:
+                errors.append(f"query {qid}: {kind} request requires exactly one continuation move")
+            if kind == "t2" and depth < 2:
+                errors.append(f"query {qid}: tier2 request requires at least candidate and reply")
+            if kind != "root":
+                if not continuation:
+                    errors.append(f"query {qid}: production request ID requires a candidate continuation")
+                elif _move_ordinal(continuation[0][1]) != production["candidate_ordinal"]:
+                    errors.append(f"query {qid}: encoded candidate ordinal {production['candidate_ordinal']} differs from "
+                                  f"continuation move {continuation[0][1]} "
+                                  f"(ordinal {_move_ordinal(continuation[0][1])})")
+        suffix = _parse_query_binding_suffix(qid)
+        if suffix is None:
+            errors.append(f"query {qid}: production request has a missing or malformed FNV binding suffix")
+        else:
+            tagged_visits, tagged_suffix = suffix
+            v_pos = qid.rfind("_v")
+            base = f"g{production['generation']}_{kind}_{production['probe']}"
+            prefix = qid[:v_pos]
+            remainder = prefix[len(base):]
+            ordinal = production["candidate_ordinal"]
+            patterns = {
+                "root": r"_r\d+", "refill": rf"_m{ordinal}_r\d+",
+                "t2": rf"_c{ordinal}_p\d+_s\d+_r\d+",
+            }
+            pattern = patterns.get(kind, rf"_m{ordinal}_r\d+_\d+")
+            if re.fullmatch(pattern, remainder) is None:
+                errors.append(f"query {qid}: malformed production generation/kind/reservation fields")
+    else:
+        suffix = _parse_query_binding_suffix(qid) if isinstance(qid, str) else None
+    if suffix is not None:
+        tagged_visits, tagged_suffix = suffix
+        expected_suffix = _expected_query_binding_suffix(max_visits, history_path)
+        if max_visits != tagged_visits or tagged_suffix != expected_suffix:
+            errors.append(f"query {qid}: max_visits/history_path differs from its FNV binding suffix; "
+                          f"expected {expected_suffix}")
+    return errors
 
 
 def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
@@ -1638,14 +1757,16 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
             errors.append(f"query {qid}: calibrated_komi must be a finite number")
         elif abs(komi * 2 - round(komi * 2)) > 1e-9:
             errors.append(f"query {qid}: calibrated_komi must be an integer or half-integer (0.5 step)")
+        hp = q.get("history_path")
+        if not isinstance(hp, list):
+            continue
         if view is None or view.history_origin == "kKoOnlyWithoutHistory":
+            errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
+                                             check_continuation=False))
             continue
         initial_color = (view.base_position.to_play if view.base_position else "B") \
             if view.history_origin == "kGameHistory" else view.position.to_play
         color = initial_color
-        hp = q.get("history_path")
-        if not isinstance(hp, list):
-            continue
         for item in hp:
             if not isinstance(item, list) or len(item) != 2 or item[0] not in ("B", "W"):
                 errors.append(f"query {qid}: history_path contains an invalid colored move")
@@ -1654,8 +1775,8 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
                 errors.append(f"query {qid}: history_path colors must alternate starting with {initial_color}")
                 break
             color = opposite(color)
-        _check_production_query_path(
-            qid, [item[1] for item in hp[len(view.pre_moves):] if isinstance(item, list) and len(item) == 2], errors)
+        errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
+                                         continuation_depth=len(hp) - len(view.pre_moves)))
     if view is not None and t.get("target_chains") is not None:
         occupied = view.position.black | view.position.white
         bad = [p for p in t["target_chains"] if isinstance(p, str) and is_coord(p) and sgf_to_coord(p) not in occupied]
@@ -1810,35 +1931,12 @@ _ADOPTION_SOURCE_CONTRACT = {
 }
 
 
-def _check_query_id_contract(raw_query: dict[str, Any], errors: list[str]) -> None:
-    qid = raw_query["query_id"]
-    depth = raw_query["continuation_depth"]
-    budget = raw_query["budget_stage"]
-    exec_stage = raw_query["exec_stage"]
-    expected: tuple[int | None, str | None, str | None] = (None, None, None)
-    if qid.startswith("g2_root_"):
-        expected = (0, "root_probe", "tier1_probes")
-    elif "_stab_" in qid:
-        expected = (1, "tier2", "stability_deepening")
-    elif "_fb_" in qid:
-        expected = (1, "fallback", "fallback_sweep")
-    elif "_refill_" in qid:
-        expected = (1, "focus_refill", "tier1_probes")
-    elif "_t2_" in qid:
-        expected = (None, "tier2", "tier2_verification")
-        if depth < 2:
-            errors.append(f"raw query {qid}: tier2 request ID requires continuation_depth >= 2")
-    elif "_ko_ans_" in qid or "_ko_ign_" in qid:
-        expected = (None, "tier2", "classification_and_ko_sente")
-        if depth < 2:
-            errors.append(f"raw query {qid}: ko auxiliary request ID requires continuation_depth >= 2")
-    exact_depth, expected_budget, expected_exec = expected
-    if exact_depth is not None and depth != exact_depth:
-        errors.append(f"raw query {qid}: continuation_depth {depth} does not match its encoded request kind")
-    if expected_budget is not None and (budget, exec_stage) != (expected_budget, expected_exec):
-        errors.append(f"raw query {qid}: budget_stage/exec_stage do not match its encoded request kind")
-    path = raw_query["moves"][raw_query["root_pre_moves_len"]:]
-    _check_production_query_path(qid, [move.partition(":")[2] for move in path], errors)
+def _check_query_id_contract(raw_query: dict[str, Any], trace_query: dict[str, Any], errors: list[str]) -> None:
+    history_path = [[part[0], part[2]] for move in raw_query["moves"]
+                    if (part := move.partition(":"))[1] == ":"]
+    errors.extend(_validate_query_id(raw_query["query_id"], trace_query["max_visits_requested"], history_path,
+                                     raw_query["budget_stage"], raw_query["exec_stage"],
+                                     raw_query["continuation_depth"]))
 
 
 def _check_adoption_source(adopted: dict[str, Any], query: dict[str, Any], raw_query: dict[str, Any],
@@ -1849,6 +1947,8 @@ def _check_adoption_source(adopted: dict[str, Any], query: dict[str, Any], raw_q
         errors.append(f"raw candidate {move}: unknown or missing visits_source {source!r}")
         return
     kind, budget_stage, exec_stage = contract
+    if source == "stability_deepening" and query["probe_id"] not in ("strict", "lenient"):
+        errors.append(f"raw candidate {move}: stability_deepening cannot adopt probe {query['probe_id']}")
     location = adopted.get("response_location")
     if (raw_query.get("budget_stage"), raw_query.get("exec_stage")) != (budget_stage, exec_stage):
         errors.append(f"raw candidate {move}: visits_source {source} conflicts with the adopted query stages")
@@ -1998,7 +2098,7 @@ def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemVie
             errors.append(f"raw query {qid}: root/continuation path lengths are inconsistent")
         if raw_query["root_visits"] != query["visits"]:
             errors.append(f"raw query {qid}: root_visits differs from the trajectory query visits")
-        _check_query_id_contract(raw_query, errors)
+        _check_query_id_contract(raw_query, query, errors)
     raw_candidates = raw.get("candidates")
     if not isinstance(raw_candidates, list):
         errors.append("raw evidence candidates must be an array")
@@ -2150,6 +2250,7 @@ def verify_trajectory_record(
     require_complete_root_u: bool = False,
     check_solution_sgf: bool = False,
     raw_evidence: dict[str, Any] | None = None,
+    allow_synthetic_rule_proof: bool = False,
 ) -> list[str]:
     """Semantic read-back assertions for one TrajectoryRecord (schema validation is separate).
 
@@ -2162,6 +2263,8 @@ def verify_trajectory_record(
     history and checks its main line starts with the recommendation. ``raw_evidence`` optionally binds the
     candidate visits, adopted query ids, root move_info/root_visits source and artificial-reply disposition
     to the exporter's original handoff record rather than trusting the final trajectory alone.
+    ``allow_synthetic_rule_proof`` is a test-harness-only switch for pure sorting/judge fixtures; production
+    read-back and scoring leave it false, and record contents cannot enable it.
     """
     errors: list[str] = []
     budget_defaults = defaults
@@ -2173,6 +2276,8 @@ def verify_trajectory_record(
     _check_stage_counts(t, errors)
     _check_cancel_samples(t, errors)
     _check_candidates(t, errors, optimize, conflict_policy)
+    if not allow_synthetic_rule_proof:
+        _check_rule_proof_statuses(t, errors)
     view: ProblemView | None = None
     if problem is not None:
         view = problem_view(problem)

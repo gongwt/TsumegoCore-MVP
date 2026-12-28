@@ -77,7 +77,7 @@ class SecondLimitedR5Test(unittest.TestCase):
         self.assertTrue(self.read_back("f5-ko-ok-007", trace, raw))
 
     def test_02_equal_requirement_is_per_candidate_with_positive_exemptions(self):
-        proven = tf.candidate("aa", "kDefenderFavorableKo", "kRuleProven", source="benson_original_board",
+        proven = tf.candidate("aa", "kUnconditionalAlive", "kRuleProven", source="benson_original_board",
                               visits_strict=0, visits_lenient=0)
         ordinary = tf.candidate("bb", "kUnconditionalAlive", "kEngineEstimated", source="renamed",
                                 visits_strict=30, visits_lenient=30)
