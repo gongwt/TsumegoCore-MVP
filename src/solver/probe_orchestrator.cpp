@@ -14,11 +14,43 @@
 #include <boost/asio/this_coro.hpp>
 
 #include "common/board_state.hpp"
+#include "common/sgf_codec.hpp"
 #include "common/zobrist.hpp"
 #include "solver/tree_distiller.hpp"
 
 namespace tsumego::v1 {
 namespace {
+
+std::string FormatMoveLabelForProvenance(MoveOrPass mv) {
+    if (mv.is_pass()) {
+        return "pass";
+    }
+    const auto formatted = FormatSgfCoord(mv.to_coord());
+    return formatted.has_value() ? *formatted : "invalid";
+}
+
+std::optional<MoveOrPass> ExtractFirstReplyFromPv(
+    std::span<const MoveOrPass> pv,
+    MoveOrPass cand) noexcept {
+    if (pv.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t idx = (pv.front() == cand) ? 1U : 0U;
+    if (idx >= pv.size() || !pv[idx].is_valid()) {
+        return std::nullopt;
+    }
+    return pv[idx];
+}
+
+std::optional<MoveOrPass> ExtractChildMoveInfoFirstReply(const MoveEvalInfo& info) noexcept {
+    if (info.move.is_valid()) {
+        return info.move;
+    }
+    if (!info.pv.empty() && info.pv.front().is_valid()) {
+        return info.pv.front();
+    }
+    return std::nullopt;
+}
 
 const char* ProbeIdString(ProbeVariant variant) noexcept {
     switch (variant) {
@@ -130,7 +162,9 @@ bool IsProbeSampleSufficient(
     const FramedProbe& probe) noexcept {
     return probe.komi.probe_qualitative_enabled &&
            ev.visits >= min_candidate_visits &&
-           ev.ownership_defender.has_value();
+           ev.ownership_defender.has_value() &&
+           ev.target_ownership_mean.has_value() &&
+           std::isfinite(*ev.target_ownership_mean);
 }
 
 } // namespace
@@ -228,37 +262,166 @@ Expected<KataGoQuery, EngineError> BuildProbeKataGoQuery(
     return query;
 }
 
-std::optional<double> ComputeTargetOwnershipMean(
+TargetOwnershipEvaluation EvaluateTargetOwnership(
     const ResolvedProblemContext& ctx,
     MoveOrPass candidate_move,
     const std::array<float, kBoardIntersections>& ownership_defender) {
-    BitMask361 witness_mask;
+    TargetOwnershipEvaluation out;
     if (ctx.target.survival_semantics == SurvivalSemantics::kKeepOriginalChain) {
-        witness_mask = SanitizeMask(ctx.target.original_target_stones);
-        if (witness_mask.empty()) {
-            witness_mask = SanitizeMask(ctx.target.target_zone);
+        out.mask = SanitizeMask(ctx.target.original_target_stones);
+        if (!out.mask.empty()) {
+            out.source = WitnessMaskSource::kOriginalTargetStones;
+        } else {
+            out.mask = SanitizeMask(ctx.target.target_zone);
+            out.source = out.mask.empty() ? WitnessMaskSource::kEmpty
+                                          : WitnessMaskSource::kTargetZoneDeathFallback;
         }
     } else {
         SurvivalTracker child = ctx.survival_tracker;
         const auto step = child.play(candidate_move);
         if (step.has_value()) {
-            witness_mask = SanitizeMask(child.snapshot().attributed_zone_witness_stones);
+            out.mask = SanitizeMask(child.snapshot().attributed_zone_witness_stones);
         }
-        if (witness_mask.empty()) {
-            witness_mask = SanitizeMask(ctx.target.target_zone);
+        if (!out.mask.empty()) {
+            out.source = WitnessMaskSource::kLiveInZoneSingleStepWitness;
+        } else {
+            out.mask = SanitizeMask(ctx.target.target_zone);
+            out.source = out.mask.empty() ? WitnessMaskSource::kEmpty
+                                          : WitnessMaskSource::kTargetZoneDeathFallback;
         }
     }
 
-    const uint32_t count = witness_mask.count();
+    const uint32_t count = out.mask.count();
     if (count == 0U) {
+        return out;
+    }
+    double sum = 0.0;
+    bool valid = true;
+    ForEachPoint(out.mask, [&](uint16_t idx) {
+        const double v = static_cast<double>(ownership_defender[idx]);
+        if (!std::isfinite(v)) {
+            valid = false;
+            return;
+        }
+        sum += v;
+    });
+    if (!valid || !std::isfinite(sum)) {
+        return out;
+    }
+    out.mean = sum / static_cast<double>(count);
+    return out;
+}
+
+std::optional<double> ComputeTargetOwnershipMean(
+    const ResolvedProblemContext& ctx,
+    MoveOrPass candidate_move,
+    const std::array<float, kBoardIntersections>& ownership_defender) {
+    return EvaluateTargetOwnership(ctx, candidate_move, ownership_defender).mean;
+}
+
+namespace {
+
+[[nodiscard]] std::optional<double> MeanOnMask(
+    const BitMask361& mask,
+    const std::array<float, kBoardIntersections>& ownership_defender) noexcept {
+    const BitMask361 clean = SanitizeMask(mask);
+    const uint32_t n = clean.count();
+    if (n == 0U) {
         return std::nullopt;
     }
     double sum = 0.0;
-    ForEachPoint(witness_mask, [&](uint16_t idx) {
-        sum += static_cast<double>(ownership_defender[idx]);
+    bool ok = true;
+    ForEachPoint(clean, [&](uint16_t idx) {
+        const double v = static_cast<double>(ownership_defender[idx]);
+        if (!std::isfinite(v)) {
+            ok = false;
+            return;
+        }
+        sum += v;
     });
-    if (!std::isfinite(sum)) return std::nullopt;
-    return sum / static_cast<double>(count);
+    if (!ok || !std::isfinite(sum)) {
+        return std::nullopt;
+    }
+    return sum / static_cast<double>(n);
+}
+
+[[nodiscard]] BitMask361 ReplayPvWitnessForComparableMask(
+    const ResolvedProblemContext& ctx,
+    MoveOrPass candidate_move,
+    std::span<const MoveOrPass> pv,
+    const BitMask361& roi_mask,
+    const BitMask361& artificial_mask,
+    bool* out_valid) {
+    *out_valid = true;
+    SurvivalTracker sim = ctx.survival_tracker;
+    std::vector<MoveOrPass> fallback;
+    std::span<const MoveOrPass> line = pv;
+    if (line.empty()) {
+        fallback.push_back(candidate_move);
+        line = fallback;
+    } else if (line.front() != candidate_move) {
+        *out_valid = false;
+        return {};
+    }
+    for (const MoveOrPass mv : line) {
+        if (!mv.is_pass()) {
+            if (!mv.is_valid() || artificial_mask.test(mv.index) ||
+                (!roi_mask.empty() && !roi_mask.test(mv.index))) {
+                *out_valid = false;
+                return {};
+            }
+        }
+        if (!sim.play(mv).has_value()) {
+            *out_valid = false;
+            return {};
+        }
+    }
+    return SanitizeMask(sim.snapshot().attributed_zone_witness_stones);
+}
+
+} // namespace
+
+bool CheckSharedMaskKoFlip(
+    const ResolvedProblemContext& ctx,
+    MoveOrPass candidate_move,
+    const ProbeSampleEvidence& strict_ev,
+    const ProbeSampleEvidence& lenient_ev,
+    const SolverConfig& solver_config,
+    const BitMask361& roi_mask,
+    const BitMask361& artificial_mask) {
+    if (!strict_ev.ownership_defender.has_value() || !lenient_ev.ownership_defender.has_value()) {
+        return false;
+    }
+    BitMask361 shared_w;
+    if (ctx.target.survival_semantics == SurvivalSemantics::kKeepOriginalChain) {
+        shared_w = SanitizeMask(ctx.target.original_target_stones);
+    } else {
+        bool s_ok = false;
+        bool l_ok = false;
+        const BitMask361 sw = ReplayPvWitnessForComparableMask(
+            ctx, candidate_move, strict_ev.pv, roi_mask, artificial_mask, &s_ok);
+        const BitMask361 lw = ReplayPvWitnessForComparableMask(
+            ctx, candidate_move, lenient_ev.pv, roi_mask, artificial_mask, &l_ok);
+        if (s_ok && l_ok) {
+            shared_w = SanitizeMask(sw | lw);
+        } else {
+            SurvivalTracker child = ctx.survival_tracker;
+            if (child.play(candidate_move).has_value()) {
+                shared_w = SanitizeMask(child.snapshot().attributed_zone_witness_stones);
+            }
+        }
+    }
+    if (shared_w.empty()) {
+        return false;
+    }
+    const auto s_mean = MeanOnMask(shared_w, *strict_ev.ownership_defender);
+    const auto l_mean = MeanOnMask(shared_w, *lenient_ev.ownership_defender);
+    if (!s_mean.has_value() || !l_mean.has_value()) {
+        return false;
+    }
+    constexpr double kEps = 2e-7;
+    return (*s_mean - kEps <= solver_config.theta_ko_dead) &&
+           (*l_mean + kEps >= solver_config.theta_ko_alive);
 }
 
 boost::asio::awaitable<Expected<ProbeOrchestrationResult, BudgetTrackerError>>
@@ -544,14 +707,11 @@ RunTier1ProbeOrchestration(
         return id;
     };
 
-    auto check_ko_flip_pair = [&](const ProbeSampleEvidence& s_ev,
+    auto check_ko_flip_pair = [&](MoveOrPass mv,
+                                  const ProbeSampleEvidence& s_ev,
                                   const ProbeSampleEvidence& l_ev) noexcept -> bool {
-        if (!s_ev.target_ownership_mean.has_value() ||
-            !l_ev.target_ownership_mean.has_value()) {
-            return false;
-        }
-        return *s_ev.target_ownership_mean <= options.solver_config.theta_ko_dead &&
-               *l_ev.target_ownership_mean >= options.solver_config.theta_ko_alive;
+        return CheckSharedMaskKoFlip(
+            ctx, mv, s_ev, l_ev, options.solver_config, clean_roi, artificial_mask);
     };
 
     std::optional<uint64_t> last_valid_root_res_id;
@@ -744,10 +904,18 @@ RunTier1ProbeOrchestration(
             ev.policy_prior = SanitizePrior(info.policy_prior);
             ev.ownership_defender = info.ownership_defender;
             if (ev.ownership_defender.has_value()) {
-                ev.target_ownership_mean =
-                    ComputeTargetOwnershipMean(ctx, info.move, *ev.ownership_defender);
+                const auto eval_own =
+                    EvaluateTargetOwnership(ctx, info.move, *ev.ownership_defender);
+                ev.target_ownership_mean = eval_own.mean;
+                ev.witness_mask_source = eval_own.source;
             }
             ev.pv = info.pv;
+            ev.raw_first_reply_known = true;
+            ev.raw_first_reply = ExtractFirstReplyFromPv(info.pv, info.move);
+            ev.pv_inherited = false;
+            ev.inherited_from_query_id = std::nullopt;
+            ev.inherited_from_response_location = std::nullopt;
+            ev.saw_secondary_artificial = false;
             ev.reservation_id = outcome.reservation.id;
             ev.query_id = outcome.query.query_id;
 
@@ -992,7 +1160,7 @@ RunTier1ProbeOrchestration(
             continue;
         }
         if (has_sufficient_base_pair(b) &&
-            check_ko_flip_pair(*b.strict_evidence, *b.lenient_evidence)) {
+            check_ko_flip_pair(b.move, *b.strict_evidence, *b.lenient_evidence)) {
             any_root_flip = true;
             if (!flip_res_id.has_value()) {
                 flip_res_id = b.strict_evidence->reservation_id;
@@ -1212,30 +1380,96 @@ RunTier1ProbeOrchestration(
         ev.score_lead_defender = kr.root_score_lead_defender;
         ev.ownership_defender = kr.root_ownership_defender;
         if (ev.ownership_defender.has_value()) {
-            ev.target_ownership_mean =
-                ComputeTargetOwnershipMean(ctx, bundle.move, *ev.ownership_defender);
+            const auto eval_own =
+                EvaluateTargetOwnership(ctx, bundle.move, *ev.ownership_defender);
+            ev.target_ownership_mean = eval_own.mean;
+            ev.witness_mask_source = eval_own.source;
+        }
+        // Preserve raw best reply PV (without stripping artificial points) when refill returned move_infos.
+        ev.raw_first_reply_known = true;
+        ev.pv_inherited = false;
+        ev.inherited_from_query_id = std::nullopt;
+        ev.inherited_from_response_location = std::nullopt;
+        ev.saw_secondary_artificial = false;
+        std::vector<MoveOrPass> refill_pv;
+        if (!kr.move_infos.empty()) {
+            const MoveEvalInfo* best_reply = nullptr;
+            for (const MoveEvalInfo& info : kr.move_infos) {
+                if (best_reply == nullptr || info.visits > best_reply->visits ||
+                    (info.visits == best_reply->visits &&
+                     (info.policy_prior > best_reply->policy_prior ||
+                      (info.policy_prior == best_reply->policy_prior &&
+                       info.move.index < best_reply->move.index)))) {
+                    best_reply = &info;
+                }
+            }
+            if (best_reply != nullptr) {
+                ev.raw_first_reply = ExtractChildMoveInfoFirstReply(*best_reply);
+                const bool top_is_art =
+                    ev.raw_first_reply.has_value() && !ev.raw_first_reply->is_pass() &&
+                    artificial_mask.test(ev.raw_first_reply->to_coord());
+                if (!top_is_art) {
+                    for (const MoveEvalInfo& info : kr.move_infos) {
+                        if (&info == best_reply || info.visits == 0U) {
+                            continue;
+                        }
+                        const auto rep = ExtractChildMoveInfoFirstReply(info);
+                        if (rep.has_value() && !rep->is_pass() &&
+                            artificial_mask.test(rep->to_coord())) {
+                            ev.saw_secondary_artificial = true;
+                            break;
+                        }
+                    }
+                }
+                refill_pv.push_back(bundle.move);
+                std::vector<MoveOrPass> tail = best_reply->pv;
+                if (tail.empty() || tail.front() != best_reply->move) {
+                    if (best_reply->move.is_valid()) {
+                        tail.insert(tail.begin(), best_reply->move);
+                    }
+                }
+                refill_pv.insert(refill_pv.end(), tail.begin(), tail.end());
+            }
         }
         ev.reservation_id = res->id;
         ev.query_id = query->query_id;
 
+        auto assign_refill_evidence = [&](std::optional<ProbeSampleEvidence>& slot) {
+            if (!refill_pv.empty()) {
+                if (slot.has_value()) {
+                    ev.policy_prior = slot->policy_prior;
+                }
+                ev.pv = std::move(refill_pv);
+            } else if (slot.has_value()) {
+                ev.policy_prior = slot->policy_prior;
+                ev.pv = slot->pv;
+                if (ExtractFirstReplyFromPv(ev.pv, bundle.move).has_value()) {
+                    ev.pv_inherited = true;
+                    ev.inherited_from_query_id =
+                        (slot->pv_inherited && slot->inherited_from_query_id.has_value())
+                            ? slot->inherited_from_query_id
+                            : std::optional<std::string>(slot->query_id);
+                    ev.inherited_from_response_location =
+                        (slot->pv_inherited && slot->inherited_from_response_location.has_value())
+                            ? slot->inherited_from_response_location
+                            : std::optional<std::string>(
+                                  slot->from_single_step_refill
+                                      ? std::string("root_visits")
+                                      : ("move_infos[move=" +
+                                         FormatMoveLabelForProvenance(bundle.move) + "]"));
+                }
+            } else {
+                ev.pv.clear();
+            }
+            slot = std::move(ev);
+        };
+
         if (pv == ProbeVariant::kStrict) {
-            if (bundle.strict_evidence.has_value()) {
-                ev.policy_prior = bundle.strict_evidence->policy_prior;
-                ev.pv = bundle.strict_evidence->pv;
-            }
-            bundle.strict_evidence = std::move(ev);
+            assign_refill_evidence(bundle.strict_evidence);
         } else if (pv == ProbeVariant::kLenient) {
-            if (bundle.lenient_evidence.has_value()) {
-                ev.policy_prior = bundle.lenient_evidence->policy_prior;
-                ev.pv = bundle.lenient_evidence->pv;
-            }
-            bundle.lenient_evidence = std::move(ev);
+            assign_refill_evidence(bundle.lenient_evidence);
         } else {
-            if (bundle.equal_evidence.has_value()) {
-                ev.policy_prior = bundle.equal_evidence->policy_prior;
-                ev.pv = bundle.equal_evidence->pv;
-            }
-            bundle.equal_evidence = std::move(ev);
+            assign_refill_evidence(bundle.equal_evidence);
         }
         co_return IsProbeSampleSufficient(
             (pv == ProbeVariant::kStrict) ? *bundle.strict_evidence
@@ -1284,7 +1518,8 @@ RunTier1ProbeOrchestration(
         }
 
         if (!result.engine_path_aborted && has_sufficient_base_pair(b)) {
-            const bool flipped = check_ko_flip_pair(*b.strict_evidence, *b.lenient_evidence);
+            const bool flipped =
+                check_ko_flip_pair(b.move, *b.strict_evidence, *b.lenient_evidence);
             b.ko_flip_observed = flipped;
             b.needs_equal_probe = flipped;
             if (flipped) {
@@ -1372,7 +1607,8 @@ RunTier1ProbeOrchestration(
             b.lenient_evidence.has_value() &&
             IsProbeSampleSufficient(*b.lenient_evidence, min_visits, framed.probe(ProbeVariant::kLenient));
         if (strict_ok && lenient_ok) {
-            const bool flipped = check_ko_flip_pair(*b.strict_evidence, *b.lenient_evidence);
+            const bool flipped =
+                check_ko_flip_pair(b.move, *b.strict_evidence, *b.lenient_evidence);
             b.ko_flip_observed = flipped;
             b.needs_equal_probe = flipped;
         }

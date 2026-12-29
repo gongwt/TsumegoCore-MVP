@@ -8,10 +8,13 @@ merging, the canonical input text behind ``input_sha256``, canonical JSON hashin
 from __future__ import annotations
 
 import decimal
+import functools
 import hashlib
 import json
 import math
+import os
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -78,18 +81,23 @@ def coord_to_sgf(row: int, col: int) -> str:
     return SGF_LETTERS[col] + SGF_LETTERS[row]
 
 
+_COORD_TO_POINT = {SGF_LETTERS[c] + SGF_LETTERS[r]: (r, c) for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)}
+
+
 def sgf_to_coord(text: str) -> tuple[int, int]:
-    if not COORD_RE.fullmatch(text):
-        raise DataError(f"invalid SGF coordinate {text!r}")
-    return SGF_LETTERS.index(text[1]), SGF_LETTERS.index(text[0])
+    if isinstance(text, str):
+        point = _COORD_TO_POINT.get(text)
+        if point is not None:
+            return point
+    raise DataError(f"invalid SGF coordinate {text!r}")
 
 
 def is_coord(text: Any) -> bool:
-    return isinstance(text, str) and COORD_RE.fullmatch(text) is not None
+    return isinstance(text, str) and text in _COORD_TO_POINT
 
 
 def is_move(text: Any) -> bool:
-    return isinstance(text, str) and MOVE_RE.fullmatch(text) is not None
+    return isinstance(text, str) and (text == "pass" or text in _COORD_TO_POINT)
 
 
 def sorted_coords(points: Any) -> list[str]:
@@ -272,7 +280,7 @@ def _position_from_node(node: SgfNodeLite, *, allow_moves: bool) -> Position:
     size = 19
     sz = node.get("SZ")
     if sz:
-        if not sz[0].isdigit():
+        if re.fullmatch(r"[0-9]+", sz[0]) is None:
             raise DataError(f"SZ must be an integer, got {sz[0]!r}")
         size = int(sz[0])
     pl = node.get("PL")
@@ -285,13 +293,13 @@ def _position_from_node(node: SgfNodeLite, *, allow_moves: bool) -> Position:
     occupied: dict[tuple[int, int], str] = {}
     for ident, color in (("AB", "B"), ("AW", "W")):
         for value in node.get(ident):
-            if value == "" or not COORD_RE.fullmatch(value):
+            if value == "" or not is_coord(value):
                 raise DataError(f"{ident} contains an invalid coordinate {value!r} (SGF two-letter aa..ss expected)")
             r, c = sgf_to_coord(value)
             if occupied.setdefault((r, c), color) != color:
                 raise DataError(f"{coord_to_sgf(r, c)} is listed as both a black and a white stone")
     for value in node.get("AE"):
-        if value and COORD_RE.fullmatch(value):
+        if value and is_coord(value):
             occupied.pop(sgf_to_coord(value), None)
     black = {p for p, color in occupied.items() if color == "B"}
     white = {p for p, color in occupied.items() if color == "W"}
@@ -378,32 +386,49 @@ def problem_view(record: dict[str, Any]) -> ProblemView:
     )
 
 
+_NEIGHBORS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
+    (r, c): tuple(p for p in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)) if 0 <= p[0] < BOARD_SIZE and 0 <= p[1] < BOARD_SIZE)
+    for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)
+}
+
+
+def _has_liberty(chain: set[tuple[int, int]], occupied: set[tuple[int, int]]) -> bool:
+    return any(nb not in occupied for p in chain for nb in _NEIGHBORS[p])
+
+
+def _chain_from(pos: Position, start: tuple[int, int]) -> set[tuple[int, int]]:
+    same = pos.black if start in pos.black else pos.white
+    chain = {start}
+    stack = [start]
+    while stack:
+        for nb in _NEIGHBORS[stack.pop()]:
+            if nb in same and nb not in chain:
+                chain.add(nb)
+                stack.append(nb)
+    return chain
+
+
 def replay_move(pos: Position, seen: set, color: str, move: str) -> Position:
-    """Replay one original-board move with positional superko. Pass is exempt."""
+    """Replay one original-board move with positional superko (chinese-ogs KO_POSITIONAL). Pass is exempt."""
     if color != pos.to_play:
         raise DataError(f"wrong player for {color}[{move}]")
-    nxt = Position(19, opposite(color), pos.black.copy(), pos.white.copy())
+    nxt = Position(BOARD_SIZE, opposite(color), pos.black.copy(), pos.white.copy())
     if move == "pass":
         return nxt
     point = sgf_to_coord(move)
     if point in pos.black or point in pos.white:
         raise DataError(f"occupied move {move}")
 
-    def neighbors(p):
-        r, c = p
-        return {(i, j) for i, j in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)) if 0 <= i < 19 and 0 <= j < 19}
-
-    def surrounded(chain):
-        return all(not (neighbors(p) - nxt.black - nxt.white) for p in chain)
-
     own, enemy = (nxt.black, nxt.white) if color == "B" else (nxt.white, nxt.black)
     own.add(point)
-    for other in neighbors(point):
-        if other in enemy:
-            chain = _chain_at(nxt, other)
-            if surrounded(chain):
+    occupied = nxt.black | nxt.white
+    for nb in _NEIGHBORS[point]:
+        if nb in enemy:
+            chain = _chain_from(nxt, nb)
+            if not _has_liberty(chain, occupied):
                 enemy.difference_update(chain)
-    if surrounded(_chain_at(nxt, point)):
+                occupied.difference_update(chain)
+    if not _has_liberty(_chain_from(nxt, point), occupied):
         raise DataError(f"suicide at {move}")
     key = (frozenset(nxt.black), frozenset(nxt.white))
     if key in seen:
@@ -412,15 +437,97 @@ def replay_move(pos: Position, seen: set, color: str, move: str) -> Position:
     return nxt
 
 
-def check_catalog_labels(catalog: dict[str, Any]) -> None:
-    """Apply to schema-validated catalogs before opening a blind run."""
+def _move_sort_key(move: str) -> tuple[int, int]:
+    if move == "pass":
+        return (BOARD_SIZE, 0)
+    return sgf_to_coord(move)
+
+
+@functools.lru_cache(maxsize=2048)
+def _legal_root_moves_cached(black, white, to_play: str, origin: str, pre_moves: tuple,
+                            base_to_play: str | None, base_black, base_white,
+                            initial_ko: tuple[int, int] | None) -> frozenset[str]:
+    if origin == "kGameHistory":
+        pos = Position(BOARD_SIZE, base_to_play or "B", set(base_black), set(base_white))
+        seen = {(frozenset(pos.black), frozenset(pos.white))}
+        for color, move in pre_moves:
+            pos = replay_move(pos, seen, color, move)
+        expected = Position(BOARD_SIZE, to_play, set(black), set(white))
+        if pos != expected:
+            raise DataError("pre_moves replay does not match the final board and PL")
+    else:
+        pos = Position(BOARD_SIZE, to_play, set(black), set(white))
+        seen = {(frozenset(pos.black), frozenset(pos.white))}
+    occupied = pos.black | pos.white
+    legal = {"pass"}
+    for r in range(BOARD_SIZE):
+        for c in range(BOARD_SIZE):
+            pt = (r, c)
+            if pt in occupied or (initial_ko is not None and pt == initial_ko):
+                continue
+            move = coord_to_sgf(r, c)
+            try:
+                replay_move(pos, set(seen), pos.to_play, move)
+            except DataError:
+                continue
+            legal.add(move)
+    return frozenset(legal)
+
+
+def legal_root_moves(view: ProblemView) -> set[str]:
+    """All legal original-board root moves U (including pass) under chinese-ogs positional superko.
+
+    Raises DataError when kGameHistory pre_moves do not replay to the stated board and side to move.
+    """
+    return set(_legal_root_moves_cached(
+        frozenset(view.position.black), frozenset(view.position.white), view.position.to_play,
+        view.history_origin, tuple((c, m) for c, m in view.pre_moves),
+        view.base_position.to_play if view.base_position else None,
+        frozenset(view.base_position.black) if view.base_position else frozenset(),
+        frozenset(view.base_position.white) if view.base_position else frozenset(),
+        view.initial_ko_point))
+
+
+def check_catalog_labels(catalog: dict[str, Any], views: dict[str, ProblemView] | None = None) -> None:
+    """Label rules for schema-validated catalogs. With views, also checks gold moves and key responses replay."""
     for entry in catalog["problems"]:
+        pid = entry["problem_id"]
         moves = entry["accepted_first_moves"]
         if len({m["move"] for m in moves}) != len(moves):
-            raise DataError(f"{entry['problem_id']}: duplicate accepted move")
-        if entry["group"] == "sente_score" and (not moves or any(
+            raise DataError(f"{pid}: duplicate accepted move")
+        is_root = "root_status" in entry
+        if is_root and moves:
+            raise DataError(f"{pid}: root_status entry must have an empty accepted_first_moves list")
+        if entry["group"] == "sente_score" and not is_root and (not moves or any(
                 m.get("sente") is None or m.get("score_order") is None for m in moves)):
-            raise DataError(f"{entry['problem_id']}: missing sente/score order labels")
+            raise DataError(f"{pid}: missing sente/score order labels")
+        if views is not None and pid in views:
+            view = views[pid]
+            history = replay_history(view)
+            if not is_root:
+                u = legal_root_moves(view)
+                for m in moves:
+                    if m["move"] not in u:
+                        raise DataError(f"{pid}: accepted first move {m['move']!r} is not a legal root move on the input")
+            for m in moves:
+                replies = m.get("key_responses") or []
+                if not replies:
+                    continue
+                seen = set(history)
+                pos = replay_move(view.position, seen, view.position.to_play, m["move"])
+                expected_color = opposite(view.position.to_play)
+                last_two = [m["move"]]
+                for index, cm in enumerate(replies):
+                    if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
+                        raise DataError(f"{pid}: invalid key_responses entry at {index}")
+                    c, mv = cm
+                    if c != expected_color:
+                        raise DataError(f"{pid}: key_responses colors must alternate starting with {expected_color}")
+                    if last_two == ["pass", "pass"]:
+                        raise DataError(f"{pid}: key_responses has a move after two passes")
+                    pos = replay_move(pos, seen, c, mv)
+                    expected_color = opposite(expected_color)
+                    last_two = (last_two + [mv])[-2:]
     if catalog["dataset"] == "blind_500":
         counts = {}
         for entry in catalog["problems"]:
@@ -440,43 +547,155 @@ def replay_history(view: ProblemView) -> set:
     return seen
 
 
+def _check_solution_marks(node: SgfNodeLite) -> None:
+    for prop in node.props:
+        if prop.ident in ("SQ", "TR", "MA"):
+            for value in prop.values:
+                if not is_coord(value):
+                    raise DataError(f"{prop.ident} contains invalid SGF coordinate {value!r}")
+            if len(set(prop.values)) != len(prop.values):
+                raise DataError(f"duplicate coordinate within {prop.ident}")
+        elif prop.ident == "LB":
+            seen: set[str] = set()
+            for value in prop.values:
+                coord, sep, _text = value.partition(":")
+                if not sep or not is_coord(coord):
+                    raise DataError(f"LB value {value!r} must have '<coord>:<text>' format")
+                if coord in seen:
+                    raise DataError(f"duplicate LB coordinate {coord}")
+                seen.add(coord)
+
+
 def solution_lines(view: ProblemView, sgf: str) -> list[list[list[str]]]:
-    """Validate every variation against the original position and its full history."""
+    """Validate every variation against the original position and its full history.
+
+    SGF pass follows src/common/sgf_codec.cpp on 19x19: empty ``B[]``/``W[]`` and legacy ``B[tt]``/``W[tt]``.
+    """
     root, _ = parse_sgf(sgf)
     if _position_from_node(root, allow_moves=False) != view.position:
         raise DataError("solution SGF root differs from the problem")
+    _check_solution_marks(root)
     seen = replay_history(view)
-    pending = [(node, view.position, seen, []) for node in reversed(root.children)]
+    pending = [(node, view.position, seen, [], []) for node in reversed(root.children)]
     lines = []
     while pending:
-        node, pos, history, prefix = pending.pop()
+        node, pos, history, prefix, last_moves = pending.pop()
         if any(node.get(prop) for prop in ("AB", "AW", "AE", "PL", "SZ")):
             raise DataError("setup or PL inside a solution variation")
-        moves = [(p.ident, m or "pass") for p in node.props if p.ident in ("B", "W") for m in p.values]
+        _check_solution_marks(node)
+        moves = [(p.ident, m) for p in node.props if p.ident in ("B", "W") for m in p.values]
         if len(moves) != 1:
             raise DataError("expected one move per solution node")
-        color, move = moves[0]
+        color, raw_move = moves[0]
+        if raw_move in ("", "tt"):
+            move = "pass"
+        elif is_coord(raw_move):
+            move = raw_move
+        else:
+            raise DataError(f"invalid solution SGF move {raw_move!r}")
         if not prefix and view.initial_ko_point is not None and move == coord_to_sgf(*view.initial_ko_point):
             raise DataError("solution violates initial ko")
-        if len(prefix) >= 2 and prefix[-1][1] == prefix[-2][1] == "pass":
+        if last_moves == ["pass", "pass"]:
             raise DataError("move after two passes")
         branch = history.copy()
         nxt = replay_move(pos, branch, color, move)
         line = prefix + [[color, move]]
+        next_last = (last_moves + [move])[-2:]
         if not node.children:
             lines.append(line)
-        pending.extend((child, nxt, branch, line) for child in reversed(node.children))
+        pending.extend((child, nxt, branch, line, next_last) for child in reversed(node.children))
     return lines
 
 
-def problem_keys(view: ProblemView) -> tuple[str, str]:
-    """(isomorphism key, layout-only key) for a problem."""
-    target: set[tuple[int, int]] = set(view.target_zone)
-    if view.target_coord is not None:
-        target.update(_chain_at(view.position, view.target_coord))
+def synthesized_local_target_zone(view: ProblemView) -> set[tuple[int, int]]:
+    """Python equivalent of topology_analyzer.cpp SynthesizeLocalTargetZone for an explicit target_coord."""
+    if view.target_coord is None:
+        return set(view.target_zone)
     pos = view.position
-    return (isomorphism_key(pos.black, pos.white, pos.to_play, target),
+    occupied = pos.black | pos.white
+    target = _chain_at(pos, view.target_coord)
+    defender = pos.black if view.target_coord in pos.black else pos.white
+    attacker = pos.white if defender is pos.black else pos.black
+
+    def liberties(chain: set[tuple[int, int]]) -> set[tuple[int, int]]:
+        return {nb for point in chain for nb in _NEIGHBORS[point] if nb not in occupied}
+
+    zone = target | liberties(target)
+    empty_regions: list[set[tuple[int, int]]] = []
+    unseen = set((r, c) for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)) - occupied
+    open_exterior: set[tuple[int, int]] = set()
+    while unseen:
+        seed = unseen.pop()
+        region = {seed}
+        stack = [seed]
+        while stack:
+            for nb in _NEIGHBORS[stack.pop()]:
+                if nb in unseen:
+                    unseen.remove(nb)
+                    region.add(nb)
+                    stack.append(nb)
+        empty_regions.append(region)
+        if len(region) >= 25:
+            open_exterior.update(region)
+    for region in empty_regions:
+        if len(region) >= 25:
+            continue
+        border = {nb for point in region for nb in _NEIGHBORS[point] if nb in defender}
+        if border & target:
+            zone.update(region)
+    seen_chains: set[tuple[int, int]] = set()
+    for point in sorted(attacker):
+        if point in seen_chains:
+            continue
+        chain = _chain_from(pos, point)
+        seen_chains.update(chain)
+        libs = liberties(chain)
+        if not libs & open_exterior and len(chain) <= 8 and len(libs) <= 3 \
+                and any(nb in zone for stone in chain for nb in _NEIGHBORS[stone]):
+            zone.update(chain | libs)
+    return zone
+
+
+def target_chain_points(view: ProblemView) -> set[tuple[int, int]]:
+    """Whole-chain target points used by D4 + color-swap isomorphism keys (D10 / K6)."""
+    pos = view.position
+    occupied = pos.black | pos.white
+    target: set[tuple[int, int]] = set()
+    if view.target_coord is not None:
+        return _chain_at(pos, view.target_coord)
+    for point in view.target_zone:
+        if point in occupied:
+            target.update(_chain_at(pos, point))
+    if not target and view.target_zone:
+        target.update(view.target_zone)
+    return target
+
+
+def problem_keys(view: ProblemView) -> tuple[str, str]:
+    """(isomorphism key, layout-only key) for a problem, keyed on whole target chains."""
+    pos = view.position
+    return (isomorphism_key(pos.black, pos.white, pos.to_play, target_chain_points(view)),
             layout_key(pos.black, pos.white, pos.to_play))
+
+
+def translation_key(view: ProblemView) -> str:
+    """Pure-translation layout+whole-target key (no D4 rotation/reflection), a review lead only (D10).
+
+    Two shapes related by a shift without rotation or reflection share this key. Translation can change
+    edge/corner semantics, so callers must report groups for review rather than treat them as collisions.
+    """
+    pos = view.position
+    stones = sorted(pos.black | pos.white)
+    if not stones:
+        return "empty"
+    anchor_r = min(r for r, _ in stones)
+    anchor_c = min(c for _, c in stones)
+    target = target_chain_points(view)
+
+    def rel(points: set[tuple[int, int]]) -> str:
+        return ",".join(f"{r - anchor_r},{c - anchor_c}" for r, c in sorted(points))
+
+    return f"B:{rel(pos.black)};W:{rel(pos.white)};X:{pos.to_play};T:{rel(target)}"
 
 
 def effective_budget(record: dict[str, Any], defaults: dict[str, int] | None = None) -> dict[str, int]:
@@ -533,6 +752,8 @@ def canonical_input_text(record: dict[str, Any], defaults: dict[str, int] | None
         f"optimize_sente_and_score={'true' if record.get('optimize_sente_and_score', True) else 'false'}",
     ]
     budget = effective_budget(record, defaults)
+    if set(budget) != set(BUDGET_KEYS) or any(type(v) is not int for v in budget.values()):
+        raise DataError("effective budget fields must be the seven integer-literal budget values")
     lines += [f"budget.{key}={budget[key]}" for key in BUDGET_KEYS]
     return "\n".join(lines) + "\n"
 
@@ -542,6 +763,35 @@ def input_sha256(record: dict[str, Any], defaults: dict[str, int] | None = None)
 
 
 # ---- hashing -----------------------------------------------------------------------------------
+def os_path_key(path: str | Path) -> str:
+    """Canonical path key for collision guards (case-folded on Windows)."""
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def same_file_identity(a: str | Path, b: str | Path) -> bool:
+    """Compare normalized paths first, then device/inode identity for hard-link and alias paths."""
+    if os_path_key(a) == os_path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def check_output_file_collisions(outputs: list[str | Path], protected: list[str | Path]) -> None:
+    """Fail before creating, unlinking or writing any output that aliases an input or another output."""
+    out_paths = [Path(p) for p in outputs]
+    protected_paths = [Path(p) for p in protected]
+    for output in out_paths:
+        for source in protected_paths:
+            if same_file_identity(output, source):
+                raise DataError(f"output path {output} aliases protected input {source} by path or file identity")
+    for index, output in enumerate(out_paths):
+        for other in out_paths[index + 1:]:
+            if same_file_identity(output, other):
+                raise DataError(f"output paths {output} and {other} alias one another by path or file identity")
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -785,34 +1035,40 @@ def load_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant, parse_float=_finite_float)
 
 
-def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
-    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines.
+def parse_jsonl_bytes(data: bytes, label: str) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """Yield (line_no, raw_line_without_eol, object) from already-read bytes.
 
-    Refuses the non-finite constants and any number that overflows to an infinity: nothing downstream may
-    count such a value, and a percentile does not look at every sample."""
-    data = Path(path).read_bytes()
+    Refuses BOM, blank lines, invalid UTF-8, non-finite constants and floats overflowing a double."""
     if data.startswith(b"\xef\xbb\xbf"):
-        raise DataError(f"{path}: UTF-8 BOM is not allowed")
+        raise DataError(f"{label}: UTF-8 BOM is not allowed")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise DataError(f"{path}: not valid UTF-8 ({exc})") from exc
+        raise DataError(f"{label}: not valid UTF-8 ({exc})") from exc
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     for number, raw in enumerate(lines, 1):
         line = raw[:-1] if raw.endswith("\r") else raw
         if not line.strip():
-            raise DataError(f"{path}:{number}: blank line")
+            raise DataError(f"{label}:{number}: blank line")
         try:
             obj = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except json.JSONDecodeError as exc:
-            raise DataError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+            raise DataError(f"{label}:{number}: invalid JSON: {exc.msg}") from exc
         except ValueError as exc:  # _finite_float: the constant is a DataError already
-            raise DataError(f"{path}:{number}: {exc}") from exc
+            raise DataError(f"{label}:{number}: {exc}") from exc
         if not isinstance(obj, dict):
-            raise DataError(f"{path}:{number}: each line must be a JSON object")
+            raise DataError(f"{label}:{number}: each line must be a JSON object")
         yield number, line, obj
+
+
+def iter_jsonl(path: str | Path) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """Yield (line_no, raw_line_without_eol, object). UTF-8 without BOM, LF or CRLF, no blank lines.
+
+    Refuses the non-finite constants and any number that overflows to an infinity: nothing downstream may
+    count such a value, and a percentile does not look at every sample."""
+    return parse_jsonl_bytes(Path(path).read_bytes(), str(path))
 
 
 def dump_json_line(obj: Any) -> bytes:
@@ -882,9 +1138,12 @@ def parse_katago_override_settings(value: str) -> dict[str, float]:
         if not sep:
             raise DataError(f"overrideSettings entry {part!r} has no '='")
         try:
-            out[key.strip()] = float(raw.strip())
+            value = float(raw.strip())
         except ValueError as exc:
             raise DataError(f"overrideSettings entry {part!r} is not numeric") from exc
+        if not math.isfinite(value) or not key.strip():
+            raise DataError(f"overrideSettings entry {part!r} must have a non-empty key and a finite value")
+        out[key.strip()] = value
     return out
 
 
@@ -916,9 +1175,15 @@ def _check_stage_counts(t: dict[str, Any], errors: list[str]) -> None:
     for stage, count in expected.items():
         if by_stage.get(stage, 0) != count:
             errors.append(f"budget_stats: {stage}={count} but query_diagnostics has {by_stage.get(stage, 0)} records")
+    budget = t["effective_budget"]
+    for label, count, cap in (("focus_and_refill", stats["focus_and_refill_queries"], budget["max_focus_queries"]),
+                              ("tier2", stats["tier2_queries"], budget["max_tier2_queries"]),
+                              ("fallback", stats["fallback_queries"], budget["max_fallback_queries"])):
+        if count > cap:
+            errors.append(f"budget_stats: {label}={count} exceeds its stage cap {cap} in effective_budget")
     used = sum(expected.values())
-    if used > t["effective_budget"]["total_query_budget"]:
-        errors.append(f"budget_stats: stages sum to {used}, exceeding total_query_budget {t['effective_budget']['total_query_budget']}")
+    if used > budget["total_query_budget"]:
+        errors.append(f"budget_stats: stages sum to {used}, exceeding total_query_budget {budget['total_query_budget']}")
     if len(t["query_diagnostics"]) != used:
         errors.append(f"query_diagnostics has {len(t['query_diagnostics'])} records but budget_stats sums to {used}")
     ids = [q["query_id"] for q in t["query_diagnostics"]]
@@ -1265,38 +1530,781 @@ def _check_candidates(
             errors.append(f"query {q['query_id']}: rules_overridden must match completion_reason")
 
 
+def _check_original_line(view: ProblemView, line: list[list[str]], label: str, errors: list[str]) -> None:
+    try:
+        history = replay_history(view)
+    except DataError as exc:
+        errors.append(f"{label}: input history cannot be replayed: {exc}")
+        return
+    pos = view.position
+    last_two = [move for _color, move in view.pre_moves[-2:]]
+    for index, item in enumerate(line):
+        if not isinstance(item, list) or len(item) != 2 or item[0] not in ("B", "W") or not is_move(item[1]):
+            errors.append(f"{label}: invalid colored move at index {index}")
+            return
+        color, move = item
+        if last_two == ["pass", "pass"]:
+            errors.append(f"{label}: move after two passes")
+            return
+        if index == 0 and view.initial_ko_point is not None and move == coord_to_sgf(*view.initial_ko_point):
+            errors.append(f"{label}: move violates initial ko")
+            return
+        try:
+            pos = replay_move(pos, history, color, move)
+        except DataError as exc:
+            errors.append(f"{label}: original-board replay failed at ply {index + 1}: {exc}")
+            return
+        last_two = (last_two + [move])[-2:]
+
+
+def _check_rule_proof_statuses(t: dict[str, Any], errors: list[str]) -> None:
+    def supported(status: str) -> bool:
+        return status == "kUnconditionalAlive" or (status == "kDead" and t["survival_semantics"] == "kKeepOriginalChain")
+
+    for candidate in t["best_moves"] + t["unresolved_moves"]:
+        if candidate["evidence_level"] == "kRuleProven" and not supported(candidate["status"]):
+            errors.append(f"candidate {candidate['move']}: production rule proof cannot establish {candidate['status']} "
+                          f"under {t['survival_semantics']}")
+    if not t["entered_move_selection"] and t["stop_reason"] == "kRuleTerminated" \
+            and t["evidence_level"] == "kRuleProven" and not supported(t["best_status"]):
+        errors.append(f"root rule proof cannot establish {t['best_status']} under {t['survival_semantics']}")
+
+
+def _candidate_requires_equal(candidate: dict[str, Any]) -> bool:
+    return candidate["evidence_level"] == "kEngineEstimated" and candidate["status"] in (
+        "kDefenderFavorableKo", "kDefenderUnfavorableKo")
+
+
+def _check_candidate_query_evidence(t: dict[str, Any], view: ProblemView | None, errors: list[str],
+                                    raw_evidence: dict[str, Any] | None = None) -> None:
+    minimum = t["effective_budget"]["min_candidate_visits"]
+    for candidate in t["best_moves"]:
+        if _candidate_requires_equal(candidate) and candidate["visits_equal"] is None:
+            errors.append(f"candidate {candidate['move']}: visits_equal is null for an estimated ko result")
+        if candidate["evidence_level"] != "kEngineEstimated":
+            continue
+        for field in ("visits_strict", "visits_lenient"):
+            if candidate[field] < minimum:
+                errors.append(f"candidate {candidate['move']}: {field}={candidate[field]} is below "
+                              f"min_candidate_visits={minimum} for an estimated result")
+        if candidate["visits_equal"] is not None and candidate["visits_equal"] < minimum:
+            errors.append(f"candidate {candidate['move']}: visits_equal={candidate['visits_equal']} is below "
+                          f"min_candidate_visits={minimum} for an estimated result")
+    if view is None or raw_evidence is not None:
+        return
+    prefix = [list(item) for item in view.pre_moves]
+    queries = t["query_diagnostics"]
+    for candidate in t["best_moves"]:
+        for probe, field in (("strict", "visits_strict"), ("lenient", "visits_lenient"), ("equal", "visits_equal")):
+            expected = candidate[field]
+            if expected is None or (probe == "equal" and t["ko_diagnostic"]["involved"]):
+                continue
+            candidate_queries: list[dict[str, Any]] = []
+            for query in queries:
+                parsed = _parse_production_query_id(query["query_id"])
+                if parsed is None or parsed["kind"] not in ("refill", "stab", "fb") or query["probe_id"] != probe \
+                        or query["history_path"][:len(prefix)] != prefix:
+                    continue
+                continuation = query["history_path"][len(prefix):]
+                if continuation and continuation[0][1] == candidate["move"]:
+                    candidate_queries.append(query)
+            if len(candidate_queries) == 1 and candidate_queries[0]["visits"] != expected:
+                errors.append(f"candidate {candidate['move']}: {field}={expected} differs from the unique single-step "
+                              f"{probe} query visits={candidate_queries[0]['visits']}")
+
+
+_PRODUCTION_QUERY_RE = re.compile(
+    r"^g(?P<generation>\d+)_(?P<kind>root|refill|stab|fb|t2|ko_ans|ko_ign|sente|sente_ref)_"
+    r"(?P<probe>strict|lenient|equal)(?P<rest>.*)$")
+_QUERY_STAGE_CONTRACT = {
+    "root": ("root_probe", "tier1_probes"),
+    "refill": ("focus_refill", "tier1_probes"),
+    "stab": ("tier2", "stability_deepening"),
+    "fb": ("fallback", "fallback_sweep"),
+    "t2": ("tier2", "tier2_verification"),
+    "ko_ans": ("tier2", "classification_and_ko_sente"),
+    "ko_ign": ("tier2", "classification_and_ko_sente"),
+    "sente": ("tier2", "classification_and_ko_sente"),
+    "sente_ref": ("tier2", "classification_and_ko_sente"),
+}
+
+
+def _move_ordinal(move: str) -> int:
+    if move == "pass":
+        return BOARD_SIZE * BOARD_SIZE
+    row, col = sgf_to_coord(move)
+    return row * BOARD_SIZE + col
+
+
+def _parse_production_query_id(qid: Any) -> dict[str, Any] | None:
+    if not isinstance(qid, str):
+        return None
+    match = _PRODUCTION_QUERY_RE.fullmatch(qid)
+    if match is None:
+        return None
+    kind = match.group("kind")
+    candidate = None
+    if kind != "root":
+        marker = "_c" if kind == "t2" else "_m"
+        ordinal_match = re.search(rf"{marker}(\d+)(?:_|$)", match.group("rest"))
+        if ordinal_match is None:
+            raise DataError(f"production query {qid}: missing {marker}<ordinal> candidate binding")
+        candidate = int(ordinal_match.group(1))
+        if candidate > BOARD_SIZE * BOARD_SIZE:
+            raise DataError(f"production query {qid}: candidate ordinal {candidate} exceeds the board/pass range")
+    return {"generation": int(match.group("generation")), "kind": kind, "probe": match.group("probe"),
+            "candidate_ordinal": candidate}
+
+
+def _parse_query_binding_suffix(qid: str) -> tuple[int, str] | None:
+    v_pos = qid.rfind("_v")
+    if v_pos < 0:
+        return None
+    tail = qid[v_pos + 2:]
+    h_pos = tail.find("_h")
+    if h_pos <= 0 or h_pos + 2 >= len(tail):
+        return None
+    digits = tail[:h_pos]
+    hex_text = tail[h_pos + 2:]
+    if not digits.isascii() or not digits.isdigit() or len(hex_text) != 8 \
+            or any(ch not in "0123456789abcdef" for ch in hex_text):
+        return None
+    visits = int(digits)
+    if visits > 1000000000:
+        return None
+    return visits, qid[v_pos:]
+
+
+def _expected_query_binding_suffix(max_visits: int, history_path: list[list[str]]) -> str:
+    effective_visits = max(1, max_visits)
+    values = [effective_visits, len(history_path)]
+    for color, move in history_path:
+        values.extend(({"B": 1, "W": 2}[color], _move_ordinal(move)))
+    fnv = 2166136261
+    for value in values:
+        for byte in struct.pack("<I", value):
+            fnv = ((fnv ^ byte) * 16777619) & 0xFFFFFFFF
+    return f"_v{effective_visits}_h{fnv:08x}"
+
+
+def _validate_query_id(qid: Any, max_visits: int, history_path: list[list[str]],
+                       budget_stage: str, exec_stage: str | None = None,
+                       continuation_depth: int | None = None, check_continuation: bool = True,
+                       probe_id: str | None = None) -> list[str]:
+    errors: list[str] = []
+    try:
+        production = _parse_production_query_id(qid)
+    except DataError as exc:
+        return [str(exc)]
+    if production is not None:
+        kind = production["kind"]
+        expected_stages = _QUERY_STAGE_CONTRACT[kind]
+        if budget_stage != expected_stages[0] or (exec_stage is not None and exec_stage != expected_stages[1]):
+            errors.append(f"query {qid}: production kind {kind} conflicts with budget/execution stage")
+        if probe_id is not None and probe_id != production["probe"]:
+            errors.append(f"query {qid}: encoded probe {production['probe']} differs from actual probe_id={probe_id}")
+        if kind == "stab" and production["probe"] not in ("strict", "lenient"):
+            errors.append(f"query {qid}: stability_deepening permits only strict/lenient probes")
+        allowed_probes = {"sente": ("strict", "lenient"), "sente_ref": ("strict", "lenient"),
+                          "ko_ans": ("equal",), "ko_ign": ("equal",)}
+        if kind in allowed_probes and production["probe"] not in allowed_probes[kind]:
+            errors.append(f"query {qid}: production kind {kind} permits only {allowed_probes[kind]}, "
+                          f"not {production['probe']}")
+        if check_continuation:
+            depth = len(history_path) if continuation_depth is None else continuation_depth
+            if depth > len(history_path):
+                errors.append(f"query {qid}: continuation_depth exceeds the full history length")
+                depth = len(history_path)
+            continuation = history_path[len(history_path) - depth:]
+            if kind == "root" and depth != 0:
+                errors.append(f"query {qid}: root request must have no continuation")
+            if kind in ("refill", "stab", "fb") and depth != 1:
+                errors.append(f"query {qid}: {kind} request requires exactly one continuation move")
+            if kind == "t2" and depth < 2:
+                errors.append(f"query {qid}: tier2 request requires at least candidate and reply")
+            minimum_aux_depth = {"ko_ans": 4, "ko_ign": 4, "sente": 2, "sente_ref": 3}.get(kind)
+            if minimum_aux_depth is not None and depth < minimum_aux_depth:
+                errors.append(f"query {qid}: {kind} requires continuation_depth >= {minimum_aux_depth}")
+            if kind != "root":
+                if not continuation:
+                    errors.append(f"query {qid}: production request ID requires a candidate continuation")
+                elif _move_ordinal(continuation[0][1]) != production["candidate_ordinal"]:
+                    errors.append(f"query {qid}: encoded candidate ordinal {production['candidate_ordinal']} differs from "
+                                  f"continuation move {continuation[0][1]} "
+                                  f"(ordinal {_move_ordinal(continuation[0][1])})")
+        suffix = _parse_query_binding_suffix(qid)
+        if suffix is None:
+            errors.append(f"query {qid}: production request has a missing or malformed FNV binding suffix")
+        else:
+            tagged_visits, tagged_suffix = suffix
+            v_pos = qid.rfind("_v")
+            base = f"g{production['generation']}_{kind}_{production['probe']}"
+            prefix = qid[:v_pos]
+            remainder = prefix[len(base):]
+            ordinal = production["candidate_ordinal"]
+            patterns = {
+                "root": r"_r\d+", "refill": rf"_m{ordinal}_r\d+",
+                "t2": rf"_c{ordinal}_p\d+_s\d+_r\d+",
+            }
+            pattern = patterns.get(kind, rf"_m{ordinal}_r\d+_\d+")
+            if re.fullmatch(pattern, remainder) is None:
+                errors.append(f"query {qid}: malformed production generation/kind/reservation fields")
+    else:
+        suffix = _parse_query_binding_suffix(qid) if isinstance(qid, str) else None
+    if suffix is not None:
+        tagged_visits, tagged_suffix = suffix
+        expected_suffix = _expected_query_binding_suffix(max_visits, history_path)
+        if max_visits != tagged_visits or tagged_suffix != expected_suffix:
+            errors.append(f"query {qid}: max_visits/history_path differs from its FNV binding suffix; "
+                          f"expected {expected_suffix}")
+    return errors
+
+
+def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+    for q in t["query_diagnostics"]:
+        qid = q.get("query_id")
+        komi = q.get("calibrated_komi")
+        if not _finite_number(komi):
+            errors.append(f"query {qid}: calibrated_komi must be a finite number")
+        elif abs(komi * 2 - round(komi * 2)) > 1e-9:
+            errors.append(f"query {qid}: calibrated_komi must be an integer or half-integer (0.5 step)")
+        hp = q.get("history_path")
+        if not isinstance(hp, list):
+            continue
+        if view is None or view.history_origin == "kKoOnlyWithoutHistory":
+            errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
+                                             check_continuation=False, probe_id=q["probe_id"]))
+            continue
+        initial_color = (view.base_position.to_play if view.base_position else "B") \
+            if view.history_origin == "kGameHistory" else view.position.to_play
+        color = initial_color
+        for item in hp:
+            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("B", "W"):
+                errors.append(f"query {qid}: history_path contains an invalid colored move")
+                break
+            if item[0] != color:
+                errors.append(f"query {qid}: history_path colors must alternate starting with {initial_color}")
+                break
+            color = opposite(color)
+        errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
+                                         continuation_depth=len(hp) - len(view.pre_moves), probe_id=q["probe_id"]))
+    if view is not None and t.get("target_chains") is not None:
+        occupied = view.position.black | view.position.white
+        bad = [p for p in t["target_chains"] if isinstance(p, str) and is_coord(p) and sgf_to_coord(p) not in occupied]
+        if bad:
+            errors.append(f"target_chains contains points not occupied on the original board: {sorted(bad)[:5]}")
+    branches = t.get("tier2_branches") or []
+    if not t.get("entered_move_selection") and branches:
+        errors.append("entered_move_selection=false requires no tier2_branches")
+        return
+    ledger_moves = {c.get("move") for c in (t.get("best_moves") or []) + (t.get("unresolved_moves") or [])
+                    if isinstance(c, dict)} | {u.get("move") for u in (t.get("unchecked_candidates") or [])
+                                                if isinstance(u, dict)}
+    history_prefix = [list(item) for item in view.pre_moves] if view is not None else []
+    for b in branches:
+        if not isinstance(b, dict):
+            continue
+        root_candidate = b.get("root_candidate")
+        if root_candidate not in ledger_moves:
+            errors.append(f"tier2 branch root_candidate {root_candidate} is not in the root candidate ledger")
+        line = b.get("line")
+        if not isinstance(line, list):
+            continue
+        if not line:
+            errors.append(f"tier2 branch {root_candidate} must contain its root candidate as the first move")
+            continue
+        prev: str | None = None
+        for cm in line:
+            if not isinstance(cm, list) or len(cm) != 2 or cm[0] not in ("B", "W"):
+                errors.append(f"tier2 branch {root_candidate} has an invalid line colored move")
+                break
+            if prev is not None and cm[0] == prev:
+                errors.append(f"tier2 branch {root_candidate} line colors do not alternate")
+                break
+            prev = cm[0]
+        if line[0][1] != root_candidate:
+            errors.append(f"tier2 branch root_candidate {root_candidate} differs from the line's first move "
+                          f"{line[0][1]}")
+        reached = b.get("reached_plies")
+        if reached != len(line) - 1:
+            errors.append(f"tier2 branch {root_candidate}: reached_plies={reached} does not equal line depth "
+                          f"{len(line) - 1}")
+        maximum = t["effective_budget"]["tier2_max_plies"]
+        if isinstance(reached, int) and reached > maximum:
+            errors.append(f"tier2 branch {root_candidate}: reached_plies={reached} exceeds tier2_max_plies={maximum}")
+        if b.get("branch_stop_reason") == "kInsufficientEvidence":
+            for candidate in t["best_moves"]:
+                if candidate["move"] == root_candidate and candidate["evidence_level"] == "kEngineEstimated":
+                    errors.append(f"kInsufficientEvidence branch {root_candidate} cannot support an estimated defined result")
+            has_rule_proof = any(c["move"] == root_candidate and c["evidence_level"] == "kRuleProven"
+                                 for c in t["best_moves"])
+            if view is not None and not has_rule_proof:
+                matching = [q for q in t["query_diagnostics"]
+                            if q["stage"] in ("root_probe", "focus_refill", "tier2", "fallback")
+                            and (q["history_path"][len(history_prefix):] == line
+                                 or (q["stage"] == "root_probe" and not q["history_path"][len(history_prefix):]))]
+                if not matching:
+                    errors.append(f"kInsufficientEvidence branch {root_candidate}: no matching deepening query path")
+        if view is not None:
+            _check_original_line(view, line, f"tier2 branch {root_candidate}", errors)
+    if view is not None:
+        prefix = history_prefix
+        for query in t["query_diagnostics"]:
+            path = query["history_path"]
+            if path[:len(prefix)] != prefix:
+                continue
+            _check_original_line(view, path[len(prefix):], f"query {query['query_id']} history_path", errors)
+        for candidate in t["best_moves"] + t["unresolved_moves"]:
+            pv = candidate["pv"]
+            if pv and pv[0] != candidate["move"]:
+                errors.append(f"candidate {candidate['move']}: pv first move is {pv[0]}")
+            color = view.position.to_play
+            line = []
+            for move in pv:
+                line.append([color, move])
+                color = opposite(color)
+            _check_original_line(view, line, f"candidate {candidate['move']} pv", errors)
+
+
+def _expected_first_reply(info: dict[str, Any], continuation_depth: int) -> str | None:
+    pv = info.get("pv") or []
+    if continuation_depth == 0:
+        if pv and pv[0] == info.get("move"):
+            return pv[1] if len(pv) > 1 else None
+        return pv[0] if pv else None
+    return info.get("move") or (pv[0] if pv else None)
+
+
+def _check_adopted_reply(adopted: dict[str, Any], raw_query: dict[str, Any], move: str,
+                         continuation_depth: int, inherited: bool, location: str | None,
+                         errors: list[str]) -> None:
+    if adopted.get("raw_first_reply") is None and adopted.get("effective_first_reply") is None \
+            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial") \
+            and adopted.get("effective_pv") is None:
+        return
+    if location == "root_visits":
+        reply = adopted.get("effective_first_reply") if inherited else adopted.get("raw_first_reply")
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == reply), None)
+    else:
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
+    if info is None:
+        no_reply = adopted.get("raw_first_reply") is None and adopted.get("effective_first_reply") is None \
+            and not adopted.get("effective_top_reply_is_artificial") and not adopted.get("top_reply_is_artificial")
+        if location == "root_visits" and no_reply:
+            effective_pv = adopted.get("effective_pv")
+            if effective_pv is not None and effective_pv != [move]:
+                errors.append(f"raw candidate {move}: response has no reply but effective_pv extends beyond the candidate")
+            return
+        errors.append(f"raw candidate {move}: cannot verify first reply without the response move_info")
+        return
+    expected = _expected_first_reply(info, continuation_depth)
+    first_source = adopted.get("first_reply_source", "raw_response")
+    if first_source in ("raw_response", "inherited_from_prior_probe") \
+            and info.get("raw_first_reply") != expected:
+        errors.append(f"raw candidate {move}: wire raw_first_reply {info.get('raw_first_reply')!r} differs from "
+                      f"the response continuation {expected!r}")
+    if not inherited and adopted.get("raw_first_reply") != expected:
+        errors.append(f"raw candidate {move}: raw_first_reply {adopted.get('raw_first_reply')!r} differs from "
+                      f"the response continuation {expected!r}")
+    if "effective_first_reply" in adopted and adopted["effective_first_reply"] != expected:
+        errors.append(f"raw candidate {move}: effective_first_reply differs from the response continuation")
+    if "effective_top_reply_is_artificial" in adopted \
+            and adopted["effective_top_reply_is_artificial"] != info.get("is_artificial_reply"):
+        errors.append(f"raw candidate {move}: effective_top_reply_is_artificial differs from the response")
+    if first_source == "raw_response" and adopted.get("top_reply_is_artificial") != info.get("is_artificial_reply"):
+        errors.append(f"raw candidate {move}: top_reply_is_artificial differs from the response")
+    effective_pv = adopted.get("effective_pv")
+    if effective_pv is not None:
+        if not isinstance(effective_pv, list) or any(not isinstance(m, str) for m in effective_pv):
+            errors.append(f"raw candidate {move}: effective_pv must be a string array")
+            return
+        wire_pv = info.get("pv") or []
+        if location == "root_visits":
+            suffix = [] if expected is None else [expected]
+            suffix += list(wire_pv[1:] if wire_pv and wire_pv[0] == expected else wire_pv)
+            expected_pv = [move] + suffix
+        else:
+            expected_pv = list(wire_pv)
+        if effective_pv != expected_pv:
+            errors.append(f"raw candidate {move}: effective_pv differs from the source response PV")
+        if adopted.get("effective_first_reply") is not None \
+                and adopted.get("effective_first_reply") not in effective_pv:
+            errors.append(f"raw candidate {move}: effective_first_reply is absent from effective_pv")
+        if not effective_pv and adopted.get("effective_first_reply") is not None:
+            errors.append(f"raw candidate {move}: effective_first_reply must be null for an empty effective_pv")
+
+
+_ADOPTION_SOURCE_CONTRACT = {
+    "root_move_info": ("move_info", "root_probe", "tier1_probes"),
+    "focus_refill_single_step": ("root_visits", "focus_refill", "tier1_probes"),
+    "stability_deepening": ("root_visits", "tier2", "stability_deepening"),
+    "fallback_single_step": ("root_visits", "fallback", "fallback_sweep"),
+}
+
+
+def _check_query_id_contract(raw_query: dict[str, Any], trace_query: dict[str, Any], errors: list[str]) -> None:
+    history_path = [[part[0], part[2]] for move in raw_query["moves"]
+                    if (part := move.partition(":"))[1] == ":"]
+    errors.extend(_validate_query_id(raw_query["query_id"], trace_query["max_visits_requested"], history_path,
+                                     raw_query["budget_stage"], raw_query["exec_stage"],
+                                     raw_query["continuation_depth"], probe_id=raw_query["probe_id"]))
+
+
+def _check_adoption_source(adopted: dict[str, Any], query: dict[str, Any], raw_query: dict[str, Any],
+                           move: str, continuation: list[list[str]], errors: list[str]) -> None:
+    source = adopted.get("visits_source")
+    contract = _ADOPTION_SOURCE_CONTRACT.get(source)
+    if contract is None:
+        errors.append(f"raw candidate {move}: unknown or missing visits_source {source!r}")
+        return
+    kind, budget_stage, exec_stage = contract
+    if source == "stability_deepening" and query["probe_id"] not in ("strict", "lenient"):
+        errors.append(f"raw candidate {move}: stability_deepening cannot adopt probe {query['probe_id']}")
+    location = adopted.get("response_location")
+    if (raw_query.get("budget_stage"), raw_query.get("exec_stage")) != (budget_stage, exec_stage):
+        errors.append(f"raw candidate {move}: visits_source {source} conflicts with the adopted query stages")
+    if kind == "move_info":
+        if location != f"move_infos[move={move}]":
+            errors.append(f"raw candidate {move}: root_move_info requires the candidate move_info location")
+        if continuation or raw_query.get("continuation_depth") != 0:
+            errors.append(f"raw candidate {move}: root move_info cannot come from an auxiliary/deep query")
+        info = next((m for m in raw_query.get("move_infos", []) if m.get("move") == move), None)
+        if info is None or info.get("visits") != adopted.get("visits"):
+            errors.append(f"raw candidate {move}: root move_info visits do not match the adopted visits")
+    else:
+        if location != "root_visits":
+            errors.append(f"raw candidate {move}: visits_source {source} requires root_visits")
+        if raw_query.get("root_visits") != adopted.get("visits"):
+            errors.append(f"raw candidate {move}: root_visits does not match the adopted visits")
+        if not continuation or continuation[0][1] != move:
+            errors.append(f"raw candidate {move}: adopted root_visits query belongs to a different candidate/path")
+
+
+def _check_inherited_source_location(adopted: dict[str, Any], source_query: dict[str, Any],
+                                     current_query: dict[str, Any], move: str, history_prefix: list[list[str]],
+                                     errors: list[str]) -> None:
+    location = adopted.get("inherited_from_response_location")
+    continuation = source_query["moves"][len(history_prefix):]
+    if location == f"move_infos[move={move}]":
+        if continuation or source_query.get("continuation_depth") != 0 \
+                or (source_query.get("budget_stage"), source_query.get("exec_stage")) != ("root_probe", "tier1_probes"):
+            errors.append(f"raw candidate {move}: inherited root move_info has an invalid source query/path")
+        info = next((m for m in source_query.get("move_infos", []) if m.get("move") == move), None)
+        if info is None:
+            errors.append(f"raw candidate {move}: inherited source lacks the candidate move_info")
+    elif location == "root_visits":
+        if source_query.get("root_visits") is None:
+            errors.append(f"raw candidate {move}: inherited source has no root_visits")
+        path = source_query["moves"][len(history_prefix):]
+        if (source_query.get("budget_stage"), source_query.get("exec_stage")) not in {
+                ("focus_refill", "tier1_probes"), ("tier2", "stability_deepening"),
+                ("fallback", "fallback_sweep")}:
+            errors.append(f"raw candidate {move}: inherited root_visits source has invalid stages")
+        if not path or path[0].partition(":")[2] != move:
+            errors.append(f"raw candidate {move}: inherited root_visits source belongs to a different candidate/path")
+    else:
+        errors.append(f"raw candidate {move}: invalid inherited response location {location!r}")
+
+
+def _check_raw_evidence(t: dict[str, Any], raw: dict[str, Any], view: ProblemView | None, errors: list[str]) -> None:
+    if not isinstance(raw, dict):
+        errors.append("raw evidence must be an object")
+        return
+    pid = t["problem_id"]
+    history_prefix = [list(item) for item in view.pre_moves] if view is not None else []
+    if raw.get("problem_id") != pid or not isinstance(raw.get("run_id"), str) or not raw.get("run_id"):
+        errors.append(f"raw evidence problem_id/run_id does not match {pid}")
+        return
+    for field in ("input_sha256", "manifest_sha256", "best_status", "evidence_level", "stop_reason"):
+        if field not in raw:
+            errors.append(f"raw evidence is missing required identity field {field}")
+        elif raw[field] != t[field]:
+            errors.append(f"raw evidence {field} differs from the trajectory")
+    trace_queries = t["query_diagnostics"]
+    trace_query_ids = [q["query_id"] for q in trace_queries]
+    if len(trace_query_ids) != len(set(trace_query_ids)):
+        errors.append("trajectory contains duplicate query_id records")
+    query_by_id = {q["query_id"]: q for q in trace_queries}
+    raw_exchanges = raw.get("raw_exchanges")
+    if not isinstance(raw_exchanges, list):
+        errors.append("raw evidence raw_exchanges must be an array")
+        return
+    valid_exchanges = []
+    for index, query in enumerate(raw_exchanges):
+        if not isinstance(query, dict):
+            errors.append(f"raw evidence raw_exchanges[{index}] must be an object")
+            continue
+        qid = query.get("query_id")
+        structure_ok = True
+        if not isinstance(qid, str) or not qid:
+            errors.append(f"raw evidence raw_exchanges[{index}].query_id must be a non-empty string")
+            continue
+        expected_types = {
+            "probe_id": ("strict", "lenient", "equal"),
+            "budget_stage": ("root_probe", "focus_refill", "tier2", "fallback"),
+            "exec_stage": ("tier1_probes", "stability_deepening", "tier2_verification",
+                           "classification_and_ko_sente", "fallback_sweep"),
+        }
+        for field, choices in expected_types.items():
+            if query.get(field) not in choices:
+                errors.append(f"raw query {qid}: invalid or missing {field} {query.get(field)!r}")
+                structure_ok = False
+        for field in ("continuation_depth", "root_pre_moves_len", "root_visits"):
+            value = query.get(field)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                errors.append(f"raw query {qid}: {field} must be a non-negative integer")
+                structure_ok = False
+        if not isinstance(query.get("moves"), list) or any(not isinstance(m, str) for m in query.get("moves", [])):
+            errors.append(f"raw query {qid}: moves must be a string array")
+            structure_ok = False
+        infos = query.get("move_infos")
+        if not isinstance(infos, list):
+            errors.append(f"raw query {qid}: move_infos must be an array")
+            structure_ok = False
+            infos = []
+        for info_index, info in enumerate(infos):
+            if not isinstance(info, dict):
+                errors.append(f"raw query {qid}: move_infos[{info_index}] must be an object")
+                structure_ok = False
+                continue
+            if not isinstance(info.get("move"), str) or not info.get("move"):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].move must be a non-empty string")
+                structure_ok = False
+            if not isinstance(info.get("visits"), int) or isinstance(info.get("visits"), bool) or info.get("visits") < 0:
+                errors.append(f"raw query {qid}: move_infos[{info_index}].visits must be a non-negative integer")
+                structure_ok = False
+            if not isinstance(info.get("pv"), list) or any(not isinstance(m, str) for m in info.get("pv", [])):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].pv must be a string array")
+                structure_ok = False
+            if "raw_first_reply" in info and info["raw_first_reply"] is not None \
+                    and not isinstance(info["raw_first_reply"], str):
+                errors.append(f"raw query {qid}: move_infos[{info_index}].raw_first_reply must be a string or null")
+                structure_ok = False
+        if structure_ok:
+            valid_exchanges.append(query)
+    raw_query_ids = [q["query_id"] for q in valid_exchanges]
+    if len(raw_query_ids) != len(set(raw_query_ids)):
+        errors.append("raw evidence contains duplicate query_id records")
+    if set(raw_query_ids) != set(trace_query_ids):
+        missing = sorted(set(trace_query_ids) - set(raw_query_ids))
+        unexpected = sorted(set(raw_query_ids) - set(trace_query_ids))
+        errors.append(f"raw evidence query set differs from the trajectory (missing={missing}, unexpected={unexpected})")
+    raw_query_by_id = {q["query_id"]: q for q in valid_exchanges}
+    raw_query_order = {q["query_id"]: index for index, q in enumerate(raw_exchanges)
+                       if isinstance(q, dict) and isinstance(q.get("query_id"), str)}
+    for raw_query in valid_exchanges:
+        qid = raw_query["query_id"]
+        query = query_by_id.get(qid)
+        if query is None:
+            continue
+        if raw_query["probe_id"] != query["probe_id"] or raw_query["budget_stage"] != query["stage"]:
+            errors.append(f"raw query {qid}: probe_id/budget_stage differs from the trajectory")
+        expected_moves = [f"{color}:{path_move}" for color, path_move in query["history_path"]]
+        if raw_query["moves"] != expected_moves:
+            errors.append(f"raw query {qid}: moves differ from the trajectory history_path")
+        continuation = query["history_path"][len(history_prefix):]
+        if raw_query["root_pre_moves_len"] != len(history_prefix) \
+                or raw_query["continuation_depth"] != len(continuation) \
+                or len(raw_query["moves"]) != len(history_prefix) + len(continuation):
+            errors.append(f"raw query {qid}: root/continuation path lengths are inconsistent")
+        if raw_query["root_visits"] != query["visits"]:
+            errors.append(f"raw query {qid}: root_visits differs from the trajectory query visits")
+        _check_query_id_contract(raw_query, query, errors)
+    raw_candidates = raw.get("candidates")
+    if not isinstance(raw_candidates, list):
+        errors.append("raw evidence candidates must be an array")
+        return
+    valid_candidates = []
+    for index, candidate in enumerate(raw_candidates):
+        if not isinstance(candidate, dict):
+            errors.append(f"raw evidence candidates[{index}] must be an object")
+            continue
+        if candidate.get("section") not in ("best_moves", "unresolved_moves", "unchecked_candidates") \
+                or not isinstance(candidate.get("move"), str) or not candidate.get("move"):
+            errors.append(f"raw evidence candidates[{index}] has an invalid section or move")
+            continue
+        valid_candidates.append(candidate)
+    for section in ("best_moves", "unresolved_moves", "unchecked_candidates"):
+        expected = {c["move"] for c in t[section]}
+        actual = {c["move"] for c in valid_candidates if c.get("section") == section}
+        if actual != expected:
+            errors.append(f"raw evidence {section} differs from the trajectory")
+    trace_candidates = {(section, c["move"]): c for section in ("best_moves", "unresolved_moves")
+                        for c in t[section]}
+    seen_candidate_keys: set[tuple[Any, Any]] = set()
+    for candidate in valid_candidates:
+        section = candidate.get("section")
+        move = candidate.get("move")
+        candidate_key = (section, move)
+        if candidate_key in seen_candidate_keys:
+            errors.append(f"raw evidence contains duplicate candidate {section}/{move}")
+        seen_candidate_keys.add(candidate_key)
+        probes = candidate.get("adopted_probes", {})
+        disposition = candidate.get("artificial_dependency_disposition")
+        if section == "unchecked_candidates":
+            fabricated_values = any(candidate.get(field) is not None for field in (
+                "status", "evidence_level", "visits_strict", "visits_lenient", "visits_equal"))
+            if candidate.get("evaluated") is not False or probes != {} or disposition != "none" or fabricated_values:
+                errors.append(f"raw unchecked candidate {move} has fabricated evaluation evidence")
+            continue
+        trace_candidate = trace_candidates.get((section, move))
+        if trace_candidate is None:
+            continue
+        if candidate.get("evaluated") is not True:
+            errors.append(f"raw evaluated candidate {move} is not marked evaluated=true")
+        if not isinstance(disposition, str) or not disposition:
+            errors.append(f"raw candidate {move}: artificial_dependency_disposition is required")
+        if trace_candidate["evidence_level"] != "kRuleProven":
+            if not probes:
+                errors.append(f"raw candidate {move}: adopted_probes must not be empty for an estimated or unresolved result")
+            for required_probe in ("strict", "lenient"):
+                if trace_candidate[f"visits_{required_probe}"] > 0 and required_probe not in probes:
+                    errors.append(f"raw candidate {move}: adopted {required_probe} probe is missing")
+            if (trace_candidate["visits_equal"] is not None or _candidate_requires_equal(trace_candidate)) \
+                    and "equal" not in probes:
+                errors.append(f"raw candidate {move}: adopted equal probe is missing")
+        for field in ("status", "evidence_level", "visits_strict", "visits_lenient", "visits_equal"):
+            if candidate.get(field) != trace_candidate[field]:
+                errors.append(f"raw candidate {move}: {field} differs from the trajectory")
+        if not isinstance(probes, dict):
+            errors.append(f"raw candidate {move}: adopted_probes must be an object")
+            continue
+        adopted_raw_queries = []
+        for probe, adopted in probes.items():
+            if probe not in ("strict", "lenient", "equal") or not isinstance(adopted, dict):
+                errors.append(f"raw candidate {move}: invalid adopted probe {probe}")
+                continue
+            field = f"visits_{probe}"
+            if trace_candidate[field] != adopted.get("visits"):
+                errors.append(f"raw candidate {move}: {field} differs from adopted {probe} visits")
+            query = query_by_id.get(adopted.get("query_id"))
+            raw_query = raw_query_by_id.get(adopted.get("query_id"))
+            if query is None or raw_query is None:
+                errors.append(f"raw candidate {move}: adopted query {adopted.get('query_id')} is missing")
+                continue
+            adopted_raw_queries.append(raw_query)
+            if query["probe_id"] != probe or raw_query.get("probe_id") != probe:
+                errors.append(f"raw candidate {move}: adopted query probe mismatch for {probe}")
+            continuation = query["history_path"][len(history_prefix):]
+            expected_moves = [f"{color}:{path_move}" for color, path_move in query["history_path"]]
+            if raw_query.get("moves") != expected_moves:
+                errors.append(f"raw candidate {move}: adopted query history_path differs from the raw exchange")
+            if "continuation_depth" in raw_query and raw_query["continuation_depth"] != len(continuation):
+                errors.append(f"raw candidate {move}: raw continuation_depth differs from history_path")
+            _check_adoption_source(adopted, query, raw_query, move, continuation, errors)
+            first_source = adopted.get("first_reply_source", "raw_response")
+            if adopted.get("pv_inherited"):
+                if first_source != "inherited_from_prior_probe" or adopted.get("raw_first_reply") is not None:
+                    errors.append(f"raw candidate {move}: inherited PV requires inherited source and raw_first_reply=null")
+                source_id = adopted.get("inherited_from_query_id")
+                source_query = raw_query_by_id.get(source_id)
+                if source_query is None:
+                    errors.append(f"raw candidate {move}: inherited source query {source_id} is missing")
+                    continue
+                source_trace = query_by_id.get(source_id)
+                if source_trace is None:
+                    errors.append(f"raw candidate {move}: inherited source query {source_id} is absent from the trajectory")
+                    continue
+                if source_id == query["query_id"] or raw_query_order[source_id] >= raw_query_order[query["query_id"]]:
+                    errors.append(f"raw candidate {move}: inherited source query is not a prior response")
+                if source_query.get("probe_id") != probe or source_trace["probe_id"] != probe:
+                    errors.append(f"raw candidate {move}: inherited source query probe mismatch")
+                if raw_query["moves"][:len(source_query["moves"])] != source_query["moves"]:
+                    errors.append(f"raw candidate {move}: inherited source history is not a prefix of the adopted history")
+                inherited_location = adopted.get("inherited_from_response_location")
+                _check_inherited_source_location(adopted, source_query, query, move, history_prefix, errors)
+                adopted_raw_queries.append(source_query)
+                _check_adopted_reply(adopted, source_query, move,
+                                     source_query.get("continuation_depth", 0), True, inherited_location, errors)
+            else:
+                if first_source == "none":
+                    if adopted.get("raw_first_reply") is not None or adopted.get("effective_first_reply") is not None:
+                        errors.append(f"raw candidate {move}: first_reply_source=none requires null raw/effective replies")
+                    _check_adopted_reply(adopted, raw_query, move, len(continuation), False,
+                                         adopted.get("response_location"), errors)
+                elif first_source == "raw_response":
+                    _check_adopted_reply(adopted, raw_query, move, len(continuation), False,
+                                         adopted.get("response_location"), errors)
+                elif first_source == "inherited_from_prior_probe":
+                    errors.append(f"raw candidate {move}: inherited_from_prior_probe requires pv_inherited=true")
+                else:
+                    errors.append(f"raw candidate {move}: unknown first_reply_source {first_source!r}")
+            if adopted.get("top_reply_is_artificial"):
+                if disposition != "blocked_unresolved":
+                    errors.append(f"raw candidate {move}: artificial top reply requires blocked_unresolved disposition")
+            if adopted.get("secondary_artificial_ignored"):
+                if disposition != "secondary_ignored_legal_top" or not any(
+                        m.get("is_artificial_reply") is True for m in raw_query.get("move_infos", [])):
+                    errors.append(f"raw candidate {move}: secondary artificial evidence/disposition mismatch")
+        if disposition == "blocked_unresolved":
+            if section != "unresolved_moves":
+                errors.append(f"raw candidate {move}: blocked_unresolved candidate is ranked")
+            if not any(m.get("is_artificial_reply") is True
+                       for raw_query in adopted_raw_queries for m in raw_query.get("move_infos", [])):
+                errors.append(f"raw candidate {move}: blocked_unresolved lacks artificial reply evidence")
+
+
+def raw_evidence_required(t: dict[str, Any]) -> bool:
+    if t["ko_diagnostic"]["involved"] or any(b.get("branch_stop_reason") == "kInsufficientEvidence"
+                                            for b in t.get("tier2_branches", [])):
+        return True
+    return any("artificial" in c["proof_or_probe_source"] or "deepened_pv" in c["proof_or_probe_source"]
+               for c in t["best_moves"] + t["unresolved_moves"])
+
+
 def verify_trajectory_record(
     t: dict[str, Any],
     problem: dict[str, Any] | None = None,
     defaults: dict[str, int] | None = None,
     manifest: dict[str, Any] | None = None,
+    *,
+    require_complete_root_u: bool = False,
+    check_solution_sgf: bool = False,
+    raw_evidence: dict[str, Any] | None = None,
+    allow_synthetic_rule_proof: bool = False,
 ) -> list[str]:
     """Semantic read-back assertions for one TrajectoryRecord (schema validation is separate).
 
     Returns a list of human-readable violations (empty when consistent). With ``problem`` the record's
-    identity hash, effective budget, history prefixes and goal-proving move (per query mode) are checked
-    against the input; with ``manifest`` the manifest_sha256 is checked against the manifest's self hash and
-    a frozen solver_config supplies the conflict policy of the score-lead key.
+    identity hash, problem_id, effective budget, history prefixes and goal-proving move (per query mode) are
+    checked against the input; with ``manifest`` the manifest_sha256 is checked against the manifest's self
+    hash and a frozen solver_config supplies default budget (unless ``defaults`` given) and score-lead policy.
+    ``require_complete_root_u`` additionally requires the ledger to equal the legal root set U on a board
+    whose input history replays. ``check_solution_sgf`` replays solution_sgf on the original board and
+    history and checks its main line starts with the recommendation. ``raw_evidence`` optionally binds the
+    candidate visits, adopted query ids, root move_info/root_visits source and artificial-reply disposition
+    to the exporter's original handoff record rather than trusting the final trajectory alone.
+    ``allow_synthetic_rule_proof`` is a test-harness-only switch for pure sorting/judge fixtures; production
+    read-back and scoring leave it false, and record contents cannot enable it.
     """
     errors: list[str] = []
-    # The record itself carries neither optimize_sente_and_score nor the conflict policy: the problem's
-    # optimization flag (default on) picks rule 2 or 3a, and a pre_blind manifest freezes the policy.
+    budget_defaults = defaults
+    if budget_defaults is None and manifest is not None:
+        budget_defaults = (manifest.get("solver_config") or {}).get("default_budget")
     optimize = problem.get("optimize_sente_and_score", True) if problem is not None else None
     policy = ((manifest or {}).get("solver_config") or {}).get("roi_tiebreak_conflict_policy")
     conflict_policy = policy if policy in ROI_TIEBREAK_CONFLICT_POLICIES else None
     _check_stage_counts(t, errors)
     _check_cancel_samples(t, errors)
     _check_candidates(t, errors, optimize, conflict_policy)
+    if not allow_synthetic_rule_proof:
+        _check_rule_proof_statuses(t, errors)
+    view: ProblemView | None = None
+    if problem is not None:
+        view = problem_view(problem)
+    _check_query_wire_and_tier2(t, view, errors)
+    _check_candidate_query_evidence(t, view, errors, raw_evidence)
     if t["framing_error"] == "kHistoryFrameConflict" and t["history_assumption"] != "kVerifiedHistory":
         errors.append("kHistoryFrameConflict requires history_assumption=kVerifiedHistory")
     if problem is not None:
-        expected_input = input_sha256(problem, defaults)
+        if t.get("problem_id") != problem.get("problem_id"):
+            errors.append(f"trace problem_id {t.get('problem_id')!r} differs from problem problem_id {problem.get('problem_id')!r}")
+        expected_input = input_sha256(problem, budget_defaults)
         if t["input_sha256"] != expected_input:
             errors.append(f"input_sha256 {t['input_sha256']} does not match the problem ({expected_input})")
-        budget = effective_budget(problem, defaults)
+        budget = effective_budget(problem, budget_defaults)
         if t["effective_budget"] != budget:
             errors.append(f"effective_budget {t['effective_budget']} does not match the problem's merged budget {budget}")
-        view = problem_view(problem)
         if t["resolved_polarity"] is not None and problem.get("polarity", "kAuto") != "kAuto" \
                 and t["resolved_polarity"] != problem["polarity"]:
             errors.append("resolved_polarity contradicts the explicit problem polarity")
@@ -1311,9 +2319,68 @@ def verify_trajectory_record(
             errors.append("acceptable_statuses differ from the problem")
         if view.target_coord is not None and t["target_coord"] != coord_to_sgf(*view.target_coord):
             errors.append("target_coord differs from the problem")
+        if t["entered_move_selection"] and (view.target_coord is not None or "target_zone" in problem):
+            actual_zone = {sgf_to_coord(p) for p in (t["target_zone"] or []) if is_coord(p)}
+            expected_zone = view.target_zone if "target_zone" in problem else synthesized_local_target_zone(view)
+            if actual_zone != expected_zone:
+                errors.append("target_zone differs from the input target's resolved target_zone")
+        if t["target_chains"] is not None:
+            actual_chains = set(t["target_chains"])
+            expected_chains: set[tuple[int, int]] | None = None
+            if view.target_coord is not None:
+                expected_chains = _chain_at(view.position, view.target_coord)
+            elif t["entered_move_selection"] and "target_zone" in problem:
+                expected_chains = target_chain_points(view)
+            if expected_chains is not None:
+                actual_points = {sgf_to_coord(p) for p in actual_chains if is_coord(p)}
+                if actual_points != expected_chains:
+                    errors.append("target_chains differs from the input target's whole original chain")
+            else:
+                for point_text in actual_chains:
+                    if is_coord(point_text):
+                        point = sgf_to_coord(point_text)
+                        if point in view.position.black | view.position.white and not _chain_at(view.position, point) <= {
+                                sgf_to_coord(p) for p in actual_chains if is_coord(p)}:
+                            errors.append("target_chains must contain complete original chains")
+                            break
         _check_history_contract(t, view, errors)
+        try:
+            replay_history(view)
+            history_replayable = True
+        except DataError:
+            history_replayable = False
+        if require_complete_root_u and t["entered_move_selection"] and view.history_origin != "kKoOnlyWithoutHistory" \
+                and history_replayable:
+            u = legal_root_moves(view)
+            ledger_list = [c["move"] for c in t["best_moves"] + t["unresolved_moves"]] + [
+                u_item["move"] for u_item in t["unchecked_candidates"]]
+            ledger_set = set(ledger_list)
+            if t["legal_root_candidate_count"] != len(u):
+                errors.append(f"legal_root_candidate_count={t['legal_root_candidate_count']} does not equal legal root U size {len(u)}")
+            if ledger_set != u:
+                missing = sorted(u - ledger_set, key=_move_sort_key)
+                extra = sorted(ledger_set - u, key=_move_sort_key)
+                errors.append(f"root ledger differs from legal root U (missing {len(missing)} e.g. {missing[:5]}, "
+                              f"extra {len(extra)} e.g. {extra[:5]})")
+        if check_solution_sgf and history_replayable:
+            try:
+                lines = solution_lines(view, t["solution_sgf"])
+            except (DataError, RecursionError) as exc:
+                errors.append(f"solution_sgf is not legally replayable on the original board and history: {exc}")
+            else:
+                if t["best_moves"]:
+                    top = t["best_moves"][0]["move"]
+                    if not lines or lines[0][0][1] != top:
+                        errors.append("solution main line must start with the recommendation")
+                elif t["stop_reason"] == "kRuleTerminated" and lines:
+                    errors.append("terminal root cannot have a move")
     if manifest is not None:
         expected_manifest = manifest.get("manifest_sha256")
         if expected_manifest is None or t["manifest_sha256"] != expected_manifest:
             errors.append("manifest_sha256 differs from the loaded manifest")
+    if raw_evidence is not None:
+        try:
+            _check_raw_evidence(t, raw_evidence, view, errors)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            errors.append(f"raw evidence structure could not be checked ({exc!r})")
     return errors

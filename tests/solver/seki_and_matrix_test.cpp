@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common/zobrist.hpp"
 #include "framing/tsumego_framer.hpp"
 #include "solver/seki_checker.hpp"
 #include "solver/status_classifier.hpp"
@@ -426,6 +427,72 @@ TEST(SekiAndMatrixTest, DameFillSnapbackKoAndThrowInYieldIndeterminate) {
         ASSERT_TRUE(ctx.has_value());
 
         const std::vector<MoveOrPass> pv = {Mv(0, 6)};
+        SekiCheckInput seki_in;
+        seki_in.ctx = &(*ctx);
+        seki_in.framed_pv = pv;
+        seki_in.tier2_settled = true;
+        seki_in.critical_replies_verified = true;
+        const SekiCheckOutcome out = CheckSekiStructure(seki_in);
+        EXPECT_EQ(out.result, SekiCheckResult::kIndeterminate);
+        // Under chinese-ogs PSK, B(0,2) -> W(0,0) capturing 2 -> B(0,1) capturing W(0,0) restores
+        // the exact root layout, so the snapback recapture is forbidden by positional superko.
+        EXPECT_EQ(out.reason, "deadlock_probe_depends_on_superko");
+    }
+
+    // Subcase A2: True non-PSK 3-stone-capture snapback -> kIndeterminate ("shared_dame_capture_allows_snapback").
+    {
+        TsumegoProblem problem;
+        problem.to_play = Color::kBlack;
+        problem.polarity = ProblemPolarity::kLive;
+        problem.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        problem.target_coord = Pt(0, 1);
+        BoardState& b = problem.initial_board;
+        // B target chain {(0,1),(1,1)} has liberties (0,0),(0,2),(1,0)? Make (1,0)=W? No,
+        // wait: if (0,1) and (1,0) are connected B stones, W captures at (0,0) leaving (0,1),(1,0) empty
+        // -> B recaptures W(0,0) at (0,1) leaving (1,0) empty (DIFFERENT board from root, NOT superko!).
+        // Setup: B at (0,1),(1,0),(2,0..6),(1,6); W at (0,3),(0,5),(1,1..5). Wait, add B(1,0)?
+        // Actually in Subcase A above, B(1,0) was connected to B(2,0..6). Instead put B(0,1),(0,0)?
+        // Clean corner true snapback: B(0,1),(1,1) surrounded by W(0,3),(1,2),(2,1),(2,0),(0,5) and shared dame (0,2):
+        // B fills (0,2) -> B{(0,1),(0,2),(1,1)} has 1 lib (0,0)? Make (1,0)=B? No, W(1,0) already blocks (1,0).
+        // Wait: B(0,1),(1,1) has libs (0,0),(0,2). W(0,3),(1,2),(2,1),(2,0),(1,0),(0,5)...
+        // Wait: W(0,0) capturing B{(0,1),(0,2),(1,1)} leaves W(0,0) with 2 libs (0,1),(1,0)! Need (1,0)=B!
+        // Put B(1,0) with extra liberty? No, put B(2,0) sealing W(1,0) no wait: B(2,0),(2,1),(2,2) around W(1,0).
+        // Easiest: B at (0,1) + (1,1), W at (1,0) in 1 liberty? No, B(0,0)=empty, B(1,0)=B(1,0) separate!
+        // Actually B plays (0,2) -> B{(0,1),(0,2)} lib (0,0); W plays (0,0) capturing B{(0,1),(0,2)} and leaving W(0,0)
+        // in 1 liberty (0,1), provided (1,0)=B (already true in Subcase A). To avoid repeating root, add a
+        // *second* B stone (1,1) captured by W(0,0) at the same time — wait no, if (1,1)=B and (1,0)=W then (0,0)
+        // has 2 libs (0,1),(1,0). Instead, give B(0,1) an extra stone at (0,0)? No:
+        // Use a real non-PSK snapback: B target = (0,1),(0,2); shared dame = (0,3); W captures at (0,0).
+        //   Row 0: . B B . W . W B
+        //   Row 1: B W W W W W W B
+        //   Row 2: B B B B B B B B
+        // Check B{(0,1),(0,2)}: libs (0,0), (0,3). Shared dame with W: (0,3).
+        // B fills (0,3) -> B{(0,1),(0,2),(0,3)} has 1 lib (0,0)!
+        // W plays (0,0) -> captures B{(0,1),(0,2),(0,3)} (3 stones!), W(0,0) has 1 lib (0,1)!
+        // B recaptures at (0,1) -> removes W(0,0), leaves B(0,1) and (0,2),(0,3) EMPTY (DIFFERENT from root!).
+        PlaceB(b, 0, 1);
+        PlaceB(b, 0, 2);
+        PlaceB(b, 1, 0);
+        PlaceB(b, 2, 0);
+        PlaceB(b, 2, 1);
+        PlaceB(b, 2, 2);
+        PlaceB(b, 2, 3);
+        PlaceB(b, 2, 4);
+        PlaceB(b, 2, 5);
+        PlaceB(b, 2, 6);
+        PlaceB(b, 2, 7);
+        PlaceB(b, 1, 7);
+        PlaceW(b, 0, 4);
+        PlaceW(b, 0, 6);
+        PlaceW(b, 1, 1);
+        PlaceW(b, 1, 2);
+        PlaceW(b, 1, 3);
+        PlaceW(b, 1, 4);
+        PlaceW(b, 1, 5);
+        PlaceW(b, 1, 6);
+        const auto ctx = AnalyzeProblemF1(problem);
+        ASSERT_TRUE(ctx.has_value());
+        const std::vector<MoveOrPass> pv = {Mv(0, 7)};
         SekiCheckInput seki_in;
         seki_in.ctx = &(*ctx);
         seki_in.framed_pv = pv;
@@ -905,6 +972,29 @@ TEST(SekiAndMatrixTest, SingleKoWitnessValidationAndFavorableUnfavorableKo) {
         EXPECT_TRUE(res.ko_diagnostic.involved);
         EXPECT_TRUE(res.ko_diagnostic.first_capture_side.has_value());
         EXPECT_TRUE(res.ko_diagnostic.exchange_delta_solver.has_value());
+        EXPECT_EQ(res.ko_diagnostic.approach_extra_plies, std::optional<int32_t>{0});
+    }
+
+    // 1b) K10: approach_extra_plies supports nullopt (unmeasured), 0, and >0; rejects negative.
+    {
+        auto in = base;
+        in.equal_evidence = MakeProbeEvidence(ProbeVariant::kEqual, 64U, make_own(-0.78f));
+
+        in.ko_witness = valid_witness;
+        in.ko_witness->approach_extra_plies = std::nullopt;
+        const auto res_null = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_null.status, LifeStatus::kDefenderUnfavorableKo);
+        EXPECT_FALSE(res_null.ko_diagnostic.approach_extra_plies.has_value());
+
+        in.ko_witness->approach_extra_plies = 2;
+        const auto res_pos = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_pos.status, LifeStatus::kDefenderUnfavorableKo);
+        EXPECT_EQ(res_pos.ko_diagnostic.approach_extra_plies, std::optional<int32_t>{2});
+
+        in.ko_witness->approach_extra_plies = -1;
+        const auto res_neg = ClassifyCandidateStatus(in);
+        EXPECT_EQ(res_neg.status, LifeStatus::kUnknown);
+        EXPECT_EQ(res_neg.ko_diagnostic_reason, "ko_exchange_witness_incomplete_or_invalid");
     }
 
     // 2) Equal probe >= +0.60 with coherent favorable-to-defender witness & minimax deltas -> kDefenderFavorableKo
@@ -2279,6 +2369,128 @@ TEST(SekiAndMatrixTest, Round5ReviewRegressions_PvEndpointProofConflictAndKoReso
         nf_in.ko_witness = nf_kw;
 
         EXPECT_EQ(ClassifyCandidateStatus(nf_in).status, LifeStatus::kDefenderUnfavorableKo);
+    }
+}
+
+TEST(SekiAndMatrixTest, T81SekiPskDameFillMultiDameAndEyeShapeDistinction) {
+    // 2. Multi-dame seki (2 shared dame points derived from BuildCleanCornerSekiProblem with
+    //    target eye removed so filling either dame puts the mover into self-atari) -> kLikelySeki.
+    {
+        TsumegoProblem problem = BuildCleanCornerSekiProblem();
+        const auto ctx = AnalyzeProblemF1(problem);
+        ASSERT_TRUE(ctx.has_value()) << ctx.error().detail.reason;
+        const std::vector<MoveOrPass> pv = {Mv(0, 2)};
+        SekiCheckInput in;
+        in.ctx = &(*ctx);
+        in.framed_pv = pv;
+        in.tier2_settled = true;
+        in.critical_replies_verified = true;
+        const SekiCheckOutcome out = CheckSekiStructure(in);
+        EXPECT_EQ(out.result, SekiCheckResult::kLikelySeki) << out.reason;
+    }
+
+    // 3. Single 3-point enclosed eye counts as 1 eye (NOT 2 eyes): seki stays kLikelySeki (not kNotSeki).
+    {
+        TsumegoProblem problem;
+        problem.to_play = Color::kBlack;
+        problem.polarity = ProblemPolarity::kLive;
+        problem.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        problem.target_coord = Pt(1, 0);
+        BoardState& b = problem.initial_board;
+        // B has a 3-point straight eye at (0,0..2) plus shares 1 dame at (0,4) with W,
+        // while W also holds its own 1-point eye at (0,6) so neither side is Benson pass-alive!
+        // Row 0: . . . B . W . W B
+        // Row 1: B B B B W W W W B
+        // Row 2: B B B B B B B B B
+        PlaceB(b, 1, 0); PlaceB(b, 1, 1); PlaceB(b, 1, 2); PlaceB(b, 1, 3);
+        PlaceB(b, 0, 3);
+        for (uint8_t c = 0; c <= 8; ++c) PlaceB(b, 2, c);
+        PlaceB(b, 1, 8);
+        PlaceW(b, 0, 5); PlaceW(b, 0, 7);
+        PlaceW(b, 1, 4); PlaceW(b, 1, 5); PlaceW(b, 1, 6); PlaceW(b, 1, 7);
+        const auto ctx = AnalyzeProblemF1(problem);
+        ASSERT_TRUE(ctx.has_value()) << ctx.error().detail.reason;
+        const std::vector<MoveOrPass> pv = {Mv(0, 8)};
+        SekiCheckInput in;
+        in.ctx = &(*ctx);
+        in.framed_pv = pv;
+        in.tier2_settled = true;
+        in.critical_replies_verified = true;
+        const SekiCheckOutcome out = CheckSekiStructure(in);
+        EXPECT_NE(out.result, SekiCheckResult::kNotSeki) << out.reason;
+    }
+
+    // 4. 1 true eye + 1 3-point eye = 2 eyes -> kNotSeki.
+    {
+        TsumegoProblem problem;
+        problem.to_play = Color::kBlack;
+        problem.polarity = ProblemPolarity::kLive;
+        problem.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        problem.target_coord = Pt(1, 0);
+        BoardState& b = problem.initial_board;
+        // B has a 3-point eye at (0,0..2) AND a 1-point true eye at (0,4).
+        PlaceB(b, 1, 0); PlaceB(b, 1, 1); PlaceB(b, 1, 2); PlaceB(b, 1, 3);
+        PlaceB(b, 1, 4); PlaceB(b, 1, 5);
+        PlaceB(b, 0, 3); PlaceB(b, 0, 5);
+        for (uint8_t c = 0; c <= 9; ++c) {
+            PlaceB(b, 2, c);
+        }
+        PlaceB(b, 1, 9);
+        PlaceW(b, 0, 7);
+        PlaceW(b, 1, 6); PlaceW(b, 1, 7); PlaceW(b, 1, 8);
+        const auto ctx = AnalyzeProblemF1(problem);
+        ASSERT_TRUE(ctx.has_value()) << ctx.error().detail.reason;
+        const std::vector<MoveOrPass> pv = {Mv(0, 9)};
+        SekiCheckInput in;
+        in.ctx = &(*ctx);
+        in.framed_pv = pv;
+        in.tier2_settled = true;
+        in.critical_replies_verified = true;
+        const SekiCheckOutcome out = CheckSekiStructure(in);
+        EXPECT_EQ(out.result, SekiCheckResult::kNotSeki) << out.reason;
+    }
+
+    // 5. Historical PSK blocks shared dame fill (built via clean GameHistory replay) -> kIndeterminate.
+    {
+        TsumegoProblem p;
+        p.to_play = Color::kBlack;
+        p.polarity = ProblemPolarity::kLive;
+        p.survival_semantics = SurvivalSemantics::kKeepOriginalChain;
+        p.history_origin = HistoryOrigin::kGameHistory;
+        p.target_coord = Pt(0, 1);
+        BoardState base;
+        PlaceB(base, 0, 1);
+        PlaceB(base, 0, 2); // <-- this layout is in history!
+        PlaceB(base, 1, 0);
+        for (uint8_t c = 0; c <= 6; ++c) PlaceB(base, 2, c);
+        PlaceB(base, 1, 6);
+        PlaceW(base, 0, 3);
+        PlaceW(base, 0, 5);
+        for (uint8_t c = 1; c <= 5; ++c) PlaceW(base, 1, c);
+        SyncPositionHash(base);
+
+        p.history_base_board = base;
+        p.pre_moves = {
+            ColoredMove{Color::kWhite, Mv(0, 0)}, // captures B{(0,1),(0,2)}
+            ColoredMove{Color::kBlack, Mv(0, 1)}, // recaptures W(0,0) -> (0,0),(0,2) empty
+            ColoredMove{Color::kWhite, Mv(18, 18)}, // harmless remote move so B is to play (matches kLive)
+        };
+        auto h = BoardHistory::from_game_replay(base, p.pre_moves);
+        ASSERT_TRUE(h.has_value()) << h.error().detail.reason;
+        p.initial_board = h->board();
+        p.to_play = h->to_play();
+
+        const auto ctx = AnalyzeProblemF1(p);
+        ASSERT_TRUE(ctx.has_value()) << ctx.error().detail.reason;
+        const std::vector<MoveOrPass> pv = {Mv(0, 6)};
+        SekiCheckInput in;
+        in.ctx = &(*ctx);
+        in.framed_pv = pv;
+        in.tier2_settled = true;
+        in.critical_replies_verified = true;
+        const SekiCheckOutcome out = CheckSekiStructure(in);
+        EXPECT_EQ(out.result, SekiCheckResult::kIndeterminate);
+        EXPECT_EQ(out.reason, "deadlock_probe_depends_on_superko");
     }
 }
 

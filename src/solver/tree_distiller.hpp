@@ -63,6 +63,7 @@ struct QueryExportMetadata {
     std::string reference_state_reason;
     uint32_t max_visits_requested = 1;
     std::optional<uint32_t> queue_ms;
+    std::optional<std::string> queue_ms_reason;
     std::optional<double> cancel_dispatch_ms;
     std::optional<double> stop_confirm_ms;
 };

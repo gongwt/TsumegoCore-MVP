@@ -112,7 +112,7 @@ int RunExecutableCaptureExitCode(
     return -1;
 #else
     boost::asio::io_context io;
-    boost::process::v2::process child(io, exe, args);
+    boost::process::v2::process child(io, boost::process::v2::filesystem::path(exe.native()), args);
     return child.wait();
 #endif
 }

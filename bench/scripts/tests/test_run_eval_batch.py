@@ -117,6 +117,15 @@ class RunEvalBatchTest(unittest.TestCase):
         before = self.input.read_bytes()
         self.assertNotEqual(self.run_cli("ok", "--out-traces", str(self.input)).returncode, 0)
         self.assertEqual(before, self.input.read_bytes())
+        linked = self.tmp / "linked-summary.jsonl"
+        try:
+            os.link(self.input, linked)
+        except OSError as exc:
+            self.skipTest(f"hard links unavailable: {exc}")
+        result = self.run_cli("ok", "--out-summary", str(linked))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.input.read_bytes(), before)
+        self.assertTrue(os.path.samefile(self.input, linked))
 
     def test_detected_os_tag_covers_every_supported_platform(self):
         for host, tag in (("win32", "windows"), ("darwin", "macos"), ("linux", "linux")):

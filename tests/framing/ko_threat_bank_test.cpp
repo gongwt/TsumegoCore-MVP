@@ -1073,7 +1073,7 @@ TEST(KoThreatBankTest, CompactCornerAndEdgeTemplatesPassFourStepVerificationAndC
         {4U, 11U}, {4U, 13U}, {5U, 9U}, {5U, 10U},
         {6U, 7U},  {6U, 8U},  {7U, 7U}, {8U, 8U},
     }};
-    for (const auto [h, w] : corner_sizes) {
+    for (const auto& [h, w] : corner_sizes) {
         for (const Color owner : {Color::kBlack, Color::kWhite}) {
             for (uint8_t corner_id = 0; corner_id < 4U; ++corner_id) {
                 for (const bool transposed : {false, true}) {
@@ -1089,7 +1089,7 @@ TEST(KoThreatBankTest, CompactCornerAndEdgeTemplatesPassFourStepVerificationAndC
     const std::array<std::pair<uint8_t, uint8_t>, 3> edge_compact_sizes = {{
         {5U, 7U}, {5U, 8U}, {6U, 7U},
     }};
-    for (const auto [depth, width] : edge_compact_sizes) {
+    for (const auto& [depth, width] : edge_compact_sizes) {
         for (const Color owner : {Color::kBlack, Color::kWhite}) {
             for (uint8_t edge = 0; edge < 4U; ++edge) {
                 const auto slot = InstantiateEdgeKoThreatTemplate(

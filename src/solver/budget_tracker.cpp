@@ -362,10 +362,15 @@ Expected<void, BudgetTrackerError> VerifyCandidatePartitionInvariant(
 }
 
 QueryBudgetTracker::QueryBudgetTracker(const QueryBudgetConfig& config) noexcept
-    : config_(config) {
-    buckets_.fill(CandidateBucket::kUnchecked);
-    unchecked_reasons_.fill(UncheckedReason::kInitialUnchecked);
-}
+    : config_(config),
+      in_root_set_(kCandidateSlots, 0U),
+      buckets_(kCandidateSlots, CandidateBucket::kUnchecked),
+      eval_origins_(kCandidateSlots),
+      eval_summaries_(kCandidateSlots),
+      unchecked_reasons_(kCandidateSlots, UncheckedReason::kInitialUnchecked),
+      focus_scores_(kCandidateSlots, 0),
+      strict_priors_(kCandidateSlots, 0.0),
+      lenient_priors_(kCandidateSlots, 0.0) {}
 
 Expected<QueryBudgetTracker, BudgetTrackerError> QueryBudgetTracker::create(
     const QueryBudgetConfig& config) {
@@ -602,14 +607,14 @@ Expected<void, BudgetTrackerError> QueryBudgetTracker::enumerate_root_candidates
 
     root_history_ = unframed_history;
     legal_root_moves_ = std::move(moves);
-    in_root_set_.fill(false);
-    buckets_.fill(CandidateBucket::kUnchecked);
-    eval_origins_.fill(std::nullopt);
-    eval_summaries_.fill(std::nullopt);
-    unchecked_reasons_.fill(UncheckedReason::kInitialUnchecked);
-    focus_scores_.fill(0);
-    strict_priors_.fill(0.0);
-    lenient_priors_.fill(0.0);
+    std::fill(in_root_set_.begin(), in_root_set_.end(), 0U);
+    std::fill(buckets_.begin(), buckets_.end(), CandidateBucket::kUnchecked);
+    std::fill(eval_origins_.begin(), eval_origins_.end(), std::nullopt);
+    std::fill(eval_summaries_.begin(), eval_summaries_.end(), std::nullopt);
+    std::fill(unchecked_reasons_.begin(), unchecked_reasons_.end(), UncheckedReason::kInitialUnchecked);
+    std::fill(focus_scores_.begin(), focus_scores_.end(), 0);
+    std::fill(strict_priors_.begin(), strict_priors_.end(), 0.0);
+    std::fill(lenient_priors_.begin(), lenient_priors_.end(), 0.0);
     queue_.clear();
 
     artificial_probe_moves_ = SanitizeMask(artificial_probe_moves);
@@ -798,8 +803,8 @@ void QueryBudgetTracker::invalidate_framed_probe_evidence() {
         }
     }
     ko_flip_observed_ = false;
-    strict_priors_.fill(0.0);
-    lenient_priors_.fill(0.0);
+    std::fill(strict_priors_.begin(), strict_priors_.end(), 0.0);
+    std::fill(lenient_priors_.begin(), lenient_priors_.end(), 0.0);
     for (CandidatePriorityItem& item : queue_) {
         item.strict_policy_prior = 0.0;
         item.lenient_policy_prior = 0.0;

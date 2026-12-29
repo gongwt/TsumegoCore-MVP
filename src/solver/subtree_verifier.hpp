@@ -75,6 +75,7 @@ struct Tier2TTKey {
 
     ProbeVariant probe_variant = ProbeVariant::kStrict;
     std::array<double, 3> probe_calibrated_komis{};
+    std::array<bool, 3> probe_qualitative_enabled{true, true, true};
     uint64_t framing_generation = 0;
 
     ProblemPolarity resolved_polarity = ProblemPolarity::kLive;
@@ -112,6 +113,8 @@ struct Tier2TTEntry {
     EvidenceLevel max_evidence_level = EvidenceLevel::kUnresolved;
     bool settled = false;
     bool refuted = false;
+    bool is_upper_bound_only = false;
+    std::optional<LifeStatus> upper_bound_status;
     bool deep_rule_witness_seen = false;
     bool is_direct_rule_proof = false;
     bool ko_flip_observed = false;
@@ -128,15 +131,43 @@ struct Tier2TTEntry {
     std::optional<double> strict_ownership_mean;
     std::optional<double> lenient_ownership_mean;
     std::optional<double> equal_ownership_mean;
+    bool strict_from_caller_input = false;
+    bool lenient_from_caller_input = false;
     bool equal_from_caller_input = false;
+    WitnessMaskSource strict_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource lenient_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource equal_witness_source = WitnessMaskSource::kEmpty;
+    BitMask361 strict_witness_mask;
+    BitMask361 lenient_witness_mask;
+    BitMask361 equal_witness_mask;
+};
+
+enum class Tier2CallerPvKind : uint8_t {
+    kNone                 = 0,
+    kLegalInRoi           = 1,
+    kIllegalOrPsk         = 2,
+    kExternalOrArtificial = 3,
 };
 
 struct Tier2TTLookupConstraint {
     std::optional<double> supplied_strict_mean;
     std::optional<double> supplied_lenient_mean;
     std::optional<double> supplied_equal_mean;
+    Tier2CallerPvKind supplied_equal_pv_kind = Tier2CallerPvKind::kNone;
     std::optional<MoveOrPass> supplied_equal_pv_reply;
     bool supplied_observes_ko_flip = false;
+    bool node_has_simple_ko_point = false;
+    bool supplied_strict_sufficient = false;
+    bool supplied_lenient_sufficient = false;
+    bool supplied_equal_sufficient = false;
+    WitnessMaskSource supplied_strict_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource supplied_lenient_witness_source = WitnessMaskSource::kEmpty;
+    WitnessMaskSource supplied_equal_witness_source = WitnessMaskSource::kEmpty;
+    BitMask361 supplied_strict_witness_mask;
+    BitMask361 supplied_lenient_witness_mask;
+    BitMask361 supplied_equal_witness_mask;
+    bool caller_pv_blocks_tt_hit = false;
+    bool allow_upper_bound = false;
 };
 
 /// Depth-aware Zobrist transposition table for bounded Tier-2 verification.
@@ -215,6 +246,8 @@ struct Tier2CandidateOutcome {
     bool satisfies_target = false;
     bool settled = false;
     bool refuted = false;
+    bool is_upper_bound_only = false;
+    std::optional<LifeStatus> upper_bound_status;
     bool deep_rule_witness_seen = false;
     bool cancelled_by_short_circuit = false;
     uint32_t max_reached_plies = 0;

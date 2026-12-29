@@ -198,9 +198,14 @@ struct DiagonalStats {
 }
 
 [[nodiscard]] bool DoesMoveCauseSnapback(
+    const BoardHistory& history,
     const BoardState& next_board,
     Color mover,
-    uint16_t atari_capture_idx) noexcept {
+    uint16_t atari_capture_idx,
+    bool* out_depends_on_superko) noexcept {
+    if (out_depends_on_superko != nullptr) {
+        *out_depends_on_superko = false;
+    }
     const ChainInfo opp_cap_chain = ExtractChain(next_board, atari_capture_idx);
     if (opp_cap_chain.color != OppositeColor(mover) || opp_cap_chain.liberty_count != 1U) {
         return false;
@@ -210,8 +215,17 @@ struct DiagonalStats {
         return false;
     }
     const auto recap_tr = PlayMoveWithInfo(next_board, mover, MoveOrPass{recap_idx});
-    return recap_tr.has_value() && recap_tr->captured_count > 0U &&
-           !(recap_tr->captured_stones & opp_cap_chain.stones).empty();
+    if (!recap_tr.has_value() || recap_tr->captured_count == 0U ||
+        (recap_tr->captured_stones & opp_cap_chain.stones).empty()) {
+        return false;
+    }
+    if (history.has_visited_layout(recap_tr->next_state)) {
+        if (out_depends_on_superko != nullptr) {
+            *out_depends_on_superko = true;
+        }
+        return false;
+    }
+    return true;
 }
 
 [[nodiscard]] std::string VerifyMutualSharedDameDeadlock(
@@ -330,8 +344,13 @@ struct DiagonalStats {
                 failure_reason = "shared_dame_capture_creates_ko";
                 return;
             }
-            if (DoesMoveCauseSnapback(cap_tr->next_state, mover, atari_lib)) {
+            bool snapback_superko = false;
+            if (DoesMoveCauseSnapback(history, cap_tr->next_state, mover, atari_lib, &snapback_superko)) {
                 failure_reason = "shared_dame_capture_allows_snapback";
+                return;
+            }
+            if (snapback_superko) {
+                failure_reason = "deadlock_probe_depends_on_superko";
                 return;
             }
         });

@@ -2,7 +2,8 @@
 """Read back what tsumego-eval wrote: the summaries on its stdout and the traces it was asked for (T5.1).
 
     python -B bench/scripts/verify_eval_output.py --problems problems.jsonl --summary summary.jsonl \\
-        --traces traces.jsonl --manifest engine_manifest.<os>.json [--require-problem-readback]
+        --traces traces.jsonl --manifest engine_manifest.<os>.json [--require-problem-readback] \\
+        [--handoff-evidence original-handoff.jsonl]
 
 Exit 0 when every line passes, 1 otherwise; every violation is printed. ``--problems`` is the very input
 the CLI was given (LF or CRLF, the form bench_common.iter_jsonl reads), so that each trace is read back
@@ -20,9 +21,11 @@ A line that fails its schema, or is no JSON object, is reported and not read bac
 would read fields the schema guarantees. The lines after it are still checked, and the exit is 1.
 
 A problem the bench reader cannot read at all (a ko point given on a stone, a target that is not a stone, a
-history whose colours do not alternate, ...) has no problem to read back against. Its trace is then held to
-the schema and read back without the problem but with the manifest, and it is counted and named in the
-report; ``--require-problem-readback`` makes it a violation instead.
+history whose colours do not alternate or whose pre_moves do not replay to the stated board, ...) has no
+problem to read back against. Its trace is then held to the schema and read back without the problem but
+with the manifest, and it is counted and named in the report; ``--require-problem-readback`` makes it a
+violation instead. Where the input replays, read-back also requires the candidate ledger to equal the legal
+root set U and replays solution_sgf on the original board and history.
 
 ``--traces`` and ``--manifest`` are optional. Given, each is answered for what it names: an empty path is a
 violation (exit 1), and so is a manifest that is not a JSON object, JSON null included. A strict read-back
@@ -74,8 +77,8 @@ def parse_line(line: str, where: str, number: int) -> dict[str, Any]:
 
 
 def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str], traces: list[str] | None,
-           manifest: dict[str, Any] | None, require_problem_readback: bool = False
-           ) -> tuple[list[str], dict[str, Any]]:
+           manifest: dict[str, Any] | None, require_problem_readback: bool = False,
+           raw_evidence: dict[str, dict[str, Any]] | None = None) -> tuple[list[str], dict[str, Any]]:
     """Returns (violations, counts). ``traces`` is None when the CLI was asked for none.
 
     A line that fails its schema is reported and is not read back: the semantic read-back goes by fields the
@@ -108,6 +111,14 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
                 except (AttributeError, KeyError, TypeError, ValueError) as exc:
                     errors.append(f"manifest: the cross-field rules could not be checked ({exc!r})")
     defaults = ((checked or {}).get("solver_config") or {}).get("default_budget")
+    if raw_evidence is not None:
+        expected_handoff = {str(problem["problem_id"]) for _line_no, _raw, problem in problems}
+        missing_handoff = sorted(expected_handoff - set(raw_evidence))
+        unexpected_handoff = sorted(set(raw_evidence) - expected_handoff)
+        if missing_handoff:
+            errors.append(f"handoff evidence: no matching record for problems {missing_handoff}")
+        if unexpected_handoff:
+            errors.append(f"handoff evidence: records do not belong to this input batch {unexpected_handoff}")
     if len(summaries) != len(problems):
         errors.append(f"summary: {len(summaries)} lines for {len(problems)} problems")
     if traces is not None and len(traces) != len(problems):
@@ -156,15 +167,19 @@ def verify(problems: list[tuple[int, str, dict[str, Any]]], summaries: list[str]
                 if summary["best_moves"] != [candidate["move"] for candidate in trace["best_moves"]]:
                     errors.append(f"summary {at}: best_moves does not mirror the trace's best_moves")
         try:
-            bc.problem_view(problem)
+            view = bc.problem_view(problem)
+            bc.replay_history(view)
         except bc.DataError as exc:
             # No problem to read back against: the read-back without one, and with the manifest as before.
             counts["unreadable"].append(pid)
-            errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(trace, None, defaults, checked)]
+            errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(
+                trace, None, defaults, checked, raw_evidence=(raw_evidence or {}).get(pid))]
             if require_problem_readback:
                 errors.append(f"trace {at}: the bench reader cannot read the problem ({exc})")
             continue
-        errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(trace, problem, defaults, checked)]
+        errors += [f"trace {at}: {e}" for e in bc.verify_trajectory_record(
+            trace, problem, defaults, checked, require_complete_root_u=True, check_solution_sgf=True,
+            raw_evidence=(raw_evidence or {}).get(pid))]
         counts["read_back_with_problem"] += 1
     return errors, counts
 
@@ -216,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary", required=True, help="what the CLI wrote to stdout")
     parser.add_argument("--traces", help="the CLI's --out-traces file (checked when given)")
     parser.add_argument("--manifest", help="the CLI's --manifest file (its identity is checked when given)")
+    parser.add_argument("--handoff-evidence", help="optional original handoff JSONL keyed by problem_id for raw evidence binding")
     parser.add_argument("--require-problem-readback", action="store_true",
                         help="a problem the bench reader cannot read is a violation, not a note")
     args = parser.parse_args(argv)
@@ -236,7 +252,19 @@ def main(argv: list[str] | None = None) -> int:
             raise bc.DataError("--require-problem-readback needs --traces: without traces nothing is read back")
         traces = read_output(args.traces) if args.traces is not None else None
         manifest = load_manifest(args.manifest)
-        errors, counts = verify(problems, summaries, traces, manifest, args.require_problem_readback)
+        if args.handoff_evidence is not None and args.handoff_evidence == "":
+            raise bc.DataError("--handoff-evidence: the path is empty")
+        raw_evidence = None
+        if args.handoff_evidence:
+            raw_evidence = {}
+            for line_no, _raw, record in bc.iter_jsonl(args.handoff_evidence):
+                pid = record.get("problem_id")
+                if not isinstance(pid, str) or not pid or pid in raw_evidence:
+                    raise bc.DataError(f"handoff evidence line {line_no}: missing or duplicate problem_id {pid!r}")
+                raw_evidence[pid] = record
+            if not raw_evidence:
+                raise bc.DataError("--handoff-evidence must contain at least one record")
+        errors, counts = verify(problems, summaries, traces, manifest, args.require_problem_readback, raw_evidence)
     except (bc.DataError, OSError, ValueError) as exc:
         print(f"verify_eval_output: {exc}")
         return 1

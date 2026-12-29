@@ -29,6 +29,75 @@ struct PerQueryCancelTimings {
     std::optional<double> stop_confirm_ms;
 };
 
+enum class PostSelectionFaultInjection : uint8_t {
+    kNone                = 0,
+    kTier2Error          = 1,
+    kRankerError         = 2,
+    kPartitionCheckError = 3,
+};
+
+struct StagePerfCounters {
+    uint64_t wall_us = 0;
+    uint64_t thread_cpu_us = 0;
+    uint32_t queries = 0;
+    uint64_t visits = 0;
+    uint64_t queue_ms = 0;
+};
+
+struct QueryPerfRecord {
+    std::string query_id;
+    std::string budget_stage; // root_probe | focus_refill | tier2 | fallback (frozen schema stage)
+    std::string exec_stage;   // tier1_probes | stability_deepening | tier2_verification | classification_and_ko_sente | fallback_sweep
+    std::string probe_id;     // strict | lenient | equal
+    uint32_t visits = 0;
+    uint32_t elapsed_ms = 0;
+    std::optional<uint32_t> queue_ms;
+    std::string queue_ms_reason; // measured_submit_to_dispatch_ms | not_reported_by_engine_client | not_captured_by_proxy
+};
+
+struct CandidateProbeAdoptionRecord {
+    std::string query_id;
+    std::string visits_source;     // root_move_info | focus_refill_single_step | stability_deepening | fallback_single_step
+    std::string response_location; // move_infos[move=<mv>] | root_visits
+    uint32_t visits = 0;
+    std::optional<std::string> raw_first_reply; // nullopt when PV has no reply beyond candidate
+    bool top_reply_is_artificial = false;
+    bool secondary_artificial_ignored = false;
+    // R5 (R4-P1-1): Effective PV adopted by solver & inheritance provenance when raw reply is absent.
+    std::string first_reply_source = "none"; // raw_response | inherited_from_prior_probe | none
+    std::vector<std::string> effective_pv;
+    std::optional<std::string> effective_first_reply;
+    bool effective_top_reply_is_artificial = false;
+    bool pv_inherited = false;
+    std::optional<std::string> inherited_from_query_id;
+    std::optional<std::string> inherited_from_response_location;
+};
+
+struct CandidateEvidenceRecord {
+    MoveOrPass move;
+    bool evaluated = false;
+    std::optional<CandidateProbeAdoptionRecord> strict_probe;
+    std::optional<CandidateProbeAdoptionRecord> lenient_probe;
+    std::optional<CandidateProbeAdoptionRecord> equal_probe;
+    std::string artificial_dependency_disposition = "none"; // none | blocked_unresolved | secondary_ignored_legal_top
+};
+
+struct SolverStagePerfStats {
+    StagePerfCounters root_rule_check;
+    StagePerfCounters framing;
+    StagePerfCounters tier1_probes;
+    StagePerfCounters stability_deepening;
+    StagePerfCounters tier2_verification;
+    StagePerfCounters classification_and_ko_sente;
+    StagePerfCounters fallback_sweep;
+    StagePerfCounters ranking_and_distill;
+    uint64_t tt_hits = 0;
+    uint64_t tt_misses = 0;
+    uint32_t f1_analyze_calls = 0;
+    std::vector<QueryPerfRecord> query_records;
+    std::vector<CandidateEvidenceRecord> candidate_evidence;
+};
+
 struct KataGoFramedSolverOptions {
     SolverConfig solver_config;
     FramingConfig framing_config;
@@ -44,6 +113,8 @@ struct KataGoFramedSolverOptions {
     std::function<uint32_t()> elapsed_ms_clock;
     std::function<std::optional<PerQueryCancelTimings>(const std::string& query_id)>
         query_cancel_timing_provider;
+    PostSelectionFaultInjection inject_post_selection_fault = PostSelectionFaultInjection::kNone;
+    SolverStagePerfStats* perf_stats_out = nullptr;
 };
 
 /// Non-blocking single-slot latest-wins adapter bridging synchronous `on_progress`

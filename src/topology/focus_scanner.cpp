@@ -109,7 +109,7 @@ bool HasFirstOrSecondLineTigerMouthSignal(
         static constexpr std::array<std::pair<int, int>, 4> kDiags{{
             {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
         }};
-        for (const auto [dr, dc] : kDiags) {
+        for (const auto& [dr, dc] : kDiags) {
             if (!IsDiagonalNeighborOnColor(color_stones, pt, dr, dc)) {
                 continue;
             }

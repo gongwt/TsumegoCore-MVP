@@ -311,27 +311,103 @@ bool IsBoardTacticalCriticalMove(
     return false;
 }
 
-std::optional<double> ComputeSubtreeNodeOwnershipMean(
+struct SubtreeNodeOwnershipEval {
+    std::optional<double> mean;
+    BitMask361 mask;
+    WitnessMaskSource source = WitnessMaskSource::kEmpty;
+};
+
+SubtreeNodeOwnershipEval EvaluateSubtreeNodeOwnership(
     const SurvivalTracker& node_tracker,
     const std::array<float, kBoardIntersections>& ownership_defender) noexcept {
-    const SurvivalSnapshot snap = node_tracker.snapshot();
-    BitMask361 witness_mask = SanitizeMask(snap.active_witness_stones);
-    if (witness_mask.empty()) {
-        witness_mask = SanitizeMask(node_tracker.target().target_zone);
+    SubtreeNodeOwnershipEval out;
+    if (node_tracker.target().survival_semantics == SurvivalSemantics::kKeepOriginalChain) {
+        out.mask = SanitizeMask(node_tracker.target().original_target_stones);
+        if (!out.mask.empty()) {
+            out.source = WitnessMaskSource::kOriginalTargetStones;
+        }
+    } else {
+        const SurvivalSnapshot snap = node_tracker.snapshot();
+        out.mask = SanitizeMask(snap.attributed_zone_witness_stones);
+        if (!out.mask.empty()) {
+            out.source = WitnessMaskSource::kLiveInZoneNodeWitness;
+        } else {
+            out.mask = SanitizeMask(node_tracker.target().target_zone);
+            if (!out.mask.empty()) {
+                out.source = WitnessMaskSource::kTargetZoneDeathFallback;
+            }
+        }
     }
-    const uint32_t count = witness_mask.count();
+    const uint32_t count = out.mask.count();
     if (count == 0U) {
-        return std::nullopt;
+        return out;
     }
     double sum = 0.0;
-    ForEachPoint(witness_mask, [&](uint16_t idx) {
-        sum += static_cast<double>(ownership_defender[idx]);
+    bool valid = true;
+    ForEachPoint(out.mask, [&](uint16_t idx) {
+        const double v = static_cast<double>(ownership_defender[idx]);
+        if (!std::isfinite(v)) {
+            valid = false;
+            return;
+        }
+        sum += v;
     });
-    if (!std::isfinite(sum)) return std::nullopt;
-    return sum / static_cast<double>(count);
+    if (!valid || !std::isfinite(sum)) {
+        return out;
+    }
+    out.mean = sum / static_cast<double>(count);
+    return out;
 }
 
-std::optional<MoveOrPass> ExtractNextLegalPvReply(
+struct EffectiveWitnessDomain {
+    WitnessMaskSource source = WitnessMaskSource::kEmpty;
+    BitMask361 mask;
+};
+
+EffectiveWitnessDomain ResolveEffectiveWitnessDomain(
+    const SurvivalTracker& node_tracker,
+    const ProbeSampleEvidence& ev) noexcept {
+    EffectiveWitnessDomain dom;
+    SubtreeNodeOwnershipEval node_eval;
+    if (ev.ownership_defender.has_value()) {
+        node_eval = EvaluateSubtreeNodeOwnership(node_tracker, *ev.ownership_defender);
+    } else if (node_tracker.target().survival_semantics == SurvivalSemantics::kKeepOriginalChain) {
+        node_eval.mask = SanitizeMask(node_tracker.target().original_target_stones);
+        node_eval.source = node_eval.mask.empty() ? WitnessMaskSource::kEmpty
+                                                  : WitnessMaskSource::kOriginalTargetStones;
+    } else {
+        const SurvivalSnapshot snap = node_tracker.snapshot();
+        node_eval.mask = SanitizeMask(snap.attributed_zone_witness_stones);
+        if (!node_eval.mask.empty()) {
+            node_eval.source = WitnessMaskSource::kLiveInZoneNodeWitness;
+        } else {
+            node_eval.mask = SanitizeMask(node_tracker.target().target_zone);
+            node_eval.source = node_eval.mask.empty() ? WitnessMaskSource::kEmpty
+                                                      : WitnessMaskSource::kTargetZoneDeathFallback;
+        }
+    }
+    dom.source = (ev.witness_mask_source != WitnessMaskSource::kEmpty)
+                     ? ev.witness_mask_source
+                     : node_eval.source;
+    dom.mask = (dom.source == WitnessMaskSource::kTargetZoneDeathFallback)
+                   ? SanitizeMask(node_tracker.target().target_zone)
+                   : node_eval.mask;
+    return dom;
+}
+
+enum class PvReplyInspectionKind : uint8_t {
+    kNone                 = 0,
+    kLegalInRoi           = 1,
+    kExternalOrArtificial = 2,
+    kIllegalOrPsk         = 3,
+};
+
+struct PvReplyInspection {
+    PvReplyInspectionKind kind = PvReplyInspectionKind::kNone;
+    std::optional<MoveOrPass> move;
+};
+
+PvReplyInspection InspectNextPvReply(
     const SurvivalTracker& node_tracker,
     MoveOrPass root_cand,
     uint32_t reached_plies,
@@ -339,46 +415,62 @@ std::optional<MoveOrPass> ExtractNextLegalPvReply(
     const BitMask361& artificial_mask,
     const std::optional<ProbeSampleEvidence>& ev) noexcept {
     if (!ev.has_value() || ev->pv.empty()) {
-        return std::nullopt;
+        return {};
     }
     std::size_t idx = 0U;
     if (reached_plies == 0U && ev->pv.front() == root_cand) {
         idx = 1U;
     }
     if (idx >= ev->pv.size()) {
-        return std::nullopt;
+        return {};
     }
     const MoveOrPass mv = ev->pv[idx];
-    if (!mv.is_valid() || !node_tracker.is_legal(mv)) {
-        return std::nullopt;
+    if (!mv.is_valid()) {
+        return {PvReplyInspectionKind::kIllegalOrPsk, mv};
     }
     if (!mv.is_pass() && (artificial_mask.test(mv.to_coord()) || !clean_roi.test(mv.to_coord()))) {
-        return std::nullopt;
+        return {PvReplyInspectionKind::kExternalOrArtificial, mv};
     }
-    return mv;
+    if (!node_tracker.is_legal(mv)) {
+        return {PvReplyInspectionKind::kIllegalOrPsk, mv};
+    }
+    return {PvReplyInspectionKind::kLegalInRoi, mv};
 }
 
-struct OrderedTier2Replies {
-    std::vector<MoveOrPass> selected;
-    bool truncated_critical = false;
-};
-
-OrderedTier2Replies OrderTier2RepliesDetailed(
-    const SurvivalTracker& node_tracker,
-    const BitMask361& roi_mask,
-    const BitMask361& artificial_probe_moves,
-    std::span<const MoveEvalInfo> engine_move_infos,
-    std::optional<MoveOrPass> pv_first_reply,
-    std::size_t max_replies);
+bool DoesUpperBoundExcludeGoal(
+    const TsumegoProblem& problem,
+    ProblemPolarity resolved_polarity,
+    uint8_t upper_rank) noexcept {
+    if (problem.objective_mode != QueryObjectiveMode::kFindSatisfyingMove) {
+        const auto lowest = TheoreticalLowestDefinedStatus(resolved_polarity);
+        const uint8_t lowest_rank =
+            lowest.has_value() ? StatusRank(*lowest, resolved_polarity, problem.preference_order) : 1U;
+        return upper_rank <= lowest_rank;
+    }
+    for (const LifeStatus st : {LifeStatus::kUnconditionalAlive,
+                                LifeStatus::kDefenderFavorableKo,
+                                LifeStatus::kSeki,
+                                LifeStatus::kDefenderUnfavorableKo,
+                                LifeStatus::kDead}) {
+        if ((problem.acceptable_statuses & ToStatusBit(st)) != 0U &&
+            StatusRank(st, resolved_polarity, problem.preference_order) <= upper_rank) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct SubtreeNodeOutcome {
     bool settled = false;
     bool refuted = false;
+    bool is_upper_bound_only = false;
+    std::optional<LifeStatus> upper_bound_status;
     bool deep_rule_witness_seen = false;
     bool rule_proven_at_deep_node = false;
     bool engine_error_aborted = false;
     LifeStatus status = LifeStatus::kUnknown;
     uint32_t max_reached_plies = 0;
+    uint32_t max_explored_plies = 0;
     Tier2BranchStopReason branch_stop_reason = Tier2BranchStopReason::kSettled;
     std::vector<ColoredMove> best_line;
     std::optional<uint64_t> last_valid_reservation_id;
@@ -541,7 +633,11 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
         return std::nullopt;
     }
     const Tier2TTEntry& entry = it->second;
-    if (!entry.is_exact_terminal &&
+    if (entry.is_upper_bound_only && !constraint.allow_upper_bound) {
+        ++misses_;
+        return std::nullopt;
+    }
+    if (!entry.is_exact_terminal && !entry.is_upper_bound_only &&
         entry.searched_remaining_plies < required_remaining_plies) {
         ++misses_;
         return std::nullopt;
@@ -556,6 +652,17 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
         return std::nullopt;
     }
     if (!entry.is_direct_rule_proof) {
+        if (constraint.caller_pv_blocks_tt_hit) {
+            ++misses_;
+            return std::nullopt;
+        }
+        // R1-2: Strict per-probe caller provenance equality prevents borrowing a settled
+        // cached conclusion when either side dropped below sufficiency or switched source.
+        if (entry.strict_from_caller_input != constraint.supplied_strict_sufficient ||
+            entry.lenient_from_caller_input != constraint.supplied_lenient_sufficient) {
+            ++misses_;
+            return std::nullopt;
+        }
         for (const MoveOrPass req : required_replies) {
             if (!req.is_valid()) {
                 continue;
@@ -579,33 +686,92 @@ std::optional<Tier2TTEntry> Tier2TranspositionTable::lookup(
             return NormalizeZero(*cached_m) == NormalizeZero(*req_m);
         };
         if (!means_match(entry.strict_ownership_mean, constraint.supplied_strict_mean) ||
-            !means_match(entry.lenient_ownership_mean, constraint.supplied_lenient_mean) ||
-            !means_match(entry.equal_ownership_mean, constraint.supplied_equal_mean)) {
+            !means_match(entry.lenient_ownership_mean, constraint.supplied_lenient_mean)) {
             ++misses_;
             return std::nullopt;
         }
-        if (constraint.supplied_observes_ko_flip) {
+        if (constraint.supplied_strict_sufficient &&
+            (entry.strict_witness_source != constraint.supplied_strict_witness_source ||
+             entry.strict_witness_mask != constraint.supplied_strict_witness_mask)) {
+            ++misses_;
+            return std::nullopt;
+        }
+        if (constraint.supplied_lenient_sufficient &&
+            (entry.lenient_witness_source != constraint.supplied_lenient_witness_source ||
+             entry.lenient_witness_mask != constraint.supplied_lenient_witness_mask)) {
+            ++misses_;
+            return std::nullopt;
+        }
+        // R2-P0-1: Enforce equal provenance, mean, witness domain, and PV dependency/coverage
+        // whenever either the cached entry OR the caller's sufficient base pair observes a ko flip.
+        // When neither observes a ko flip, irrelevant caller equal evidence does not pollute hits.
+        const bool ko_flip_relevant =
+            entry.ko_flip_observed || constraint.supplied_observes_ko_flip;
+        if (ko_flip_relevant) {
             if (!entry.ko_flip_observed || !entry.equal_ownership_mean.has_value()) {
                 ++misses_;
                 return std::nullopt;
             }
-        }
-        if (entry.ko_flip_observed &&
-            !constraint.supplied_equal_mean.has_value() &&
-            entry.equal_from_caller_input) {
-            ++misses_;
-            return std::nullopt;
-        }
-        if ((entry.ko_flip_observed || constraint.supplied_observes_ko_flip) &&
-            constraint.supplied_equal_pv_reply.has_value() &&
-            constraint.supplied_equal_pv_reply->is_valid()) {
-            const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
-            const bool covered = eq_req.is_pass()
-                                     ? entry.verified_pass_reply
-                                     : entry.verified_replies_mask.test(eq_req.to_coord());
-            if (!covered) {
+            if (entry.equal_from_caller_input != constraint.supplied_equal_sufficient) {
                 ++misses_;
                 return std::nullopt;
+            }
+            if (!means_match(entry.equal_ownership_mean, constraint.supplied_equal_mean)) {
+                ++misses_;
+                return std::nullopt;
+            }
+            if (constraint.supplied_equal_sufficient &&
+                (entry.equal_witness_source != constraint.supplied_equal_witness_source ||
+                 entry.equal_witness_mask != constraint.supplied_equal_witness_mask)) {
+                ++misses_;
+                return std::nullopt;
+            }
+            switch (constraint.supplied_equal_pv_kind) {
+                case Tier2CallerPvKind::kIllegalOrPsk:
+                    ++misses_;
+                    return std::nullopt;
+                case Tier2CallerPvKind::kExternalOrArtificial:
+                    if (!constraint.node_has_simple_ko_point) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    break;
+                case Tier2CallerPvKind::kLegalInRoi: {
+                    if (!constraint.supplied_equal_pv_reply.has_value() ||
+                        !constraint.supplied_equal_pv_reply->is_valid()) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
+                    const bool covered = eq_req.is_pass()
+                                             ? entry.verified_pass_reply
+                                             : entry.verified_replies_mask.test(eq_req.to_coord());
+                    if (!covered) {
+                        ++misses_;
+                        return std::nullopt;
+                    }
+                    break;
+                }
+                case Tier2CallerPvKind::kNone:
+                    if (constraint.supplied_equal_pv_reply.has_value()) {
+                        if (!constraint.supplied_equal_pv_reply->is_valid()) {
+                            ++misses_;
+                            return std::nullopt;
+                        }
+                        const MoveOrPass eq_req = *constraint.supplied_equal_pv_reply;
+                        const bool covered =
+                            eq_req.is_pass()
+                                ? entry.verified_pass_reply
+                                : entry.verified_replies_mask.test(eq_req.to_coord());
+                        if (!covered) {
+                            ++misses_;
+                            return std::nullopt;
+                        }
+                    }
+                    break;
+                default:
+                    ++misses_;
+                    return std::nullopt;
             }
         }
     }
@@ -619,12 +785,14 @@ void Tier2TranspositionTable::store(Tier2TTKey key, Tier2TTEntry entry) {
         entries_.emplace(std::move(key), std::move(entry));
         return;
     }
-    const Tier2TTEntry& cur = it->second;
+    const auto cur = it->second;
     if (entry.is_exact_terminal ||
         (!cur.is_exact_terminal &&
-         (!entry.width_truncated || cur.width_truncated) &&
-         entry.searched_max_replies_per_ply >= cur.searched_max_replies_per_ply &&
-         entry.searched_remaining_plies >= cur.searched_remaining_plies)) {
+         ((cur.is_upper_bound_only && !entry.is_upper_bound_only) ||
+          ((cur.is_upper_bound_only == entry.is_upper_bound_only) &&
+           (!entry.width_truncated || cur.width_truncated) &&
+           entry.searched_max_replies_per_ply >= cur.searched_max_replies_per_ply &&
+           entry.searched_remaining_plies >= cur.searched_remaining_plies)))) {
         it->second = std::move(entry);
     }
 }
@@ -663,6 +831,11 @@ Tier2TTKey ComputeTier2TTKey(
         NormalizeZero(framed.probe(ProbeVariant::kLenient).komi.clamped_komi),
         NormalizeZero(framed.probe(ProbeVariant::kEqual).komi.clamped_komi),
     };
+    key.probe_qualitative_enabled = {
+        framed.probe(ProbeVariant::kStrict).komi.probe_qualitative_enabled,
+        framed.probe(ProbeVariant::kLenient).komi.probe_qualitative_enabled,
+        framed.probe(ProbeVariant::kEqual).komi.probe_qualitative_enabled,
+    };
     key.framing_generation = framing_generation;
 
     key.resolved_polarity = tracker.target().resolved_polarity;
@@ -699,6 +872,9 @@ Tier2TTKey ComputeTier2TTKey(
     HashMix(ctx_hash, static_cast<uint64_t>(key.probe_variant));
     for (double k : key.probe_calibrated_komis) {
         HashMix(ctx_hash, DoubleBits(k));
+    }
+    for (bool enabled : key.probe_qualitative_enabled) {
+        HashMix(ctx_hash, enabled ? 1ULL : 0ULL);
     }
     HashMix(ctx_hash, key.framing_generation);
     HashMix(ctx_hash, static_cast<uint64_t>(key.resolved_polarity));
@@ -814,6 +990,11 @@ Expected<KataGoQuery, EngineError> BuildTier2ProbeKataGoQuery(
 }
 
 namespace {
+
+struct OrderedTier2Replies {
+    std::vector<MoveOrPass> selected;
+    bool truncated_critical = false;
+};
 
 OrderedTier2Replies OrderTier2RepliesDetailed(
     const SurvivalTracker& node_tracker,
@@ -1420,11 +1601,41 @@ RunTier2SubtreeVerification(
         ev.score_lead_defender = kr.root_score_lead_defender;
         ev.ownership_defender = kr.root_ownership_defender;
         if (ev.ownership_defender.has_value()) {
-            ev.target_ownership_mean =
-                ComputeSubtreeNodeOwnershipMean(node_tracker, *ev.ownership_defender);
+            const auto node_eval =
+                EvaluateSubtreeNodeOwnership(node_tracker, *ev.ownership_defender);
+            ev.target_ownership_mean = node_eval.mean;
+            ev.witness_mask_source = node_eval.source;
         }
-        if (!kr.move_infos.empty() && !kr.move_infos.front().pv.empty()) {
-            ev.pv = kr.move_infos.front().pv;
+        ev.raw_first_reply_known = true;
+        ev.pv_inherited = false;
+        ev.inherited_from_query_id = std::nullopt;
+        ev.inherited_from_response_location = std::nullopt;
+        ev.saw_secondary_artificial = false;
+        if (!kr.move_infos.empty()) {
+            const MoveEvalInfo* best_reply = nullptr;
+            for (const MoveEvalInfo& info : kr.move_infos) {
+                if (best_reply == nullptr || info.visits > best_reply->visits ||
+                    (info.visits == best_reply->visits &&
+                     (info.policy_prior > best_reply->policy_prior ||
+                      (info.policy_prior == best_reply->policy_prior &&
+                       info.move.index < best_reply->move.index)))) {
+                    best_reply = &info;
+                }
+            }
+            if (best_reply != nullptr) {
+                if (best_reply->move.is_valid()) {
+                    ev.raw_first_reply = best_reply->move;
+                } else if (!best_reply->pv.empty() && best_reply->pv.front().is_valid()) {
+                    ev.raw_first_reply = best_reply->pv.front();
+                }
+                std::vector<MoveOrPass> tail = best_reply->pv;
+                if (tail.empty() || tail.front() != best_reply->move) {
+                    if (best_reply->move.is_valid()) {
+                        tail.insert(tail.begin(), best_reply->move);
+                    }
+                }
+                ev.pv = std::move(tail);
+            }
         }
         ev.reservation_id = res->id;
         ev.query_id = query->query_id;
@@ -1476,12 +1687,13 @@ RunTier2SubtreeVerification(
             -> boost::asio::awaitable<SubtreeNodeOutcome> {
         SubtreeNodeOutcome out;
         out.max_reached_plies = reached_plies;
+        out.max_explored_plies = reached_plies;
         out.best_line = branch_moves;
 
         auto fill_tt_depth_and_line = [&](Tier2TTEntry& entry) {
             entry.max_relative_plies =
-                (out.max_reached_plies >= reached_plies)
-                    ? (out.max_reached_plies - reached_plies)
+                (out.max_explored_plies >= reached_plies)
+                    ? (out.max_explored_plies - reached_plies)
                     : 0U;
             entry.best_line = out.best_line;
             entry.best_line_suffix.clear();
@@ -1599,37 +1811,90 @@ RunTier2SubtreeVerification(
             IsSampleSufficient(*pre_equal, min_visits, framed.probe(ProbeVariant::kEqual));
 
         Tier2TTLookupConstraint tt_constraint;
+        tt_constraint.supplied_strict_sufficient = pre_strict_sufficient;
+        tt_constraint.supplied_lenient_sufficient = pre_lenient_sufficient;
+        tt_constraint.supplied_equal_sufficient = pre_equal_sufficient;
         if (pre_strict_sufficient) {
             tt_constraint.supplied_strict_mean = *pre_strict->target_ownership_mean;
+            const EffectiveWitnessDomain s_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_strict);
+            tt_constraint.supplied_strict_witness_source = s_dom.source;
+            tt_constraint.supplied_strict_witness_mask = s_dom.mask;
         }
         if (pre_lenient_sufficient) {
             tt_constraint.supplied_lenient_mean = *pre_lenient->target_ownership_mean;
+            const EffectiveWitnessDomain l_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_lenient);
+            tt_constraint.supplied_lenient_witness_source = l_dom.source;
+            tt_constraint.supplied_lenient_witness_mask = l_dom.mask;
         }
         if (pre_equal_sufficient) {
             tt_constraint.supplied_equal_mean = *pre_equal->target_ownership_mean;
+            const EffectiveWitnessDomain e_dom =
+                ResolveEffectiveWitnessDomain(node_tracker, *pre_equal);
+            tt_constraint.supplied_equal_witness_source = e_dom.source;
+            tt_constraint.supplied_equal_witness_mask = e_dom.mask;
         }
         if (pre_strict_sufficient && pre_lenient_sufficient &&
-            *pre_strict->target_ownership_mean <= options.solver_config.theta_ko_dead &&
-            *pre_lenient->target_ownership_mean >= options.solver_config.theta_ko_alive) {
+            CheckSharedMaskKoFlip(
+                ctx,
+                (reached_plies == 0U) ? root_cand : branch_moves.back().move,
+                *pre_strict,
+                *pre_lenient,
+                options.solver_config,
+                clean_roi,
+                artificial_mask)) {
             tt_constraint.supplied_observes_ko_flip = true;
         }
-        tt_constraint.supplied_equal_pv_reply = ExtractNextLegalPvReply(
-            node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, pre_equal);
+        tt_constraint.node_has_simple_ko_point = node_tracker.board().simple_ko_point.has_value();
+        tt_constraint.allow_upper_bound = false;
 
         std::vector<MoveOrPass> required_replies;
-        auto push_required_pv = [&](const std::optional<ProbeSampleEvidence>& ev) {
-            const std::optional<MoveOrPass> req_mv = ExtractNextLegalPvReply(
+        auto inspect_and_register_caller_pv = [&](const std::optional<ProbeSampleEvidence>& ev) {
+            const PvReplyInspection insp = InspectNextPvReply(
                 node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, ev);
-            if (req_mv.has_value() &&
-                std::find(required_replies.begin(), required_replies.end(), *req_mv) ==
+            if (insp.kind == PvReplyInspectionKind::kLegalInRoi && insp.move.has_value()) {
+                if (std::find(required_replies.begin(), required_replies.end(), *insp.move) ==
                     required_replies.end()) {
-                required_replies.push_back(*req_mv);
+                    required_replies.push_back(*insp.move);
+                }
+            } else if (insp.kind == PvReplyInspectionKind::kIllegalOrPsk) {
+                tt_constraint.caller_pv_blocks_tt_hit = true;
+            } else if (insp.kind == PvReplyInspectionKind::kExternalOrArtificial) {
+                if (!(tt_constraint.supplied_observes_ko_flip &&
+                      tt_constraint.node_has_simple_ko_point)) {
+                    tt_constraint.caller_pv_blocks_tt_hit = true;
+                }
             }
         };
-        push_required_pv(pre_strict);
-        push_required_pv(pre_lenient);
-        if (tt_constraint.supplied_observes_ko_flip) {
-            push_required_pv(pre_equal);
+        if (pre_strict_sufficient) {
+            inspect_and_register_caller_pv(pre_strict);
+        }
+        if (pre_lenient_sufficient) {
+            inspect_and_register_caller_pv(pre_lenient);
+        }
+        // R2-P0-1: Independently classify sufficient caller equal PV regardless of whether
+        // both base probes are already sufficient. Lookup enforces it iff entry or caller
+        // observes a ko flip, avoiding non-ko pollution while closing partial-base gaps.
+        if (pre_equal_sufficient) {
+            const PvReplyInspection eq_insp = InspectNextPvReply(
+                node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, pre_equal);
+            switch (eq_insp.kind) {
+                case PvReplyInspectionKind::kNone:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kNone;
+                    break;
+                case PvReplyInspectionKind::kLegalInRoi:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kLegalInRoi;
+                    tt_constraint.supplied_equal_pv_reply = eq_insp.move;
+                    break;
+                case PvReplyInspectionKind::kIllegalOrPsk:
+                    tt_constraint.supplied_equal_pv_kind = Tier2CallerPvKind::kIllegalOrPsk;
+                    break;
+                case PvReplyInspectionKind::kExternalOrArtificial:
+                    tt_constraint.supplied_equal_pv_kind =
+                        Tier2CallerPvKind::kExternalOrArtificial;
+                    break;
+            }
         }
         auto push_extra_req = [&](MoveOrPass req_mv) {
             if (!req_mv.is_valid() || !node_tracker.is_legal(req_mv)) {
@@ -1661,11 +1926,14 @@ RunTier2SubtreeVerification(
             cached.has_value()) {
             out.settled = cached->settled;
             out.refuted = cached->refuted;
+            out.is_upper_bound_only = cached->is_upper_bound_only;
+            out.upper_bound_status = cached->upper_bound_status;
             out.deep_rule_witness_seen = cached->deep_rule_witness_seen;
             out.rule_proven_at_deep_node = cached->is_direct_rule_proof;
             out.status = cached->status;
             out.branch_stop_reason = cached->branch_stop_reason;
-            out.max_reached_plies = reached_plies + cached->max_relative_plies;
+            out.max_explored_plies = reached_plies + cached->max_relative_plies;
+            out.max_reached_plies = out.max_explored_plies;
             if (!cached->best_line_suffix.empty()) {
                 out.best_line = branch_moves;
                 out.best_line.insert(
@@ -1743,7 +2011,10 @@ RunTier2SubtreeVerification(
         const bool lenient_has_flip_val =
             lenient_ev.has_value() && lenient_ev->target_ownership_mean.has_value() &&
             *lenient_ev->target_ownership_mean >= options.solver_config.theta_ko_alive;
-        if (strict_has_flip_val && lenient_has_flip_val &&
+        if (strict_ev.has_value() && lenient_ev.has_value() &&
+            (strict_has_flip_val && lenient_has_flip_val) &&
+            (node_tracker.target().survival_semantics == SurvivalSemantics::kKeepOriginalChain ||
+             strict_ev->witness_mask_source != WitnessMaskSource::kTargetZoneDeathFallback) &&
             (!equal_ev.has_value() ||
              !IsSampleSufficient(*equal_ev, min_visits, framed.probe(ProbeVariant::kEqual)))) {
             if (!tracker.ko_flip_observed() && strict_ev->reservation_id != 0U) {
@@ -1793,12 +2064,42 @@ RunTier2SubtreeVerification(
             co_return out;
         }
 
+        // K11: empty zone witness fallback may ONLY confirm death (<= theta_unconditional_dead).
+        const EffectiveWitnessDomain strict_eff_dom =
+            strict_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *strict_ev)
+                                  : EffectiveWitnessDomain{};
+        const EffectiveWitnessDomain lenient_eff_dom =
+            lenient_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *lenient_ev)
+                                   : EffectiveWitnessDomain{};
+        const EffectiveWitnessDomain equal_eff_dom =
+            equal_ev.has_value() ? ResolveEffectiveWitnessDomain(node_tracker, *equal_ev)
+                                 : EffectiveWitnessDomain{};
+        if (node_tracker.target().survival_semantics == SurvivalSemantics::kLiveInZone &&
+            (strict_eff_dom.source == WitnessMaskSource::kTargetZoneDeathFallback ||
+             lenient_eff_dom.source == WitnessMaskSource::kTargetZoneDeathFallback)) {
+            if (local_eval.status != LifeStatus::kDead) {
+                out.settled = false;
+                out.status = LifeStatus::kUnknown;
+                out.branch_stop_reason = Tier2BranchStopReason::kInsufficientEvidence;
+                out.unresolved_reason = "empty_zone_witness_cannot_classify_alive_or_ko";
+                co_return out;
+            }
+        }
+
         auto fill_tt_local_evidence = [&](Tier2TTEntry& entry) {
             entry.ko_flip_observed = local_eval.ko_flip;
             entry.strict_ownership_mean = local_eval.strict_mean;
             entry.lenient_ownership_mean = local_eval.lenient_mean;
             entry.equal_ownership_mean = local_eval.equal_mean;
+            entry.strict_from_caller_input = pre_strict_sufficient;
+            entry.lenient_from_caller_input = pre_lenient_sufficient;
             entry.equal_from_caller_input = pre_equal_sufficient;
+            entry.strict_witness_source = strict_eff_dom.source;
+            entry.lenient_witness_source = lenient_eff_dom.source;
+            entry.equal_witness_source = equal_eff_dom.source;
+            entry.strict_witness_mask = strict_eff_dom.mask;
+            entry.lenient_witness_mask = lenient_eff_dom.mask;
+            entry.equal_witness_mask = equal_eff_dom.mask;
         };
 
         // Merge move_infos from strict, lenient, and (when ko flip observed) equal to determine critical replies.
@@ -1830,15 +2131,44 @@ RunTier2SubtreeVerification(
             return info.visits < options.min_reply_visits;
         });
 
-        std::optional<MoveOrPass> strict_pv_reply = ExtractNextLegalPvReply(
+        const PvReplyInspection strict_pv_insp = InspectNextPvReply(
             node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, strict_ev);
-        std::optional<MoveOrPass> lenient_pv_reply = ExtractNextLegalPvReply(
+        const PvReplyInspection lenient_pv_insp = InspectNextPvReply(
             node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, lenient_ev);
-        std::optional<MoveOrPass> equal_pv_reply =
+        const PvReplyInspection equal_pv_insp =
             local_eval.ko_flip
-                ? ExtractNextLegalPvReply(
+                ? InspectNextPvReply(
                       node_tracker, root_cand, reached_plies, clean_roi, artificial_mask, equal_ev)
-                : std::nullopt;
+                : PvReplyInspection{};
+
+        // K3: Never silently drop artificial/external/illegal PV continuations and settle as a leaf.
+        auto blocks_on_pv_dependency = [&](const PvReplyInspection& insp) noexcept -> bool {
+            if (insp.kind == PvReplyInspectionKind::kNone ||
+                insp.kind == PvReplyInspectionKind::kLegalInRoi) {
+                return false;
+            }
+            if (insp.kind == PvReplyInspectionKind::kExternalOrArtificial &&
+                local_eval.ko_flip && node_tracker.board().simple_ko_point.has_value()) {
+                return false;
+            }
+            return true;
+        };
+        if (blocks_on_pv_dependency(strict_pv_insp) ||
+            blocks_on_pv_dependency(lenient_pv_insp) ||
+            blocks_on_pv_dependency(equal_pv_insp)) {
+            out.settled = false;
+            out.status = LifeStatus::kUnknown;
+            out.branch_stop_reason = Tier2BranchStopReason::kInsufficientEvidence;
+            out.unresolved_reason = "pv_depends_on_artificial_or_external_move";
+            co_return out;
+        }
+
+        std::optional<MoveOrPass> strict_pv_reply =
+            (strict_pv_insp.kind == PvReplyInspectionKind::kLegalInRoi) ? strict_pv_insp.move : std::nullopt;
+        std::optional<MoveOrPass> lenient_pv_reply =
+            (lenient_pv_insp.kind == PvReplyInspectionKind::kLegalInRoi) ? lenient_pv_insp.move : std::nullopt;
+        std::optional<MoveOrPass> equal_pv_reply =
+            (equal_pv_insp.kind == PvReplyInspectionKind::kLegalInRoi) ? equal_pv_insp.move : std::nullopt;
         std::optional<MoveOrPass> pv_hint =
             strict_pv_reply.has_value()
                 ? strict_pv_reply
@@ -1919,6 +2249,14 @@ RunTier2SubtreeVerification(
                 tt_ptr->store(tt_key, std::move(entry));
                 co_return out;
             }
+            // K2: Non-truncated leaf with probe conflict, gray zone, or unknown status is kInsufficientEvidence.
+            out.settled = false;
+            out.status = LifeStatus::kUnknown;
+            out.branch_stop_reason = Tier2BranchStopReason::kInsufficientEvidence;
+            out.unresolved_reason = local_eval.reason.empty()
+                                        ? "leaf_probe_conflict_or_gray_zone"
+                                        : local_eval.reason;
+            co_return out;
         }
 
         // Depth limit check: if critical replies or probe conflict remain unverified at tier2_max_plies, stay unresolved.
@@ -1971,11 +2309,10 @@ RunTier2SubtreeVerification(
         }
 
         if (child_launches.empty()) {
-            out.settled = (local_eval.status != LifeStatus::kUnknown && !local_eval.probe_conflict);
-            out.status = out.settled ? local_eval.status : LifeStatus::kUnknown;
-            out.branch_stop_reason = out.settled ? Tier2BranchStopReason::kSettled
-                                                : Tier2BranchStopReason::kInsufficientEvidence;
-            out.unresolved_reason = out.settled ? "" : "no_legal_critical_replies";
+            out.settled = false;
+            out.status = LifeStatus::kUnknown;
+            out.branch_stop_reason = Tier2BranchStopReason::kInsufficientEvidence;
+            out.unresolved_reason = "no_legal_critical_replies";
             co_return out;
         }
 
@@ -2022,7 +2359,7 @@ RunTier2SubtreeVerification(
                         StatusRank(c_out.status, resolved_polarity, problem.preference_order);
                     const bool refutes_branch =
                         (problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove)
-                            ? !DoesStatusSatisfyGoal(problem, resolved_polarity, c_out.status)
+                            ? DoesUpperBoundExcludeGoal(problem, resolved_polarity, child_rank)
                             : (child_rank <= lowest_rank);
                     if (refutes_branch) {
                         // AND-node strict rule refutation cancels ONLY sibling replies in THIS AND node.
@@ -2043,6 +2380,7 @@ RunTier2SubtreeVerification(
         }
 
         for (const SubtreeNodeOutcome& c : child_outcomes) {
+            out.max_explored_plies = std::max(out.max_explored_plies, c.max_explored_plies);
             out.max_reached_plies = std::max(out.max_reached_plies, c.max_reached_plies);
             if (c.deep_rule_witness_seen) {
                 out.deep_rule_witness_seen = true;
@@ -2084,26 +2422,94 @@ RunTier2SubtreeVerification(
             }
             if (rule_refute_idx.has_value()) {
                 const SubtreeNodeOutcome& ref_c = child_outcomes[*rule_refute_idx];
-                out.settled = true;
-                out.refuted = true;
+                const bool all_children_settled_exact =
+                    (child_outcomes.size() == child_launches.size()) &&
+                    !ordered_replies.truncated_critical &&
+                    std::all_of(child_outcomes.begin(), child_outcomes.end(), [](const SubtreeNodeOutcome& c) {
+                        return c.settled;
+                    });
                 out.deep_rule_witness_seen = true;
-                out.status = ref_c.status;
-                out.branch_stop_reason = Tier2BranchStopReason::kRefuted;
                 out.best_line = ref_c.best_line;
+                out.max_reached_plies = ref_c.best_line.empty()
+                                            ? reached_plies
+                                            : static_cast<uint32_t>(ref_c.best_line.size() - 1U);
+                if (rule_refute_rank <= lowest_rank || all_children_settled_exact) {
+                    // Exact worst value: either hits theoretical minimum, or every sibling also settled.
+                    LifeStatus exact_status = ref_c.status;
+                    uint8_t exact_rank = rule_refute_rank;
+                    if (all_children_settled_exact) {
+                        for (const SubtreeNodeOutcome& c : child_outcomes) {
+                            const uint8_t r = StatusRank(
+                                c.status, resolved_polarity, problem.preference_order);
+                            if (r < exact_rank) {
+                                exact_rank = r;
+                                exact_status = c.status;
+                                out.best_line = c.best_line;
+                                out.max_reached_plies =
+                                    c.best_line.empty()
+                                        ? reached_plies
+                                        : static_cast<uint32_t>(c.best_line.size() - 1U);
+                            }
+                        }
+                    }
+                    out.settled = true;
+                    out.refuted = true;
+                    out.is_upper_bound_only = false;
+                    out.upper_bound_status = exact_status;
+                    out.status = exact_status;
+                    out.branch_stop_reason = Tier2BranchStopReason::kRefuted;
+
+                    Tier2TTEntry entry;
+                    entry.status = out.status;
+                    entry.upper_bound_status = exact_status;
+                    entry.is_upper_bound_only = false;
+                    entry.max_evidence_level = EvidenceLevel::kEngineEstimated;
+                    entry.settled = true;
+                    entry.refuted = true;
+                    entry.deep_rule_witness_seen = true;
+                    entry.is_exact_terminal = true;
+                    entry.searched_remaining_plies = remaining_plies;
+                    entry.searched_max_replies_per_ply = options.max_replies_per_ply;
+                    entry.branch_stop_reason = Tier2BranchStopReason::kRefuted;
+                    fill_tt_local_evidence(entry);
+                    record_verified_replies(entry);
+                    fill_tt_depth_and_line(entry);
+                    entry.max_relative_plies =
+                        (out.max_reached_plies >= reached_plies)
+                            ? (out.max_reached_plies - reached_plies)
+                            : 0U;
+                    tt_ptr->store(tt_key, std::move(entry));
+                    co_return out;
+                }
+
+                // S7: A single refutation above the theoretical minimum proves only an upper bound!
+                out.settled = false;
+                out.refuted = true;
+                out.is_upper_bound_only = true;
+                out.upper_bound_status = ref_c.status;
+                out.status = LifeStatus::kUnknown;
+                out.branch_stop_reason = Tier2BranchStopReason::kRefuted;
+                out.unresolved_reason = "and_refutation_upper_bound_only";
 
                 Tier2TTEntry entry;
-                entry.status = out.status;
-                entry.max_evidence_level = EvidenceLevel::kEngineEstimated;
-                entry.settled = true;
+                entry.status = LifeStatus::kUnknown;
+                entry.upper_bound_status = ref_c.status;
+                entry.is_upper_bound_only = true;
+                entry.max_evidence_level = EvidenceLevel::kUnresolved;
+                entry.settled = false;
                 entry.refuted = true;
                 entry.deep_rule_witness_seen = true;
-                entry.is_exact_terminal = true;
+                entry.is_exact_terminal = false;
                 entry.searched_remaining_plies = remaining_plies;
                 entry.searched_max_replies_per_ply = options.max_replies_per_ply;
                 entry.branch_stop_reason = Tier2BranchStopReason::kRefuted;
                 fill_tt_local_evidence(entry);
                 record_verified_replies(entry);
                 fill_tt_depth_and_line(entry);
+                entry.max_relative_plies =
+                    (out.max_reached_plies >= reached_plies)
+                        ? (out.max_reached_plies - reached_plies)
+                        : 0U;
                 tt_ptr->store(tt_key, std::move(entry));
                 co_return out;
             }
@@ -2115,6 +2521,47 @@ RunTier2SubtreeVerification(
                     return c.settled;
                 });
             if (!all_children_settled) {
+                // Propagate tightest provable upper bound if any child carried an upper-bound refutation.
+                std::optional<LifeStatus> tightest_ub;
+                uint8_t tightest_ub_rank = std::numeric_limits<uint8_t>::max();
+                std::vector<ColoredMove> tightest_ub_line;
+                for (const SubtreeNodeOutcome& c : child_outcomes) {
+                    if (c.is_upper_bound_only && c.upper_bound_status.has_value()) {
+                        const uint8_t r = StatusRank(
+                            *c.upper_bound_status, resolved_polarity, problem.preference_order);
+                        if (r > 0U && r < tightest_ub_rank) {
+                            tightest_ub_rank = r;
+                            tightest_ub = *c.upper_bound_status;
+                            tightest_ub_line = c.best_line;
+                        }
+                    } else if (c.settled && c.status != LifeStatus::kUnknown) {
+                        const uint8_t r = StatusRank(
+                            c.status, resolved_polarity, problem.preference_order);
+                        if (r > 0U && r < tightest_ub_rank) {
+                            tightest_ub_rank = r;
+                            tightest_ub = c.status;
+                            tightest_ub_line = c.best_line;
+                        }
+                    }
+                }
+                if (tightest_ub.has_value() &&
+                    ((problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove &&
+                      DoesUpperBoundExcludeGoal(problem, resolved_polarity, tightest_ub_rank)) ||
+                     tightest_ub_rank <= lowest_rank)) {
+                    out.is_upper_bound_only = (tightest_ub_rank > lowest_rank);
+                    out.upper_bound_status = tightest_ub;
+                    out.settled = !out.is_upper_bound_only;
+                    out.refuted = true;
+                    out.status = out.settled ? *tightest_ub : LifeStatus::kUnknown;
+                    out.branch_stop_reason = Tier2BranchStopReason::kRefuted;
+                    out.unresolved_reason = out.settled ? "" : "and_refutation_upper_bound_only";
+                    if (!tightest_ub_line.empty()) {
+                        out.best_line = std::move(tightest_ub_line);
+                        out.max_reached_plies = static_cast<uint32_t>(out.best_line.size() - 1U);
+                    }
+                    co_return out;
+                }
+
                 out.settled = false;
                 out.status = LifeStatus::kUnknown;
                 Tier2BranchStopReason worst_stop = Tier2BranchStopReason::kDepthLimit;
@@ -2130,6 +2577,9 @@ RunTier2SubtreeVerification(
                         c.branch_stop_reason == Tier2BranchStopReason::kBudgetExhausted) {
                         worst_stop = c.branch_stop_reason;
                         out.unresolved_reason = c.unresolved_reason;
+                        if (!c.best_line.empty()) {
+                            out.best_line = c.best_line;
+                        }
                         picked = true;
                         if (worst_stop == Tier2BranchStopReason::kEngineError) {
                             out.engine_error_aborted = true;
@@ -2219,6 +2669,69 @@ RunTier2SubtreeVerification(
                     return c.settled;
                 });
             if (!all_children_settled) {
+                // S7: If all expanded OR children are settled or upper-bounded, check exact dominance
+                // or combined upper-bound refutation.
+                const bool all_bounded =
+                    child_outcomes.size() == child_launches.size() &&
+                    !ordered_replies.truncated_critical &&
+                    std::all_of(child_outcomes.begin(), child_outcomes.end(), [](const SubtreeNodeOutcome& c) {
+                        return c.settled || (c.is_upper_bound_only && c.upper_bound_status.has_value());
+                    });
+                if (all_bounded) {
+                    std::optional<std::size_t> best_exact_idx;
+                    uint8_t best_exact_rank = 0U;
+                    uint8_t max_ub_rank = 0U;
+                    std::optional<LifeStatus> max_ub_status;
+                    std::vector<ColoredMove> max_ub_line;
+                    for (std::size_t i = 0; i < child_outcomes.size(); ++i) {
+                        const SubtreeNodeOutcome& c = child_outcomes[i];
+                        if (c.settled && c.status != LifeStatus::kUnknown) {
+                            const uint8_t r = StatusRank(
+                                c.status, resolved_polarity, problem.preference_order);
+                            if (!best_exact_idx.has_value() || r > best_exact_rank) {
+                                best_exact_rank = r;
+                                best_exact_idx = i;
+                            }
+                        } else if (c.is_upper_bound_only && c.upper_bound_status.has_value()) {
+                            const uint8_t r = StatusRank(
+                                *c.upper_bound_status, resolved_polarity, problem.preference_order);
+                            if (r > max_ub_rank) {
+                                max_ub_rank = r;
+                                max_ub_status = *c.upper_bound_status;
+                                max_ub_line = c.best_line;
+                            }
+                        }
+                    }
+                    if (best_exact_idx.has_value() && best_exact_rank >= max_ub_rank) {
+                        const SubtreeNodeOutcome& best_c = child_outcomes[*best_exact_idx];
+                        out.settled = true;
+                        out.status = best_c.status;
+                        out.refuted =
+                            (local_rank > 0U && best_exact_rank < local_rank) ||
+                            (problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove &&
+                             !DoesStatusSatisfyGoal(problem, resolved_polarity, out.status));
+                        out.branch_stop_reason = out.refuted ? Tier2BranchStopReason::kRefuted
+                                                             : Tier2BranchStopReason::kSettled;
+                        out.best_line = best_c.best_line;
+                        co_return out;
+                    }
+                    if (max_ub_status.has_value() &&
+                        problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove &&
+                        DoesUpperBoundExcludeGoal(problem, resolved_polarity, max_ub_rank)) {
+                        out.settled = false;
+                        out.refuted = true;
+                        out.is_upper_bound_only = true;
+                        out.upper_bound_status = max_ub_status;
+                        out.status = LifeStatus::kUnknown;
+                        out.branch_stop_reason = Tier2BranchStopReason::kRefuted;
+                        out.unresolved_reason = "or_all_branches_upper_bound_excluded";
+                        if (!max_ub_line.empty()) {
+                            out.best_line = std::move(max_ub_line);
+                        }
+                        co_return out;
+                    }
+                }
+
                 out.settled = false;
                 out.status = LifeStatus::kUnknown;
                 Tier2BranchStopReason stop_r = Tier2BranchStopReason::kDepthLimit;
@@ -2226,6 +2739,9 @@ RunTier2SubtreeVerification(
                     if (!c.settled) {
                         stop_r = c.branch_stop_reason;
                         out.unresolved_reason = c.unresolved_reason;
+                        if (!c.best_line.empty()) {
+                            out.best_line = c.best_line;
+                        }
                         if (stop_r == Tier2BranchStopReason::kEngineError) {
                             out.engine_error_aborted = true;
                             break;
@@ -2287,10 +2803,14 @@ RunTier2SubtreeVerification(
             const SubtreeNodeOutcome& best_c = child_outcomes[max_idx];
             out.settled = true;
             out.status = best_c.status;
-            out.refuted = std::all_of(
-                child_outcomes.begin(),
-                child_outcomes.end(),
-                [](const SubtreeNodeOutcome& c) { return c.refuted; });
+            out.refuted =
+                (local_rank > 0U && max_rank < local_rank) ||
+                (problem.objective_mode == QueryObjectiveMode::kFindSatisfyingMove &&
+                 !DoesStatusSatisfyGoal(problem, resolved_polarity, out.status)) ||
+                std::all_of(
+                    child_outcomes.begin(),
+                    child_outcomes.end(),
+                    [](const SubtreeNodeOutcome& c) { return c.refuted; });
             out.branch_stop_reason =
                 out.refuted ? Tier2BranchStopReason::kRefuted : Tier2BranchStopReason::kSettled;
             out.best_line = best_c.best_line;
@@ -2495,15 +3015,20 @@ RunTier2SubtreeVerification(
             co_return;
         }
 
-        cand_out.max_reached_plies = sub_out.max_reached_plies;
+        cand_out.is_upper_bound_only = sub_out.is_upper_bound_only;
+        cand_out.upper_bound_status = sub_out.upper_bound_status;
         cand_out.branch_stop_reason = sub_out.branch_stop_reason;
         cand_out.deep_rule_witness_seen = sub_out.deep_rule_witness_seen;
         cand_out.refuted = sub_out.refuted;
         cand_out.principal_line = sub_out.best_line;
+        cand_out.max_reached_plies =
+            sub_out.best_line.empty()
+                ? 0U
+                : static_cast<uint32_t>(sub_out.best_line.size() - 1U);
 
         Tier2BranchRecord br;
         br.root_candidate = inp.root_candidate;
-        br.reached_plies = sub_out.max_reached_plies;
+        br.reached_plies = cand_out.max_reached_plies;
         br.branch_stop_reason = sub_out.branch_stop_reason;
         br.line = sub_out.best_line;
         result.tier2_branches.push_back(std::move(br));

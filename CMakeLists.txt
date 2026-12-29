@@ -50,6 +50,15 @@ if(MSVC)
     if(MSVC_VERSION LESS 1934)
         message(FATAL_ERROR "MSVC >= 19.34 (Visual Studio 2022 v143) is required.")
     endif()
+    if(DEFINED VCPKG_PLATFORM_TOOLSET AND NOT "${VCPKG_PLATFORM_TOOLSET}" STREQUAL "")
+        if(VCPKG_PLATFORM_TOOLSET STREQUAL "v143" AND (MSVC_VERSION LESS 1930 OR MSVC_VERSION GREATER_EQUAL 1950))
+            message(FATAL_ERROR "VCPKG_PLATFORM_TOOLSET=v143 conflicts with outer MSVC_VERSION=${MSVC_VERSION} (need v143 19.3x/19.4x compiler)")
+        endif()
+        if(VCPKG_PLATFORM_TOOLSET STREQUAL "v145" AND MSVC_VERSION LESS 1950)
+            message(FATAL_ERROR "VCPKG_PLATFORM_TOOLSET=v145 conflicts with outer MSVC_VERSION=${MSVC_VERSION} (need v145 19.5x+ compiler)")
+        endif()
+    endif()
+    message(STATUS "Tsumego MSVC identity: compiler=${CMAKE_CXX_COMPILER}, version=${CMAKE_CXX_COMPILER_VERSION}, MSVC_VERSION=${MSVC_VERSION}, VCPKG_PLATFORM_TOOLSET=${VCPKG_PLATFORM_TOOLSET}")
     target_compile_options(tsumego_compiler_options INTERFACE
         /utf-8
         /Zc:__cplusplus
@@ -536,3 +545,45 @@ gtest_discover_tests(eval_cli_test PROPERTIES
     LABELS live
     TIMEOUT 1500
 )
+
+# T8.3: Windows Job Object and Linux parent-death process lifecycle.
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(process_lifecycle_test
+        tests/engine/process_lifecycle_test.cpp
+    )
+    target_link_libraries(process_lifecycle_test PRIVATE
+        tsumego_engine_client
+        Boost::process
+        GTest::gtest
+    )
+    gtest_discover_tests(process_lifecycle_test PROPERTIES TIMEOUT 120)
+endif()
+
+if(WIN32)
+    add_executable(stack_sampler
+        scripts/stack_sampler_main.cpp
+    )
+    target_link_libraries(stack_sampler PRIVATE
+        tsumego_compiler_options
+        ntdll
+    )
+endif()
+
+# T8.3 engineering install baseline (T5.5 production engine bundle / clean-machine GPU acceptance is separate).
+include(GNUInstallDirs)
+if(WIN32)
+    install(TARGETS tsumego-eval
+        RUNTIME_DEPENDENCY_SET tsumego_eval_runtime_deps
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(RUNTIME_DEPENDENCY_SET tsumego_eval_runtime_deps
+        PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+        POST_EXCLUDE_REGEXES ".*[Ss][Yy][Ss][Tt][Ee][Mm]32.*" ".*[Ww][Ii][Nn][Ss][Xx][Ss].*"
+        DIRECTORIES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin"
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+else()
+    install(TARGETS tsumego-eval
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()

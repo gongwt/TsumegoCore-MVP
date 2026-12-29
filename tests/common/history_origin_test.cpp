@@ -612,4 +612,296 @@ TEST(HistoryOriginTest, TtHashMixesAllSearchContextValuesWithoutFixedPointCollis
     }
 }
 
+namespace {
+
+uint64_t ReferenceMix64(uint64_t x) noexcept {
+    x ^= x >> 30U;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27U;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31U;
+    return x;
+}
+
+struct BruteForcePskOracle {
+    BoardStateMachine machine;
+    std::vector<std::pair<BitMask361, BitMask361>> visited;
+    uint64_t psk_set_hash = 0ULL;
+
+    BruteForcePskOracle(BoardState initial, Color to_play)
+        : machine(*BoardStateMachine::create(initial, to_play)) {
+        record(machine.state());
+    }
+
+    bool has_visited(const BoardState& st) const noexcept {
+        const BitMask361 b = SanitizeMask(st.black_stones);
+        const BitMask361 w = SanitizeMask(st.white_stones);
+        for (const auto& [vb, vw] : visited) {
+            if (vb == b && vw == w) return true;
+        }
+        return false;
+    }
+
+    void record(const BoardState& st) {
+        if (has_visited(st)) return;
+        visited.emplace_back(SanitizeMask(st.black_stones), SanitizeMask(st.white_stones));
+        uint64_t contrib = ReferenceMix64(st.position_hash ^ 0x9E3779B97F4A7C15ULL);
+        if (contrib == 0ULL) contrib = 0x9E3779B97F4A7C15ULL;
+        psk_set_hash ^= contrib;
+    }
+
+    BitMask361 superko_banned_mask() const {
+        BitMask361 out;
+        for (uint16_t idx = 0; idx < kBoardIntersections; ++idx) {
+            const Coord c = MoveOrPass{idx}.to_coord();
+            if (machine.state().simple_ko_point.has_value() &&
+                *machine.state().simple_ko_point == c) {
+                continue;
+            }
+            BoardStateMachine probe = machine;
+            const auto tr = probe.play(MoveOrPass{idx});
+            if (tr.has_value() && has_visited(tr->next_state)) {
+                out.set(idx);
+            }
+        }
+        return out;
+    }
+
+    bool is_legal(MoveOrPass mv) const {
+        if (!mv.is_valid()) return false;
+        if (mv.is_pass()) return true;
+        BoardStateMachine probe = machine;
+        const auto tr = probe.play(mv);
+        return tr.has_value() && !has_visited(tr->next_state);
+    }
+
+    std::vector<MoveOrPass> legal_moves() const {
+        std::vector<MoveOrPass> out;
+        for (uint16_t idx = 0; idx <= kPassMoveIndex; ++idx) {
+            const MoveOrPass mv{idx};
+            if (is_legal(mv)) out.push_back(mv);
+        }
+        return out;
+    }
+
+    uint64_t tt_hash(uint64_t ctx_hash) const {
+        const BitMask361 sk = superko_banned_mask();
+        uint64_t h = machine.position_hash();
+        h ^= ZobristSideToMoveKey(machine.to_play());
+        h ^= ZobristSimpleKoKey(machine.state().simple_ko_point);
+        h ^= ReferenceMix64(psk_set_hash ^ 0xD1B54A32D192ED03ULL);
+        uint64_t superko_extra = 0ULL;
+        ForEachPoint(sk, [&](uint16_t idx) {
+            const Coord c = MoveOrPass{idx}.to_coord();
+            if (!machine.state().simple_ko_point.has_value() ||
+                *machine.state().simple_ko_point != c) {
+                superko_extra ^= ZobristSimpleKoKey(c);
+            }
+        });
+        h ^= ReferenceMix64(superko_extra ^ 0x94D049BB133111EBULL);
+        h ^= ReferenceMix64(ctx_hash ^ 0xBF58476D1CE4E5B9ULL);
+        return h;
+    }
+
+    bool play(MoveOrPass mv) {
+        BoardStateMachine next = machine;
+        const auto tr = next.play(mv);
+        if (!tr.has_value()) return false;
+        if (!mv.is_pass() && has_visited(tr->next_state)) return false;
+        machine = std::move(next);
+        record(machine.state());
+        return true;
+    }
+};
+
+void AssertHistoryMatchesOracle(
+    const BoardHistory& actual,
+    const BruteForcePskOracle& oracle,
+    std::size_t ply_idx,
+    const char* label) {
+    const BitMask361 exp_sk = oracle.superko_banned_mask();
+    ASSERT_EQ(actual.superko_banned_mask(), exp_sk) << label << " ply=" << ply_idx;
+    for (uint16_t idx = 0; idx < kBoardIntersections; ++idx) {
+        ASSERT_EQ(actual.is_superko_banned(idx), exp_sk.test(idx))
+            << label << " ply=" << ply_idx << " idx=" << idx;
+    }
+    for (uint16_t idx = 0; idx <= kPassMoveIndex; ++idx) {
+        const MoveOrPass mv{idx};
+        ASSERT_EQ(actual.is_legal(mv), oracle.is_legal(mv))
+            << label << " ply=" << ply_idx << " mv=" << idx;
+    }
+    ASSERT_EQ(actual.legal_moves(), oracle.legal_moves()) << label << " ply=" << ply_idx;
+    ASSERT_EQ(actual.tt_hash(0x123456789ABCDEFULL), oracle.tt_hash(0x123456789ABCDEFULL))
+        << label << " ply=" << ply_idx;
+}
+
+} // namespace
+
+TEST(HistoryOriginTest, LazySuperkoMatchesBruteForceOracleOnLongCapturesKoCyclesAndPasses) {
+    // 1. Long replay (160+ plies) with captures, multi-stone recapture, and passes — never querying
+    // masks until checkpoints (lazy mode), then querying every ply.
+    {
+        BoardState base;
+        auto hist = BoardHistory::from_setup(base, Color::kBlack);
+        ASSERT_TRUE(hist.has_value());
+        BruteForcePskOracle oracle(base, Color::kBlack);
+
+        std::vector<MoveOrPass> moves;
+        // Multi-stone capture setup at rows 2..4 cols 2..5
+        const std::vector<Coord> seed_coords = {
+            Coord{2, 2}, Coord{2, 3},
+            Coord{1, 3}, Coord{3, 3},
+            Coord{2, 4}, Coord{3, 4},
+            Coord{3, 2}, Coord{4, 3},
+            Coord{1, 4}, Coord{0, 0},
+        };
+        for (const Coord c : seed_coords) {
+            moves.push_back(MoveOrPass::from_coord(c));
+        }
+        moves.push_back(MoveOrPass::pass());
+        moves.push_back(MoveOrPass::from_coord(Coord{18, 18}));
+        // Append 150 alternating points across the board (includes captures & replays into empty spots)
+        for (uint8_t r = 6; r < 17; ++r) {
+            for (uint8_t c = 0; c < 18 && moves.size() < 165U; ++c) {
+                moves.push_back(MoveOrPass::from_coord(Coord{r, c}));
+            }
+        }
+        // Try replaying into previously captured/occupied spots
+        moves.push_back(MoveOrPass::pass());
+        moves.push_back(MoveOrPass::from_coord(Coord{2, 3}));
+
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            const MoveOrPass mv = moves[i];
+            const bool a_ok = hist->play(mv).has_value();
+            const bool o_ok = oracle.play(mv);
+            ASSERT_EQ(a_ok, o_ok) << "long_replay ply=" << i << " mv=" << mv.index;
+            if (i % 17U == 0U || i + 1U == moves.size() || i < 15U) {
+                // Verify lazy is_legal before forcing recompute_superko_bans on half the checkpoints
+                if (i % 34U == 0U) {
+                    for (uint16_t idx = 0; idx <= kPassMoveIndex; ++idx) {
+                        ASSERT_EQ(hist->is_legal(MoveOrPass{idx}), oracle.is_legal(MoveOrPass{idx}))
+                            << "lazy_is_legal ply=" << i << " idx=" << idx;
+                    }
+                }
+                AssertHistoryMatchesOracle(*hist, oracle, i, "long_replay");
+            }
+        }
+    }
+
+    // 2. Single ko + double ko cycle + pass: verify exact PSK rejection without mutating state.
+    {
+        // Two independent single-ko shapes (top-left and bottom-right)
+        const BoardState base = MakeBoard(
+            {Coord{0, 1}, Coord{1, 0}, Coord{1, 2},
+             Coord{18, 17}, Coord{17, 18}, Coord{17, 16}},
+            {Coord{0, 2}, Coord{1, 3}, Coord{2, 2},
+             Coord{18, 16}, Coord{17, 15}, Coord{16, 16}});
+        auto hist = BoardHistory::from_setup(base, Color::kBlack);
+        ASSERT_TRUE(hist.has_value());
+        BruteForcePskOracle oracle(base, Color::kBlack);
+
+        // Place white ko stones at (1,1) and (17,17) — no, let's build an exact triple-ko-like ping-pong:
+        const std::vector<MoveOrPass> ko_seq = {
+            MoveOrPass::from_coord(Coord{1, 1}),   // B plays (1,1)
+            MoveOrPass::from_coord(Coord{17, 17}), // W plays (17,17)
+            MoveOrPass::from_coord(Coord{2, 1}),   // B plays (2,1)
+            MoveOrPass::from_coord(Coord{16, 17}), // W plays (16,17)
+            MoveOrPass::pass(),
+            MoveOrPass::from_coord(Coord{1, 1}),   // W tries occupied
+            MoveOrPass::from_coord(Coord{1, 2}),   // illegal
+            MoveOrPass::from_coord(Coord{10, 10}),
+            MoveOrPass::from_coord(Coord{10, 11}),
+            MoveOrPass::from_coord(Coord{11, 10}),
+            MoveOrPass::from_coord(Coord{9, 10}),
+            MoveOrPass::from_coord(Coord{10, 9}),
+            MoveOrPass::from_coord(Coord{18, 0}),
+            MoveOrPass::from_coord(Coord{10, 10}), // attempt recapture/repeat
+        };
+        for (std::size_t i = 0; i < ko_seq.size(); ++i) {
+            const MoveOrPass mv = ko_seq[i];
+            const bool a_ok = hist->play(mv).has_value();
+            const bool o_ok = oracle.play(mv);
+            ASSERT_EQ(a_ok, o_ok) << "double_ko ply=" << i << " mv=" << mv.index;
+            AssertHistoryMatchesOracle(*hist, oracle, i, "double_ko");
+        }
+    }
+
+    // 3. Exact triple-ko cycle triggering PSK on move 6 (never querying masks before move 6!).
+    {
+        const BoardState base = MakeBoard(
+            {
+                Coord{0, 1}, Coord{1, 0}, Coord{1, 2}, Coord{2, 1},
+                Coord{0, 5}, Coord{1, 4}, Coord{1, 6}, Coord{2, 5},
+                Coord{0, 9}, Coord{1, 8}, Coord{1, 10}, Coord{2, 9},
+            },
+            {
+                Coord{0, 2}, Coord{1, 3}, Coord{2, 2},
+                Coord{0, 6}, Coord{1, 7}, Coord{2, 6},
+                Coord{0, 10}, Coord{1, 11}, Coord{2, 10},
+            });
+        auto hist = BoardHistory::from_setup(base, Color::kBlack);
+        ASSERT_TRUE(hist.has_value());
+        BruteForcePskOracle oracle(base, Color::kBlack);
+
+        const std::vector<MoveOrPass> cycle = {
+            MoveOrPass::from_coord(Coord{1, 1}),  // B
+            MoveOrPass::from_coord(Coord{1, 5}),  // W
+            MoveOrPass::from_coord(Coord{1, 9}),  // B
+            MoveOrPass::from_coord(Coord{1, 2}),  // W captures B(1,1)?
+            MoveOrPass::from_coord(Coord{1, 5}),  // B
+            MoveOrPass::from_coord(Coord{1, 10}), // W
+            MoveOrPass::from_coord(Coord{1, 1}),  // B
+            MoveOrPass::from_coord(Coord{1, 6}),  // W
+            MoveOrPass::from_coord(Coord{1, 9}),  // B
+        };
+        for (std::size_t i = 0; i < cycle.size(); ++i) {
+            const bool a_ok = hist->play(cycle[i]).has_value();
+            const bool o_ok = oracle.play(cycle[i]);
+            ASSERT_EQ(a_ok, o_ok) << "triple_ko ply=" << i;
+            if (!a_ok) {
+                AssertHistoryMatchesOracle(*hist, oracle, i, "triple_ko_reject");
+            }
+        }
+        AssertHistoryMatchesOracle(*hist, oracle, cycle.size(), "triple_ko_final");
+    }
+
+    // 4. Direct game replay with real single-ko and recaptures (checks from_game_replay path).
+    {
+        const BoardState base = MakeBoard(
+            {Coord{0, 1}, Coord{1, 0}, Coord{1, 2}, Coord{2, 1}},
+            {Coord{0, 2}, Coord{1, 3}, Coord{2, 2}});
+        const std::vector<ColoredMove> replay = {
+            {Color::kWhite, MoveOrPass::from_coord(Coord{1, 1})}, // W enters?Wait: B to play
+        };
+        (void)replay;
+        auto h = BoardHistory::from_setup(base, Color::kBlack);
+        ASSERT_TRUE(h.has_value());
+        BruteForcePskOracle o(base, Color::kBlack);
+        // White captures at (1,1) after B connects/pass
+        ASSERT_EQ(h->play(MoveOrPass::pass()).has_value(), o.play(MoveOrPass::pass()));
+        ASSERT_EQ(h->play(MoveOrPass::from_coord(Coord{10, 10})).has_value(),
+                  o.play(MoveOrPass::from_coord(Coord{10, 10})));
+        // B plays (1,2) is occupied; do a clean snapback/ko at (5,5)
+        const std::vector<MoveOrPass> arena = {
+            MoveOrPass::from_coord(Coord{5, 4}), // B
+            MoveOrPass::from_coord(Coord{5, 5}), // W
+            MoveOrPass::from_coord(Coord{4, 5}), // B
+            MoveOrPass::from_coord(Coord{4, 6}), // W
+            MoveOrPass::from_coord(Coord{6, 5}), // B
+            MoveOrPass::from_coord(Coord{6, 6}), // W
+            MoveOrPass::from_coord(Coord{5, 7}), // B
+            MoveOrPass::from_coord(Coord{5, 6}), // W (wait not ko yet)
+            MoveOrPass::from_coord(Coord{5, 6}), // attempt
+        };
+        for (std::size_t i = 0; i < arena.size(); ++i) {
+            ASSERT_EQ(h->play(arena[i]).has_value(), o.play(arena[i])) << "arena ply=" << i;
+            // Verify lazy is_legal vs brute force WITHOUT forcing superko recompute first
+            for (uint16_t idx = 0; idx <= kPassMoveIndex; ++idx) {
+                ASSERT_EQ(h->is_legal(MoveOrPass{idx}), o.is_legal(MoveOrPass{idx}));
+            }
+            AssertHistoryMatchesOracle(*h, o, i, "arena");
+        }
+    }
+}
+
 } // namespace

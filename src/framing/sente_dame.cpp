@@ -58,10 +58,10 @@ NeutralSenteDamePlacement MakeRectPlacement(
         }
     }
     p.guard_zone = OrthogonalNeighbors(p.footprint) & ~p.footprint;
-    for (const auto [dr, dc] : black_rel) {
+    for (const auto& [dr, dc] : black_rel) {
         AddPoint(p.black_stones, static_cast<uint8_t>(top + dr), static_cast<uint8_t>(left + dc));
     }
-    for (const auto [dr, dc] : white_rel) {
+    for (const auto& [dr, dc] : white_rel) {
         AddPoint(p.white_stones, static_cast<uint8_t>(top + dr), static_cast<uint8_t>(left + dc));
     }
     p.black_reference_points = ref_points_each;
@@ -89,10 +89,10 @@ DameShapeSpec TransposeSpec(const DameShapeSpec& s) {
     out.dame_dr = s.dame_dc;
     out.dame_dc = s.dame_dr;
     out.ref_points_each = s.ref_points_each;
-    for (const auto [r, c] : s.black_rel) {
+    for (const auto& [r, c] : s.black_rel) {
         out.black_rel.emplace_back(c, r);
     }
-    for (const auto [r, c] : s.white_rel) {
+    for (const auto& [r, c] : s.white_rel) {
         out.white_rel.emplace_back(c, r);
     }
     return out;
@@ -115,7 +115,7 @@ std::vector<DameShapeSpec> BuildDameShapeSpecs() {
     for (uint8_t c = 0; c <= 4; ++c) {
         s3x11.black_rel.emplace_back(2, c);
     }
-    for (const auto [r, c] : s3x11.black_rel) {
+    for (const auto& [r, c] : s3x11.black_rel) {
         s3x11.white_rel.emplace_back(static_cast<uint8_t>(2U - r), static_cast<uint8_t>(10U - c));
     }
 
@@ -135,7 +135,7 @@ std::vector<DameShapeSpec> BuildDameShapeSpecs() {
     s7x5.black_rel.emplace_back(1, 4);
     s7x5.black_rel.emplace_back(3, 0);
     s7x5.black_rel.emplace_back(3, 1);
-    for (const auto [r, c] : s7x5.black_rel) {
+    for (const auto& [r, c] : s7x5.black_rel) {
         s7x5.white_rel.emplace_back(static_cast<uint8_t>(6U - r), static_cast<uint8_t>(4U - c));
     }
 

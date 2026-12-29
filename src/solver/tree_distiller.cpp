@@ -149,6 +149,7 @@ namespace {
     switch (r) {
     case UncheckedReason::kOutsideRoi:          return "outside_roi";
     case UncheckedReason::kBudgetExhausted:     return "budget_exhausted";
+    case UncheckedReason::kStageQuotaExhausted: return "stage_quota_exhausted";
     case UncheckedReason::kTimeout:             return "timeout";
     case UncheckedReason::kLegalShortCircuit:   return "legal_short_circuit";
     case UncheckedReason::kInitialUnchecked:
@@ -159,6 +160,23 @@ namespace {
         return "not_dispatched";
     }
     return "not_dispatched";
+}
+
+[[nodiscard]] nlohmann::json UncheckedDetailForSchema(UncheckedReason r) {
+    switch (r) {
+    case UncheckedReason::kInitialUnchecked:    return "initial_unchecked";
+    case UncheckedReason::kNotSelectedInSearch: return "not_selected_in_search";
+    case UncheckedReason::kCancelled:           return "cancelled";
+    case UncheckedReason::kEngineError:         return "engine_error";
+    case UncheckedReason::kFramingUnsupported:  return "framing_unsupported";
+    case UncheckedReason::kOutsideRoi:
+    case UncheckedReason::kBudgetExhausted:
+    case UncheckedReason::kStageQuotaExhausted:
+    case UncheckedReason::kTimeout:
+    case UncheckedReason::kLegalShortCircuit:
+        return nullptr;
+    }
+    return nullptr;
 }
 
 [[nodiscard]] std::string NormalizeStageForSchema(std::string stage) {
@@ -647,11 +665,25 @@ void AppendValidatedColoredBranch(
     }
     AppendValidatedUnframedBranch(
         root, root_tracker, artificial_mask, raw_moves, label_prefix, line_comment);
-    if (color_mismatch_note.has_value() && raw_moves.empty()) {
-        if (!root.comment.empty()) {
-            root.comment += "; ";
+    if (color_mismatch_note.has_value()) {
+        SgfNode* cursor = &root;
+        for (const MoveOrPass mv : raw_moves) {
+            bool found = false;
+            for (SgfNode& ch : cursor->children) {
+                if (ch.move.has_value() && ch.move->move == mv) {
+                    cursor = &ch;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                break;
+            }
         }
-        root.comment += *color_mismatch_note;
+        if (!cursor->comment.empty()) {
+            cursor->comment += "; ";
+        }
+        cursor->comment += *color_mismatch_note;
     }
 }
 
@@ -1811,7 +1843,7 @@ Expected<std::string, ErrorDetail> SerializeTrajectoryRecordJson(const Trajector
             unchk_arr.push_back({
                 {"move", MoveToSchemaString(u.move)},
                 {"reason", UncheckedReasonToSchemaString(u.reason)},
-                {"detail", nullptr},
+                {"detail", UncheckedDetailForSchema(u.reason)},
             });
         }
     }
@@ -1882,14 +1914,14 @@ Expected<std::string, ErrorDetail> SerializeTrajectoryRecordJson(const Trajector
             ? nlohmann::json(*ko.exchange_delta_solver)
             : nlohmann::json(nullptr);
     ko_obj["answered_branch"] =
-        eff_ko_ans_id.has_value()
+        (eff_ko_ans_id.has_value() && eff_ko_ans_pts.has_value())
             ? nlohmann::json{{"template_id", *eff_ko_ans_id},
-                             {"settled_points", eff_ko_ans_pts.value_or(0U)}}
+                             {"settled_points", *eff_ko_ans_pts}}
             : nlohmann::json(nullptr);
     ko_obj["ignored_branch"] =
-        eff_ko_ign_id.has_value()
+        (eff_ko_ign_id.has_value() && eff_ko_ign_pts.has_value())
             ? nlohmann::json{{"template_id", *eff_ko_ign_id},
-                             {"settled_points", eff_ko_ign_pts.value_or(0U)}}
+                             {"settled_points", *eff_ko_ign_pts}}
             : nlohmann::json(nullptr);
     if (ko.involved) {
         if (!ko.exchange_delta_solver.has_value()) {

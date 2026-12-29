@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  bench-python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML for CI workflow contract test
+        run: python -m pip install "PyYAML>=6.0,<7.0"
+      - name: Python contract, scoring, isomorphism and counterexample tests
+        run: |
+          python -B -m unittest discover -s bench/scripts/tests
+          python -B bench/scripts/check_isomorphism_disjoint.py --selftest
+          python -B bench/scripts/score_benchmark.py --selftest-gates
+
+  platform-preset:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            preset: windows-debug
+          - os: windows-2022
+            preset: windows-release
+          - os: ubuntu-24.04
+            preset: linux-debug
+          - os: ubuntu-24.04
+            preset: linux-release
+    runs-on: ${{ matrix.os }}
+    env:
+      VCPKG_COMMIT: 1353b119a56cddfb19785e92c349caab65bfa466
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install vcpkg at the manifest builtin-baseline
+        shell: bash
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg-src
+          git -C vcpkg-src checkout "$VCPKG_COMMIT"
+          if [ "${RUNNER_OS}" == "Windows" ]; then
+            ./vcpkg-src/bootstrap-vcpkg.bat -disableMetrics
+            echo "VCPKG_ROOT=$(cygpath -w "$PWD/vcpkg-src")" >> "$GITHUB_ENV"
+          else
+            ./vcpkg-src/bootstrap-vcpkg.sh -disableMetrics
+            echo "VCPKG_ROOT=$PWD/vcpkg-src" >> "$GITHUB_ENV"
+          fi
+      - name: Ensure Ninja on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure, build and CTest with exact preset commands, then install verification
+        shell: bash
+        run: |
+          python -B scripts/run_cmake_preset.py \
+            --preset "${{ matrix.preset }}" \
+            --vcpkg-root "${{ github.workspace }}/vcpkg-src" \
+            --log-dir "${{ github.workspace }}/t83-logs/${{ matrix.preset }}" \
+            --verify-install
+      - name: Upload raw configure/build/ctest/install logs and identity JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t83-${{ matrix.preset }}-raw-logs
+          path: t83-logs/${{ matrix.preset }}/
+          if-no-files-found: warn
