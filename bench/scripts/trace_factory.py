@@ -101,7 +101,7 @@ def candidate(
         "roi_score_lenient_solver": roi_lenient,
         "roi_score_lead_solver": roi_lead,
         "missing_metric_reason": missing_metric_reason,
-        "pv": pv if pv is not None else [move],
+        "pv": pv if pv is not None else [],
     }
 
 

@@ -1,10 +1,12 @@
 """Unit tests for score_benchmark.py (percentiles, judgement, report naming, gate self-test)."""
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -215,6 +217,102 @@ class EndToEndTest(unittest.TestCase):
                 sb.run(sb.build_parser().parse_args([
                     "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
                     "--traces", str(paths["traces"]), "--catalog", str(paths["catalog"])]))
+
+    def test_catalog_bytes_cannot_change_between_parse_and_identity_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = pathlib.Path(tmp)
+            paths = sb._synthetic(case_dir, break_basic=5)
+            manifest_path = case_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
+            original = json.loads(paths["catalog"].read_text(encoding="utf-8"))
+            alternate = json.loads(json.dumps(original))
+            for problem in alternate["problems"][:5]:
+                problem["accepted_first_moves"] = [{"move": "dd", "defender_status": "kDead",
+                                                    "sente": True, "score_order": 1}]
+            original_text = pathlib.Path.read_text
+            original_bytes = pathlib.Path.read_bytes
+            transient = {"text": False, "bytes": False}
+
+            def read_text(path, *args, **kwargs):
+                if path == paths["catalog"] and not transient["text"]:
+                    transient["text"] = True
+                    return json.dumps(alternate)
+                return original_text(path, *args, **kwargs)
+
+            def read_bytes(path):
+                if path == paths["catalog"] and not transient["bytes"]:
+                    transient["bytes"] = True
+                    return json.dumps(alternate).encode("utf-8")
+                return original_bytes(path)
+
+            argv = ["--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
+                    "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+                    "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
+                    "--catalog", str(paths["catalog"]), "--enforce-l2-gates"]
+            with mock.patch.object(pathlib.Path, "read_text", new=read_text), \
+                    mock.patch.object(pathlib.Path, "read_bytes", new=read_bytes):
+                code, _report = sb.run_main_quiet(argv)
+            self.assertEqual(code, 2, "JSON and catalog identity must come from one byte snapshot")
+
+    def test_report_hardlink_to_catalog_is_refused_before_any_output_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = pathlib.Path(tmp)
+            paths = sb._synthetic(case_dir)
+            manifest_path = case_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
+            reports = case_dir / "reports"
+            reports.mkdir()
+            linked_json = reports / "linked.json"
+            try:
+                os.link(paths["catalog"], linked_json)
+            except OSError as exc:
+                self.skipTest(f"hard links unavailable: {exc}")
+            linked_md = reports / "linked.md"
+            linked_md.write_bytes(b"keep this other output\n")
+            before = {p: p.read_bytes() for p in (paths["catalog"], linked_json, linked_md)}
+            code, _report = sb.run_main_quiet([
+                "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
+                "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+                "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
+                "--catalog", str(paths["catalog"]), "--report-dir", str(reports),
+                "--report-name", "linked", "--enforce-l2-gates"])
+            self.assertEqual(code, 2)
+            for path, content in before.items():
+                self.assertEqual(path.read_bytes(), content, str(path))
+
+    def test_batch_and_sample_time_intervals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = pathlib.Path(tmp)
+            paths = sb._synthetic(case_dir)
+            manifest_path = case_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(tf.sample_manifest(True)), encoding="utf-8")
+            original = json.loads(paths["metrics"].read_text(encoding="utf-8"))
+            instant = "2026-01-01T00:00:00.000Z"
+
+            def score(metrics):
+                paths["metrics"].write_text(json.dumps(metrics), encoding="utf-8")
+                return sb.run_main_quiet([
+                    "--os", "windows", "--manifest", str(manifest_path), "--summary", str(paths["summary"]),
+                    "--traces", str(paths["traces"]), "--metrics", str(paths["metrics"]),
+                    "--input", str(paths["input"]), "--sha256sums", str(paths["sums"]),
+                    "--catalog", str(paths["catalog"]), "--enforce-l2-gates"])[0]
+
+            metrics = json.loads(json.dumps(original))
+            metrics["finished_utc"] = metrics["started_utc"]
+            self.assertEqual(score(metrics), 2)
+            metrics = json.loads(json.dumps(original))
+            metrics["finished_utc"] = "2026-01-01T00:00:00.050Z"
+            self.assertEqual(score(metrics), 2)
+            metrics = json.loads(json.dumps(original))
+            metrics["started_utc"] = "2026-01-01T00:00:01.000Z"
+            self.assertEqual(score(metrics), 2)
+
+            metrics = json.loads(json.dumps(original))
+            metrics["started_utc"] = instant
+            metrics["finished_utc"] = instant
+            for sample in metrics["problems"]:
+                sample.update(wall_ms=0, submit_utc=instant, complete_utc=instant)
+            self.assertEqual(score(metrics), 0)
 
     def test_selftest_gates_via_cli(self):
         result = subprocess.run([sys.executable, str(SCRIPTS / "score_benchmark.py"), "--selftest-gates"],

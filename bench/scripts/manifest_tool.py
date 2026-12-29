@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -114,7 +115,10 @@ def verify_files(manifest: dict[str, Any], manifest_path: Path, engine_root: str
         if label == "model" and path.stat().st_size != model["bytes"]:
             errors.append(f"model: size {path.stat().st_size} differs from manifest {model['bytes']}")
         if label == "analysis_config":
-            config_text = path.read_bytes().decode("utf-8")
+            try:
+                config_text = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"analysis_config: file is not valid UTF-8 ({exc})")
     if check_config_content and config_text is not None:
         errors.extend(check_analysis_config(manifest, config_text))
     return errors, resolved
@@ -150,7 +154,7 @@ def check_analysis_config(manifest: dict[str, Any], config_text: str) -> list[st
             if parsed != expected:
                 errors.append(f"analysis_config: {key}={raw!r} but manifest locks {field}={expected!r}")
         elif kind == "int":
-            if not raw.isdigit() or int(raw) != expected:
+            if re.fullmatch(r"[0-9]+", raw) is None or int(raw) != expected:
                 errors.append(f"analysis_config: {key}={raw!r} but manifest locks {field}={expected!r}")
         elif kind == "str":
             if raw != expected:

@@ -153,8 +153,19 @@
       },
       "allOf": [
         {
+          "if": { "properties": { "framing_supported": { "const": true } }, "required": ["framing_supported"] },
+          "then": { "properties": { "framing_error": { "const": null } } }
+        },
+        {
           "if": { "properties": { "framing_supported": { "const": false } }, "required": ["framing_supported"] },
-          "then": { "required": ["framing_error"] }
+          "then": {
+            "required": ["framing_error"],
+            "properties": {
+              "framing_error": {
+                "enum": ["kRoiTooLarge", "kOpenLadderEscapeRisk", "kKoBankInfeasible", "kFrameInvariantFailed", "kHistoryFrameConflict"]
+              }
+            }
+          }
         }
       ]
     }

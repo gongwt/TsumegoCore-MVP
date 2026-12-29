@@ -481,6 +481,67 @@ class TamperDetectionTest(unittest.TestCase):
         record["manifest_sha256"] = "0" * 64
         self.assert_violated(record, "manifest_sha256")
 
+    def test_estimated_candidate_visits_must_clear_gate_and_match_query_evidence(self):
+        for field, value in (("visits_strict", 0), ("visits_lenient", 1), ("visits_strict", 799)):
+            with self.subTest(field=field, value=value):
+                record = sample_record()
+                if field == "visits_strict" and value == 799:
+                    query = record["query_diagnostics"][2]
+                    query["stage"] = "focus_refill"
+                    query["history_path"] = PRE_MOVES + [["B", "ba"]]
+                    query["query_id"] = "g2_refill_strict_m19_r3" + bc._expected_query_binding_suffix(
+                        query["max_visits_requested"], query["history_path"])
+                    record["budget_stats"]["tier2_queries"] -= 1
+                    record["budget_stats"]["focus_and_refill_queries"] += 1
+                record["best_moves"][0][field] = value
+                self.assert_violated(record, field)
+
+    def test_tier2_branch_must_match_first_move_budget_and_original_board(self):
+        record = sample_record()
+        record["tier2_branches"][0]["root_candidate"] = "ab"
+        self.assert_violated(record, "first move")
+
+        record = sample_record()
+        record["tier2_branches"][0]["reached_plies"] = 5
+        self.assert_violated(record, "tier2_max_plies")
+
+        record = sample_record()
+        branch = record["tier2_branches"][0]
+        branch["line"].append(["B", "ba"])
+        branch["reached_plies"] = 2
+        self.assert_violated(record, "occupied")
+
+    def test_query_history_and_candidate_pv_replay_on_original_board(self):
+        record = sample_record()
+        record["query_diagnostics"][2]["history_path"].append(["B", "ba"])
+        self.assert_violated(record, "occupied")
+
+        record = sample_record()
+        record["best_moves"][0]["pv"] = ["ba", "ab", "ba"]
+        self.assert_violated(record, "occupied")
+
+    def test_explicit_target_zone_and_anchor_chain_are_bound_to_input(self):
+        record = sample_record()
+        record["target_zone"].append("ss")
+        self.assert_violated(record, "target_zone differs")
+
+        record = sample_record()
+        record["target_chains"] = ["bb"]
+        self.assert_violated(record, "target_chains differs")
+
+    def test_equal_minimum_and_insufficient_branch_allow_independent_proof_and_unresolved(self):
+        record = sample_record()
+        record["best_moves"][0]["evidence_level"] = "kRuleProven"
+        record["best_moves"][0]["proof_or_probe_source"] = "benson_original_board"
+        record["evidence_level"] = "kRuleProven"
+        record["best_moves"][0]["visits_equal"] = 0
+        record["tier2_branches"][0]["branch_stop_reason"] = "kInsufficientEvidence"
+        self.assertEqual(violations(record), [])
+
+        record = sample_record()
+        record["unresolved_moves"][0]["visits_equal"] = 0
+        self.assertEqual(violations(record), [])
+
     def test_pre_move_swap_changes_the_input_hash(self):
         swapped = copy.deepcopy(PROBLEM)
         swapped["pre_moves"] = [PRE_MOVES[1], PRE_MOVES[0]]
@@ -579,7 +640,8 @@ class ProvingMoveRelationTest(unittest.TestCase):
     def read_back(self, record: dict, problem: dict | None, manifest: dict | None = MANIFEST) -> list[str]:
         # problem=None is the scoring path: the record is read without the problem it was produced from.
         errors = [str(e) for e in TRAJECTORY.validate(record)]
-        return errors + bc.verify_trajectory_record(record, problem=problem, manifest=manifest)
+        return errors + bc.verify_trajectory_record(record, problem=problem, manifest=manifest,
+                                                     allow_synthetic_rule_proof=True)
 
     def assert_accepted(self, record: dict, problem: dict | None = BEST_STATUS_PROBLEM,
                         manifest: dict | None = MANIFEST) -> None:
@@ -702,6 +764,7 @@ class ProvingMoveRelationTest(unittest.TestCase):
         # accepted record is a ranker output once the higher statuses are strictly excluded.
         seki_proven = ranked("bb", "kSeki", "kRuleProven", satisfying=False)
         ko_estimate = ranked("bc", "kDefenderFavorableKo", "kEngineEstimated", satisfying=False)
+        ko_estimate["visits_equal"] = 800
         seki_first = dict(kill, problem_id="kill-seki-first-001", preference_order="kSekiOverKo")
         self.assert_accepted(achieved_record(seki_first, [ko_estimate, seki_proven], proving="bb", polarity="kKill",
                                              tiebreak_optimization_completed=True), seki_first)
