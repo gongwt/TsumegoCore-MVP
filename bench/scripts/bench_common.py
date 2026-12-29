@@ -1689,7 +1689,8 @@ def _expected_query_binding_suffix(max_visits: int, history_path: list[list[str]
 
 def _validate_query_id(qid: Any, max_visits: int, history_path: list[list[str]],
                        budget_stage: str, exec_stage: str | None = None,
-                       continuation_depth: int | None = None, check_continuation: bool = True) -> list[str]:
+                       continuation_depth: int | None = None, check_continuation: bool = True,
+                       probe_id: str | None = None) -> list[str]:
     errors: list[str] = []
     try:
         production = _parse_production_query_id(qid)
@@ -1700,8 +1701,15 @@ def _validate_query_id(qid: Any, max_visits: int, history_path: list[list[str]],
         expected_stages = _QUERY_STAGE_CONTRACT[kind]
         if budget_stage != expected_stages[0] or (exec_stage is not None and exec_stage != expected_stages[1]):
             errors.append(f"query {qid}: production kind {kind} conflicts with budget/execution stage")
+        if probe_id is not None and probe_id != production["probe"]:
+            errors.append(f"query {qid}: encoded probe {production['probe']} differs from actual probe_id={probe_id}")
         if kind == "stab" and production["probe"] not in ("strict", "lenient"):
             errors.append(f"query {qid}: stability_deepening permits only strict/lenient probes")
+        allowed_probes = {"sente": ("strict", "lenient"), "sente_ref": ("strict", "lenient"),
+                          "ko_ans": ("equal",), "ko_ign": ("equal",)}
+        if kind in allowed_probes and production["probe"] not in allowed_probes[kind]:
+            errors.append(f"query {qid}: production kind {kind} permits only {allowed_probes[kind]}, "
+                          f"not {production['probe']}")
         if check_continuation:
             depth = len(history_path) if continuation_depth is None else continuation_depth
             if depth > len(history_path):
@@ -1714,6 +1722,9 @@ def _validate_query_id(qid: Any, max_visits: int, history_path: list[list[str]],
                 errors.append(f"query {qid}: {kind} request requires exactly one continuation move")
             if kind == "t2" and depth < 2:
                 errors.append(f"query {qid}: tier2 request requires at least candidate and reply")
+            minimum_aux_depth = {"ko_ans": 4, "ko_ign": 4, "sente": 2, "sente_ref": 3}.get(kind)
+            if minimum_aux_depth is not None and depth < minimum_aux_depth:
+                errors.append(f"query {qid}: {kind} requires continuation_depth >= {minimum_aux_depth}")
             if kind != "root":
                 if not continuation:
                     errors.append(f"query {qid}: production request ID requires a candidate continuation")
@@ -1762,7 +1773,7 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
             continue
         if view is None or view.history_origin == "kKoOnlyWithoutHistory":
             errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
-                                             check_continuation=False))
+                                             check_continuation=False, probe_id=q["probe_id"]))
             continue
         initial_color = (view.base_position.to_play if view.base_position else "B") \
             if view.history_origin == "kGameHistory" else view.position.to_play
@@ -1776,7 +1787,7 @@ def _check_query_wire_and_tier2(t: dict[str, Any], view: ProblemView | None, err
                 break
             color = opposite(color)
         errors.extend(_validate_query_id(qid, q["max_visits_requested"], hp, q["stage"],
-                                         continuation_depth=len(hp) - len(view.pre_moves)))
+                                         continuation_depth=len(hp) - len(view.pre_moves), probe_id=q["probe_id"]))
     if view is not None and t.get("target_chains") is not None:
         occupied = view.position.black | view.position.white
         bad = [p for p in t["target_chains"] if isinstance(p, str) and is_coord(p) and sgf_to_coord(p) not in occupied]
@@ -1936,7 +1947,7 @@ def _check_query_id_contract(raw_query: dict[str, Any], trace_query: dict[str, A
                     if (part := move.partition(":"))[1] == ":"]
     errors.extend(_validate_query_id(raw_query["query_id"], trace_query["max_visits_requested"], history_path,
                                      raw_query["budget_stage"], raw_query["exec_stage"],
-                                     raw_query["continuation_depth"]))
+                                     raw_query["continuation_depth"], probe_id=raw_query["probe_id"]))
 
 
 def _check_adoption_source(adopted: dict[str, Any], query: dict[str, Any], raw_query: dict[str, Any],
