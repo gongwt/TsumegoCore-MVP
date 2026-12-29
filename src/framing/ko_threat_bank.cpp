@@ -2695,20 +2695,13 @@ Expected<std::pair<int32_t, int32_t>, KoThreatBankError> ScoreKoThreatSlotFootpr
     const BitMask361& allow_moves_black,
     const BitMask361& allow_moves_white) {
     if (SanitizeMask(slot.footprint).empty()) {
-        return tl::unexpected(KoThreatBankError{
-            .framing_error = FramingError::kKoBankInfeasible,
-            .reason = ThreatUnscorableReason::kNotSettled,
-            .message = "ko threat slot footprint is empty",
-        });
+        return tl::unexpected(MakeBankError(
+            ThreatUnscorableReason::kNotSettled, "ko threat slot footprint is empty"));
     }
     const LocalScoreOutcome outcome = ScoreSettledTemplateFootprint(
         full_board, slot, allow_moves_black, allow_moves_white);
     if (!outcome.settled) {
-        return tl::unexpected(KoThreatBankError{
-            .framing_error = FramingError::kKoBankInfeasible,
-            .reason = outcome.unscorable_reason,
-            .message = outcome.detail,
-        });
+        return tl::unexpected(MakeBankError(outcome.unscorable_reason, outcome.detail));
     }
     return std::make_pair(outcome.owner_points, outcome.responder_points);
 }

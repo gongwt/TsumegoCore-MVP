@@ -3338,7 +3338,7 @@ TEST(ProgressSinkTest, DualColorTargetZoneFullSolverAndAmbiguousAuto) {
         return p;
     };
 
-    for (const auto [to_play, pol] : {
+    for (const auto& [to_play, pol] : {
              std::pair{Color::kBlack, ProblemPolarity::kLive},
              std::pair{Color::kWhite, ProblemPolarity::kKill},
          }) {

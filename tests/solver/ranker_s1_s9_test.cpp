@@ -981,13 +981,13 @@ TEST(RankerS1S9Test, KoThreatPlacementInferenceAndDigestTamperRejection) {
         cases.push_back({InstantiateInteriorKoThreatTemplate(owner, 3U, 4U, 10U, 5U, false), 0U});
         cases.push_back({InstantiateInteriorKoThreatTemplate(owner, 3U, 4U, 10U, 5U, true), 5U});
         // A2.1 compact edge (mode 5) across 4 edge orientations and compact corner templates across all D4 0..7
-        for (const auto [depth, width] : std::array<std::pair<uint8_t, uint8_t>, 2>{{{5U, 7U}, {6U, 7U}}}) {
+        for (const auto& [depth, width] : std::array<std::pair<uint8_t, uint8_t>, 2>{{{5U, 7U}, {6U, 7U}}}) {
             cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 0U, 2U, depth, width, 5U), 0U});
             cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 1U, 2U, depth, width, 5U), 6U});
             cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 2U, 2U, depth, width, 5U), 5U});
             cases.push_back({InstantiateEdgeKoThreatTemplate(owner, 3U, 2U, depth, width, 5U), 1U});
         }
-        for (const auto [h, w] : std::array<std::pair<uint8_t, uint8_t>, 4>{{{4U, 13U}, {5U, 10U}, {6U, 8U}, {7U, 7U}}}) {
+        for (const auto& [h, w] : std::array<std::pair<uint8_t, uint8_t>, 4>{{{4U, 13U}, {5U, 10U}, {6U, 8U}, {7U, 7U}}}) {
             for (uint8_t cid = 0; cid < 4U; ++cid) {
                 for (const bool transposed : {false, true}) {
                     cases.push_back({
